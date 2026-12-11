@@ -1,5 +1,5 @@
 .experience-tabs { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1.6rem; }
-.experience-tabs [aria-pressed=true] { background: var(--active); border-color: var(--accent); color: var(--accent); font-weight: 650; }
+.experience-tabs [aria-pressed=true] { background: var(--primary); border-color: var(--field-line); color: var(--primary-ink); font-weight: 650; }
 .experience-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; }
 .experience-card p, .experience-card dd { white-space: pre-line; }
 .experience-card details, .experience-confirm { margin-block: .65rem; }

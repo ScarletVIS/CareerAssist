@@ -1,4 +1,5 @@
 //! Text-only sessions in the official Codex CLI's stdio app-server.
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     env, io,
@@ -8,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    process::Command,
+    process::{Child, ChildStdin, ChildStdout, Command},
     time::timeout,
 };
 
@@ -17,6 +18,7 @@ const LOGIN: &str = "Войдите в ChatGPT через кнопку подк�
 const START: &str = "Не удалось запустить Codex. / Could not start Codex.";
 const ISOLATION: &str = "Codex не подтвердил изоляцию текстового сеанса. Обновите CLI и проверьте его настройки. / Codex could not confirm a text-only session. Update the CLI and check its configuration.";
 const RESPONSE: &str = "Не удалось получить текст из Codex. Проверьте подключение и доступ к модели. / Could not obtain a response from Codex. Check your connection and model access.";
+const ACCOUNT: &str = "Не удалось проверить аккаунт Codex. / Could not check the Codex account.";
 const LIMIT: &str = "Время ожидания Codex истекло. / Codex timed out.";
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 128 * 1024;
@@ -177,6 +179,36 @@ struct Protocol<R, W> {
     output: BufReader<R>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexAccount {
+    signed_in: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+}
+
+fn chatgpt_account(result: &Value) -> CodexAccount {
+    let account = &result["account"];
+    let signed_in = account["type"] == "chatgpt";
+    let email = if signed_in {
+        account["email"].as_str().map(str::trim).filter(|email| {
+            email.len() <= 254
+                && !email
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+                && email.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                })
+        })
+    } else {
+        None
+    };
+    CodexAccount {
+        signed_in,
+        email: email.map(str::to_owned),
+    }
+}
+
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
     async fn send(&mut self, value: Value) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(&value).map_err(|_| RESPONSE)?;
@@ -214,7 +246,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
         }
     }
 
-    async fn run(&mut self, prompt: String, cwd: &Path) -> Result<String, String> {
+    async fn initialize(&mut self) -> Result<(), String> {
         self.request(
             1,
             "initialize",
@@ -224,11 +256,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
             }),
         )
         .await?;
-        self.send(json!({"method":"initialized"})).await?;
-        let account = self
+        self.send(json!({"method":"initialized"})).await
+    }
+
+    async fn read_account(&mut self) -> Result<CodexAccount, String> {
+        let result = self
             .request(2, "account/read", json!({"refreshToken":false}))
             .await?;
-        if account["account"]["type"] != "chatgpt" {
+        Ok(chatgpt_account(&result))
+    }
+
+    async fn run(&mut self, prompt: String, cwd: &Path) -> Result<String, String> {
+        self.initialize().await?;
+        if !self.read_account().await?.signed_in {
             return Err(LOGIN.into());
         }
         let servers = self
@@ -298,10 +338,11 @@ fn isolated_thread(response: &Value) -> Result<&str, String> {
     thread["id"].as_str().ok_or_else(|| ISOLATION.into())
 }
 
-pub(super) async fn generate(prompt: String, state_dir: &Path) -> Result<String, String> {
-    let binary = find_cli()?;
-    let cwd = tempfile::tempdir().map_err(|_| START)?;
-    let mut cmd = start_command(&binary, state_dir, cwd.path())?;
+fn start_app_server(
+    state_dir: &Path,
+    cwd: &Path,
+) -> Result<(Child, Protocol<ChildStdout, ChildStdin>), String> {
+    let mut cmd = start_command(&find_cli()?, state_dir, cwd)?;
     cmd.args(["app-server", "--stdio", "--strict-config"]);
     for setting in [
         "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",
@@ -337,10 +378,31 @@ pub(super) async fn generate(prompt: String, state_dir: &Path) -> Result<String,
                 START
             }
         })?;
-    let mut protocol = Protocol {
+    let protocol = Protocol {
         input: child.stdin.take().ok_or(START)?,
         output: BufReader::new(child.stdout.take().ok_or(START)?),
     };
+    Ok((child, protocol))
+}
+
+pub(super) async fn account(state_dir: &Path) -> Result<CodexAccount, String> {
+    let cwd = tempfile::tempdir().map_err(|_| START)?;
+    let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
+    let result = timeout(Duration::from_secs(15), async {
+        protocol.initialize().await?;
+        protocol.read_account().await
+    })
+    .await;
+    drop(protocol);
+    let _ = child.kill().await;
+    result
+        .map_err(|_| LIMIT.to_owned())?
+        .map_err(|_| ACCOUNT.into())
+}
+
+pub(super) async fn generate(prompt: String, state_dir: &Path) -> Result<String, String> {
+    let cwd = tempfile::tempdir().map_err(|_| START)?;
+    let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
     let result = timeout(Duration::from_secs(120), protocol.run(prompt, cwd.path())).await;
     drop(protocol);
     let _ = child.kill().await;
@@ -418,5 +480,57 @@ mod tests {
                 .iter()
                 .all(|m| !m.to_string().contains("Synthetic application"))
         );
+    }
+
+    #[tokio::test]
+    async fn account_probe_exposes_only_the_chatgpt_email_without_a_model_turn() {
+        let wire = [
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"userId":"other-data","account":{
+                "type":"chatgpt","email":"demo@example.test","planType":"plus"
+            }}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut requests = Vec::new();
+        let mut protocol = Protocol {
+            input: &mut requests,
+            output: BufReader::new(wire.as_bytes()),
+        };
+        protocol.initialize().await.unwrap();
+        let account = protocol.read_account().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(account).unwrap(),
+            json!({"signedIn":true,"email":"demo@example.test"})
+        );
+        let lines: Vec<Value> = String::from_utf8(requests)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines.last().unwrap(),
+            &json!({"id":2,"method":"account/read","params":{"refreshToken":false}})
+        );
+        for (response, signed_in) in [
+            (json!({"account":null}), false),
+            (
+                json!({"account":{"type":"apiKey","email":"demo@example.test"}}),
+                false,
+            ),
+            (json!({"account":{"type":"chatgpt","email":null}}), true),
+            (
+                json!({"account":{"type":"chatgpt","email":"bad\naddress@example.test"}}),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(chatgpt_account(&response)).unwrap(),
+                json!({"signedIn":signed_in})
+            );
+        }
     }
 }

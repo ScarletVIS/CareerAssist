@@ -13,12 +13,12 @@ function button(text, handler) {
   return node;
 }
 
-export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, aiPreferences}) {
+export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const job = library.vacancies.find(row => row.id === id);
   if (!job || !isCurrent()) return;
   const heading = tr("Чат по вакансии", "Vacancy chat");
-  toolbar.replaceChildren(el("h1", heading), button(tr("К вакансиям", "Back to vacancies"), back));
+  toolbar.replaceChildren(el("h1", heading), button(backLabel ?? tr("К вакансиям", "Back to vacancies"), back));
   const provider = createProviderFields(lang);
   const history = el("section");
   history.setAttribute("aria-label", tr("История чата", "Chat history"));

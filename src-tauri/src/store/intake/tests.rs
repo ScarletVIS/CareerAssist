@@ -66,7 +66,7 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 
@@ -202,4 +202,151 @@ fn backup_checks_source_references_and_accepts_v3_without_intake() {
     backup::restore(&mut db, &old.to_string()).unwrap();
     assert!(source(&db, id).unwrap().is_none());
     assert_eq!(store::library(&mut db).unwrap().vacancies[0].id, Some(id));
+}
+
+#[test]
+fn reviewed_import_migrates_reopens_and_deduplicates_using_original_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library");
+    let mut db = store::open(&path).unwrap();
+    let legacy_id = save(&mut db, &draft("https://jobs.example/legacy"))
+        .unwrap()
+        .id;
+    store::save_story(
+        &mut db,
+        Story {
+            id: None,
+            title: "Case".into(),
+            action: "Built".into(),
+            result: "Shipped".into(),
+            skills: vec!["Rust".into()],
+        },
+    )
+    .unwrap();
+    let legacy_report = store::report(&mut db, legacy_id).unwrap();
+    let mut legacy_backup: Value = serde_json::from_str(&backup::export(&mut db).unwrap()).unwrap();
+    legacy_backup["version"] = json!(7);
+    db.execute_batch(
+        "ALTER TABLE vacancy_intake DROP COLUMN analysis;
+         ALTER TABLE vacancy_intake DROP COLUMN reviewed_description;
+         ALTER TABLE vacancy_intake DROP COLUMN reviewed_url;
+         PRAGMA user_version = 8",
+    )
+    .unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert!(source(&db, legacy_id).unwrap().unwrap().analysis.is_none());
+    assert_eq!(store::report(&mut db, legacy_id).unwrap(), legacy_report);
+    backup::restore(&mut db, &legacy_backup.to_string()).unwrap();
+    assert_eq!(store::report(&mut db, legacy_id).unwrap(), legacy_report);
+
+    let original = draft("");
+    let reviewed = Draft {
+        title: "Desktop engineer".into(),
+        skills: vec!["Rust".into()],
+        description: format!("Reviewed text\n{}", "Details. ".repeat(300)),
+        url: "https://jobs.example/corrected".into(),
+        metadata: Some(Metadata {
+            location: "Tomsk".into(),
+            work_format: "hybrid".into(),
+            employment_type: Some("fullTime".into()),
+            salary_min: Some(150_000),
+            salary: Some(200_000),
+            salary_basis_unknown: true,
+            currency: "RUB".into(),
+            period: "month".into(),
+            ..Default::default()
+        }),
+        ..original.clone()
+    };
+    let requirements = Requirements {
+        months: Some(24),
+        languages: vec![careerassist::fit::Language {
+            code: "en".into(),
+            level: "b2".into(),
+            certificate: String::new(),
+        }],
+        seniority: "middle".into(),
+    };
+    let summary = "Build desktop tools. Two years of experience and English B2 required.";
+    let id = save_review(
+        &mut db,
+        &reviewed,
+        Review {
+            original: Some(&original),
+            analysis: Some(summary),
+            requirements: Some(&requirements),
+        },
+    )
+    .unwrap()
+    .id;
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    let check_analysis = |db: &mut Connection| {
+        let snapshot = source(db, id).unwrap().unwrap();
+        assert_eq!(snapshot.description, reviewed.description.trim());
+        assert_eq!(snapshot.url, reviewed.url);
+        assert_eq!(snapshot.analysis.as_deref(), Some(summary));
+        let fit = serde_json::to_value(fit::get(db, id).unwrap()).unwrap();
+        assert_eq!(fit["vacancy"]["months"], 24);
+        assert_eq!(
+            fit["vacancy"]["languages"],
+            json!([{"code":"en","level":"b2"}])
+        );
+        assert_eq!(fit["vacancy"]["seniority"], "middle");
+        assert_eq!(fit["vacancy"]["salaryMin"], 150_000);
+        assert_eq!(fit["vacancy"]["salaryBasisUnknown"], true);
+        assert_eq!(
+            store::library(db).unwrap().vacancies[0].title,
+            reviewed.title
+        );
+    };
+    check_analysis(&mut db);
+    let snapshot = backup::export(&mut db).unwrap();
+    let mut dest = store::open(Path::new(":memory:")).unwrap();
+    backup::restore(&mut dest, &snapshot).unwrap();
+    check_analysis(&mut dest);
+
+    let mut different_suggestion = reviewed.clone();
+    different_suggestion.title = "Different title".into();
+    different_suggestion.url.clear();
+    let result = save_review(
+        &mut dest,
+        &different_suggestion,
+        Review {
+            original: Some(&original),
+            analysis: Some("Different summary"),
+            requirements: None,
+        },
+    )
+    .unwrap();
+    assert!(result.existing);
+    assert_eq!(result.id, id);
+    assert_eq!(save(&mut dest, &draft(&reviewed.url)).unwrap().id, id);
+    assert_eq!(backup::export(&mut dest).unwrap(), snapshot);
+}
+
+#[test]
+fn invalid_requirements_or_oversized_analysis_roll_back_reviewed_import() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let before = backup::export(&mut db).unwrap();
+    let item = draft("");
+    let invalid = Requirements {
+        seniority: "fictional".into(),
+        ..Default::default()
+    };
+    let oversized = "я".repeat(4001);
+    for review in [
+        Review {
+            requirements: Some(&invalid),
+            ..Default::default()
+        },
+        Review {
+            analysis: Some(&oversized),
+            ..Default::default()
+        },
+    ] {
+        assert!(save_review(&mut db, &item, review).is_err());
+        assert_eq!(backup::export(&mut db).unwrap(), before);
+    }
 }

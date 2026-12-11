@@ -1,6 +1,7 @@
-//! Optional draft editing. No database handle or collection is passed to providers.
+//! Text editing and vacancy analysis. No database handle or collection is passed to providers.
 mod codex;
 mod http;
+pub(crate) mod vacancy;
 
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -108,6 +109,11 @@ pub(crate) async fn generate(
         );
     }
     Ok(answer)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_codex_account(app: AppHandle) -> Result<codex::CodexAccount, String> {
+    codex::account(&codex_dir(&app)?).await
 }
 
 #[tauri::command]

@@ -4,7 +4,7 @@ import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
-import {vacancyCards} from "./components/vacancy-cards.mjs";
+import {vacancyCards, vacancyDetail} from "./components/vacancy-cards.mjs";
 import {renderWorkspace} from "./components/workspace.mjs";
 import {openImport} from "./components/import.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
@@ -30,6 +30,7 @@ const form = byId("form");
 const vacancyFields = byId("vacancy-fields");
 let library = {vacancies: [], cases: [], skills: []};
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
+let documentsFromVacancy = false;
 let editKind, editId, readDetails, saving = false;
 const picker = createSkillPicker({
   input: byId("skill"),
@@ -95,37 +96,46 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
 function navigate(next, id = null, versionId = null) {
+  const returnFocusId = next === "vacancies" && page === "vacancy" ? activeId : null;
+  if (next === "documents" && page !== "documents") documentsFromVacancy = page === "vacancy";
   page = next;
   activeId = id;
   activeVersion = versionId;
   const current = ++generation;
   message("error", "");
-  byId("content").className = "";
-  byId("content").replaceChildren();
+  const content = byId("content");
+  content.parentElement.classList.toggle("vacancy-collection", next === "vacancies");
+  content.className = "";
+  content.replaceChildren();
   byId("toolbar").replaceChildren();
   for (const [tab, target] of Object.entries(pages)) {
-    const owner = page === "documents" && id == null ? "profile" : (["report","documents","chat","catalog","intake"].includes(page) ? "vacancies" : page);
+    const owner = page === "documents" && id == null ? "profile" : (["vacancy","report","documents","chat","catalog","intake"].includes(page) ? "vacancies" : page);
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
     else byId(tab).removeAttribute("aria-current");
   }
   window.scrollTo(0, 0);
   const isCurrent = () => generation === current;
-  const context = {invoke, lang, library, content: byId("content"), toolbar: byId("toolbar"),
+  const context = {invoke, lang, library, content, toolbar: byId("toolbar"),
     isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
+  const backToVacancy = () => navigate("vacancy", id);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
   if (page === "intake") {
     renderIntake({...context, refresh});
   } else if (page === "catalog") {
     renderCatalog({...context, afterBatchImport: refresh, afterImport: async result => {
       await refresh();
-      if (isCurrent()) { navigate("report",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
+      if (isCurrent()) { navigate("vacancy",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
     }}).catch(showError);
   } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage});
-  else if (page === "chat") renderChat({...context,id}).catch(showError);
+  else if (page === "vacancy") showVacancy(context, id).catch(showError);
+  else if (page === "chat") renderChat({...context, id, back: backToVacancy, backLabel: t("backToVacancy")}).catch(showError);
   else if (page === "report") showReport(id, current);
   else if (page === "documents") {
-    renderDocuments(id, {...context, openVersionId: versionId, back: () => navigate(id == null ? "profile" : "vacancies")})
+    const fromVacancy = id != null && documentsFromVacancy;
+    renderDocuments(id, {...context, openVersionId: versionId,
+      backLabel: fromVacancy ? t("backToVacancy") : null,
+      back: fromVacancy ? backToVacancy : () => navigate(id == null ? "profile" : "vacancies")})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
     const isCurrent = () => generation === current;
@@ -136,7 +146,7 @@ function navigate(next, id = null, versionId = null) {
     renderExperience({...context, tab: id ?? "workplaces", openTab: tab => navigate("experience", tab),
       editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
       openProfile: () => navigate("profile"), refresh, notice}).catch(showError);
-  } else showCollection(context).catch(showError);
+  } else showCollection({...context, returnFocusId}).catch(showError);
 }
 async function importCollection(kind) {
   try {
@@ -147,7 +157,7 @@ async function importCollection(kind) {
   } catch (error) { message("error", String(error)); }
 }
 
-async function showCollection({content, toolbar, isCurrent, lang}) {
+async function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
   const controls = node("div", null, "actions");
   controls.append(
     button(t("intake"), () => navigate("intake")),
@@ -156,13 +166,7 @@ async function showCollection({content, toolbar, isCurrent, lang}) {
     button(t("addJob"), () => edit("vacancies"), "primary")
   );
   toolbar.append(node("h1", t("vacancies")), controls);
-  const actions = {
-    lang,
-    openReport: id => navigate("report", id),
-    openDocuments: id => navigate("documents", id),
-    openChat: id => navigate("chat", id),
-    edit: item => edit("vacancies", item)
-  };
+  const actions = {lang, open: id => navigate("vacancy", id)};
   let vacancies;
   try {
     vacancies = await invoke("vacancy_cards");
@@ -178,9 +182,29 @@ async function showCollection({content, toolbar, isCurrent, lang}) {
     return;
   }
   content.append(vacancyCards(vacancies, actions));
+  if (returnFocusId !== null) byId(`vacancy-title-${returnFocusId}`)?.firstElementChild?.focus();
+}
+async function showVacancy({content, toolbar, lang, isCurrent, back}, id) {
+  toolbar.append(button(t("backToJobs"), back));
+  const [[item], sources] = await Promise.all([
+    invoke("vacancy_cards", {id}),
+    invoke("vacancy_sources", {id})
+  ]);
+  if (!isCurrent()) return;
+  if (!item) throw new Error(t("vacancyNotFound"));
+  const actions = node("div", null, "actions");
+  actions.append(
+    button(t("vacancyReport"), () => navigate("report", id), "primary"),
+    button(t("documents"), () => navigate("documents", id)),
+    button(t("vacancyChat"), () => navigate("chat", id)),
+    button(t("edit"), () => edit("vacancies", item))
+  );
+  toolbar.append(actions);
+  content.append(vacancyDetail(item, sources, lang));
+  content.querySelector("h1").focus();
 }
 async function showReport(id, current) {
-  byId("toolbar").append(button(t("backToJobs"), () => navigate("vacancies")), button(t("addCase"), () => edit("cases")));
+  byId("toolbar").append(button(t("backToVacancy"), () => navigate("vacancy", id)), button(t("addCase"), () => edit("cases")));
   try {
     const html = await invoke("report", {id, lang});
     if (generation !== current) return;
@@ -192,7 +216,7 @@ async function showReport(id, current) {
     if (generation !== current) return;
     for (const source of sources.filter(s => s.description || s.url)) {
       const original=node("details");
-      original.append(node("summary",t("original")),node("p",source.description),node("small",source.url || source.site));
+      original.append(node("summary",t("vacancyOriginal")),node("p",source.description),node("small",source.url || source.site));
       content.append(original);
     }
     await renderFit({content, invoke, lang, id, isCurrent: () => generation === current});

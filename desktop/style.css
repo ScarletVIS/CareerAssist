@@ -12,12 +12,16 @@
   --hover: #eef3ed;
   --active: #dbe9df;
   --field: #fff;
+  --control-line: #9caaa0;
   --field-line: #88998d;
   --focus: #328774;
   --button: #fbfaf5;
   --primary: #125e50;
   --primary-ink: #fff;
+  --primary-line: var(--primary);
   --primary-hover: #0a493e;
+  --check: var(--primary);
+  --check-ink: var(--primary-ink);
   --error: #882b23;
   --warning: #8b4223;
   --shadow: #18332935;
@@ -48,12 +52,17 @@
   --line: #373940;
   --hover: #30333a;
   --active: #263652;
-  --field: #191a1c;
+  --field: #1d1e21;
+  --control-line: #4e5159;
   --field-line: #696e79;
-  --focus: #85afff;
-  --button: #26282d;
-  --primary: #3166cc;
-  --primary-hover: #386ed8;
+  --focus: #98a5bd;
+  --button: #25272b;
+  --primary: #3b3e45;
+  --primary-ink: #f1f2f5;
+  --primary-line: var(--field-line);
+  --primary-hover: #4a4e57;
+  --check: #526a8c;
+  --check-ink: #fff;
   --error: #ffaaa4;
   --warning: #f4bf8b;
   --shadow: #0008;
@@ -76,12 +85,17 @@
     --line: #373940;
     --hover: #30333a;
     --active: #263652;
-    --field: #191a1c;
+    --field: #1d1e21;
+    --control-line: #4e5159;
     --field-line: #696e79;
-    --focus: #85afff;
-    --button: #26282d;
-    --primary: #3166cc;
-    --primary-hover: #386ed8;
+    --focus: #98a5bd;
+    --button: #25272b;
+    --primary: #3b3e45;
+    --primary-ink: #f1f2f5;
+    --primary-line: var(--field-line);
+    --primary-hover: #4a4e57;
+    --check: #526a8c;
+    --check-ink: #fff;
     --error: #ffaaa4;
     --warning: #f4bf8b;
     --shadow: #0008;
@@ -104,11 +118,11 @@ header strong{letter-spacing:-.025em;font-size:1.125rem}
   padding: 0 var(--panel-gap) var(--panel-gap);
 }
 nav{padding:12px 8px;background:var(--paper);border-radius:var(--radius-panel)}
-button,input,textarea,select{font:inherit}
-button{border:1px solid var(--line);border-radius:var(--radius-control);background:var(--button);color:var(--ink);padding:.4rem .75rem;cursor:pointer}
+button,input,textarea,select{font-family:inherit;font-size:.875rem;line-height:1.35}
+button{border:1px solid var(--control-line);border-radius:var(--radius-control);background:var(--button);color:var(--ink);padding:.31rem .65rem;cursor:pointer}
 button:hover{border-color:var(--field-line);background:var(--hover)}
 button:disabled{opacity:.55;cursor:wait}
-button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:1px solid var(--focus);outline-offset:1px}
 nav button{width:100%;text-align:left;border:0;background:transparent;display:flex;justify-content:space-between;gap:.35rem;margin-bottom:3px;font-size:.9rem}
 nav button[aria-current=page]{background:var(--active);color:var(--accent);font-weight:650}
 nav span{font-variant-numeric:tabular-nums;color:var(--sub)}
@@ -120,8 +134,8 @@ h1{font-size:clamp(1.55rem,2.4vw,2.15rem)}
 h2{font-size:1.4rem}
 h3{font-size:1.125rem}
 #toolbar{display:flex;justify-content:space-between;align-items:center;gap:.75rem;flex-wrap:wrap;margin-bottom:1.25rem}
-.primary{background:var(--primary);border-color:var(--primary);color:var(--primary-ink);font-weight:600}
-.primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:var(--primary-ink)}
+.primary{background:var(--primary);border-color:var(--primary-line);color:var(--primary-ink);font-weight:600}
+.primary:hover{background:var(--primary-hover);border-color:var(--primary-line);color:var(--primary-ink)}
 .empty,.card{border:1px solid var(--line);border-radius:var(--radius-card);background:var(--panel);padding:1rem}
 .empty p,.company,small{color:var(--sub)}
 .empty h2{margin-bottom:.4rem}
@@ -135,7 +149,33 @@ article.card + article.card{margin-top:.75rem}
 dialog{background:var(--panel);border:1px solid var(--line);color:var(--ink);border-radius:var(--radius-panel);max-height:90vh;width:min(530px,94vw);padding:1.4rem;box-shadow:0 16px 46px var(--shadow)}
 dialog::backdrop{background:var(--backdrop)}
 dialog label{display:block;font-weight:580;margin-top:1rem}
-input,textarea,select{color:var(--ink);background:var(--field);border:1px solid var(--field-line);border-radius:var(--radius-control);width:100%;padding:.45rem .65rem;font-weight:400}
+label{font-size:.9rem}
+input,textarea,select{color:var(--ink);background:var(--field);border:1px solid var(--control-line);border-radius:var(--radius-control);width:100%;padding:.34rem .57rem;font-weight:400}
+input:hover,textarea:hover,select:hover{border-color:var(--field-line)}
+input::placeholder,textarea::placeholder{color:var(--sub);opacity:1}
+input[type=checkbox] {
+  appearance: none;
+  display: inline-grid;
+  place-content: center;
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  padding: 0;
+  flex: none;
+  vertical-align: -.12em;
+  border-radius: 3px;
+  cursor: pointer;
+}
+input[type=checkbox]:checked { background: var(--check); border-color: var(--check); }
+input[type=checkbox]:checked::before {
+  content: "";
+  width: .3rem;
+  height: .52rem;
+  border: solid var(--check-ink);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-.06rem) rotate(45deg);
+}
+input[type=checkbox]:disabled { opacity: .55; cursor: default; }
 select {
   appearance: none;
   padding-right: 2rem;
@@ -147,6 +187,8 @@ select {
 }
 @media (forced-colors: active) {
   select { appearance: auto; background-image: none; }
+  input[type=checkbox] { appearance: auto; }
+  input[type=checkbox]:checked::before { content: none; }
 }
 textarea{resize:vertical}
 fieldset{margin:1rem 0;border:0;padding:0}
@@ -188,7 +230,6 @@ a{color:var(--accent);text-underline-offset:3px}
 #backup-error{color:var(--error)}
 nav button span[data-i18n]{color:inherit}
 dialog article { margin:1rem 0; padding:.6rem 0; border-top:1px solid var(--line) }
-input[type=checkbox] { width:auto; accent-color:var(--primary) }
 
 #case-context,#case-reflection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 .8rem}
 #case-context label:last-child{grid-column:1/-1}

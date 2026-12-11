@@ -1,4 +1,6 @@
 import {parseVacancies} from "./vacancy-parser.mjs";
+import {editRequirements, editVacancyTerms} from "./fit.mjs";
+import {text} from "../i18n.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
@@ -42,7 +44,48 @@ function errorText(cause, lang) {
   return en && /[а-яё]/iu.test(ru) ? (lang === "en" ? en : ru) : message;
 }
 
-function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, notify) {
+function readSkills(value) {
+  return value.split(",").map(name => name.trim()).filter(Boolean);
+}
+
+function mergeSkills(known, suggested) {
+  const names = new Map();
+  for (const skill of [...known, ...suggested]) {
+    const key = skill.replace(/\s+/gu, " ").trim().toLowerCase();
+    if (!names.has(key)) names.set(key, skill);
+  }
+  return [...names.values()];
+}
+
+function aiOptions(preferences) {
+  const provider = preferences?.provider;
+  if (provider === "codex") return {provider};
+  const model = preferences?.models?.[provider]?.trim();
+  if (provider === "ollama" && model) return {provider, model};
+  const apiKey = preferences?.apiKey?.trim();
+  if (provider === "claude" && model && apiKey) return {provider, model, apiKey};
+  return null;
+}
+
+function suggestedTerms(known, suggested) {
+  const result = {...known};
+  for (const key of ["location", "workFormat", "employmentType"]) {
+    if (!known[key] && suggested[key]) result[key] = suggested[key];
+  }
+  // Keep amounts, currency and period from one offer together.
+  if (known.salaryMin == null && known.salary == null && (suggested.salaryMin != null || suggested.salary != null)) {
+    const {salaryMin, salary, currency, period, salaryNet} = suggested;
+    Object.assign(result, {salaryMin, salary, currency, period, salaryNet, salaryBasisUnknown: salaryNet == null});
+  }
+  return result;
+}
+
+function revertSuggestions(current, before, suggested) {
+  return Object.fromEntries(Object.entries(current).map(([key, value]) =>
+    [key, JSON.stringify(value) === JSON.stringify(suggested[key]) ? before[key] : value]));
+}
+
+function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle}, notify) {
   const summary = node("h2", tr("Предпросмотр", "Preview") + " · " + rows.length);
   panel.replaceChildren(summary);
   if (!rows.length) {
@@ -51,14 +94,16 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
   }
   const controls = node("div", null, "actions");
   const cards = node("div");
-  panel.append(controls, cards);
+  const progress = node("p");
+  progress.setAttribute("role", "status");
   const entries = rows.map(item => {
     const card = node("article", null, "card intake-card");
     const label = node("label", null, "intake-choice");
     const checked = node("input");
     checked.type = "checkbox";
     checked.checked = true;
-    label.append(checked, document.createTextNode(item.title));
+    const name = node("span", item.title);
+    label.append(checked, name);
     card.append(label);
     const detail = node("details");
     detail.append(node("summary", tr("Описание и поля", "Description and fields")));
@@ -71,12 +116,104 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
     const description = field(detail, tr("Описание", "Description"), "textarea");
     description.value = item.description;
     description.rows = 5;
+    const terms = node("div", null, "workspace-fields");
+    const requirements = node("div", null, "intake-requirements");
+    detail.append(terms, requirements);
+    const baseline = {...item.metadata};
+    if (baseline.salaryNet == null && baseline.salary == null && baseline.salaryMin == null) baseline.salaryBasisUnknown = true;
+    let readTerms, readRequirements, baseTerms, undoAnalysis;
+    function editTerms(metadata, conditions) {
+      terms.replaceChildren();
+      requirements.replaceChildren();
+      readTerms = editVacancyTerms(terms, metadata, lang);
+      const fields = node("div", null, "workspace-fields");
+      requirements.append(fields);
+      readRequirements = editRequirements(fields, requirements, conditions, lang);
+    }
+    editTerms(baseline, {});
+    baseTerms = readTerms();
+
     const skills = field(card, tr("Обязательные навыки через запятую", "Required skills, comma-separated"));
     skills.value = item.skills.join(", ");
+    const analysis = field(card, text(lang, "vacancyAnalysis"), "textarea");
+    analysis.rows = 5;
+    analysis.maxLength = 4000;
+    analysis.parentElement.hidden = true;
+    const aiState = node("p", null, "intake-ai-state");
     const state = node("p");
-    card.append(detail,state);
+    card.append(detail, aiState, state);
     cards.append(card);
-    return {checked,title,company,url,description,skills,state,card,metadata:item.metadata,done:false};
+    const entry = {checked,title,company,url,description,skills,state,card,detail,analysis,aiState,done:false,analyzed:false};
+    title.oninput = () => { name.textContent = title.value; };
+    description.oninput = () => {
+      if (!undoAnalysis) return;
+      undoAnalysis();
+      undoAnalysis = null;
+      analysis.value = "";
+      analysis.parentElement.hidden = true;
+      aiState.textContent = tr("Описание изменилось. Можно запустить анализ снова.", "The description changed. You can run analysis again.");
+      updateAnalysisControls();
+    };
+    entry.read = () => {
+      for (const control of detail.querySelectorAll?.("input, select") ?? []) {
+        if (control.validity.valid) continue;
+        detail.open = true;
+        control.reportValidity();
+        throw new Error(tr("Проверьте заполненные поля.", "Check the fields you entered."));
+      }
+      const metadata = {...item.metadata};
+      const edited = readTerms();
+      for (const [key, value] of Object.entries(edited)) {
+        if ((value ?? null) !== (baseTerms[key] ?? null)) metadata[key] = value;
+      }
+      if (baseTerms.salaryBasisUnknown && !edited.salaryBasisUnknown) metadata.salaryBasisUnknown = false;
+      if (edited.salaryBasisUnknown && (edited.salary != null || edited.salaryMin != null)) metadata.salaryBasisUnknown = true;
+      const conditions = readRequirements();
+      return {item: {title:title.value, company:company.value, url:url.value,
+        description:description.value, skills:readSkills(skills.value),
+        ...(Object.keys(metadata).length && {metadata})},
+      ...(entry.analyzed && {original:item}),
+      ...(analysis.value.trim() && {analysis:analysis.value.trim()}),
+      ...(conditions.months != null || conditions.seniority || conditions.languages.length ? {conditions} : {})};
+    };
+    entry.apply = (result, known, conditions) => {
+      const previousTitle = title.value, previousCompany = company.value;
+      const previousSkills = readSkills(skills.value);
+      if (result.title && (!title.value.trim() || (refineTitle && title.value === item.title))) title.value = result.title;
+      if (result.company && !company.value.trim()) company.value = result.company;
+      title.oninput();
+      const mergedSkills = mergeSkills(previousSkills, result.skills ?? []);
+      skills.value = mergedSkills.join(", ");
+      const suggestions = result.conditions ?? {};
+      editTerms(suggestedTerms(known, result.metadata ?? {}), {
+        months: conditions.months ?? suggestions.months,
+        seniority: conditions.seniority || suggestions.seniority,
+        languages: conditions.languages.length ? conditions.languages : suggestions.languages,
+      });
+      const appliedTitle = title.value, appliedCompany = company.value;
+      const addedSkills = new Set(mergedSkills.filter(skill => !previousSkills.includes(skill)));
+      const appliedTerms = readTerms(), appliedRequirements = readRequirements();
+      undoAnalysis = () => {
+        if (title.value === appliedTitle) title.value = previousTitle;
+        if (company.value === appliedCompany) company.value = previousCompany;
+        title.oninput();
+        skills.value = readSkills(skills.value).filter(skill => !addedSkills.has(skill)).join(", ");
+        const currentTerms = readTerms();
+        const terms = revertSuggestions(currentTerms, known, appliedTerms);
+        const payKeys = ["salaryMin", "salary", "currency", "period", "salaryNet", "salaryBasisUnknown"];
+        if (payKeys.some(key => currentTerms[key] !== appliedTerms[key])) {
+          for (const key of payKeys) terms[key] = currentTerms[key];
+        }
+        editTerms(terms, revertSuggestions(readRequirements(false), conditions, appliedRequirements));
+      };
+      analysis.value = result.analysis;
+      analysis.parentElement.hidden = false;
+      entry.analyzed = true;
+      if (rows.length === 1) detail.open = true;
+    };
+    entry.readTerms = () => readTerms();
+    entry.readRequirements = () => readRequirements();
+    return entry;
   });
   const selectAll = checked => entries.forEach(e => { if (!e.done) e.checked.checked = checked; });
   button(controls, tr("Выбрать все", "Select all"), () => selectAll(true));
@@ -86,15 +223,68 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
     const name = common.value.trim();
     if (!name) return;
     for (const entry of entries.filter(e => e.checked.checked && !e.done)) {
-      const names = entry.skills.value.split(",").map(s => s.trim()).filter(Boolean);
-      if (!names.some(s => s.toLowerCase() === name.toLowerCase())) names.push(name);
-      entry.skills.value = names.join(", ");
+      entry.skills.value = mergeSkills(readSkills(entry.skills.value), [name]).join(", ");
     }
     common.value = "";
   });
-  let saving = false;
+  let saving = false, analyzing = false, stopRequested = false;
+  const analysisActions = node("div", null, "actions");
+  const analyze = button(analysisActions, tr("Анализировать выбранные", "Analyze selected"), () => runAnalysis());
+  const stop = button(analysisActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
+    stopRequested = true;
+    stop.disabled = true;
+  });
+  panel.append(controls, analysisActions, progress, cards);
+  function updateAnalysisControls() {
+    analyze.hidden = !options || analyzing || entries.every(entry => entry.done || entry.analysis.value);
+    stop.hidden = !analyzing;
+  }
+  async function runAnalysis() {
+    if (!options || saving || analyzing) return;
+    const selected = entries.filter(entry => entry.checked.checked && !entry.done && !entry.analysis.value);
+    if (!selected.length) return;
+    analyzing = true;
+    stopRequested = false;
+    stop.disabled = false;
+    setBusy(true);
+    controls.inert = cards.inert = save.disabled = true;
+    updateAnalysisControls();
+    let completed = 0, failed = 0;
+    try {
+      for (const [index, entry] of selected.entries()) {
+        if (!isCurrent() || stopRequested) break;
+        progress.textContent = tr("Анализ ИИ", "AI analysis") + ` · ${index + 1}/${selected.length}`;
+        entry.aiState.textContent = "";
+        try {
+          const metadata = entry.readTerms();
+          const conditions = entry.readRequirements();
+          const {title, company, description, skills} = entry;
+          const result = await invoke("ai_analyze_vacancy", {...options, language:lang,
+            posting:{title:title.value, company:company.value, description:description.value,
+              skills:readSkills(skills.value)}});
+          if (!isCurrent()) return;
+          entry.apply(result, metadata, conditions);
+          completed++;
+        } catch (cause) {
+          if (!isCurrent()) return;
+          entry.aiState.textContent = errorText(cause, lang);
+          failed++;
+          break;
+        }
+      }
+      if (isCurrent()) {
+        progress.textContent = tr("Проанализировано", "Analyzed") + ` · ${completed}/${selected.length}` +
+          (failed ? tr(" · анализ прерван. Можно повторить или сохранить черновики.", " · analysis stopped. Retry or save the drafts.") : "");
+      }
+    } finally {
+      analyzing = false;
+      controls.inert = cards.inert = save.disabled = false;
+      setBusy(false);
+      updateAnalysisControls();
+    }
+  }
   const save = button(panel, tr("Сохранить выбранные", "Save selected"), async () => {
-    if (saving) return;
+    if (saving || analyzing) return;
     const selected = entries.filter(e => e.checked.checked && !e.done);
     if (!selected.length) { notify(tr("Выберите вакансии для сохранения.", "Select vacancies to save.")); return; }
     const missing = selected.find(e => !e.title.value.trim());
@@ -105,23 +295,25 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
         "Enter a title for each selected vacancy."));
       return;
     }
+    const pending = [];
+    for (const entry of selected) {
+      try { pending.push([entry, entry.read()]); }
+      catch (cause) { entry.state.textContent = errorText(cause, lang); return; }
+    }
     saving = true;
     setBusy(true);
     panel.inert = true;
     let added = 0, existing = 0, failed = 0;
     try {
-      for (const entry of selected) {
+      for (const [entry, payload] of pending) {
         if (!isCurrent()) break;
-        const item = {title:entry.title.value, company:entry.company.value, url:entry.url.value,
-          description:entry.description.value, skills:entry.skills.value.split(",").map(s => s.trim()).filter(Boolean)};
-        if (entry.metadata) item.metadata = entry.metadata;
         try {
-          const result = await invoke("save_intake", {item});
+          const result = await invoke("save_intake", payload);
           if (result.existing) existing++; else added++;
           entry.state.textContent = result.existing ? tr("Уже в коллекции", "Already in collection") : tr("Сохранено", "Saved");
           entry.checked.checked = false;
           entry.checked.disabled = entry.done = true;
-          for (const control of [entry.title,entry.company,entry.url,entry.description,entry.skills]) control.disabled = true;
+          entry.card.inert = true;
         } catch (cause) {
           entry.state.textContent = errorText(cause,lang);
           failed++;
@@ -132,8 +324,10 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
         ", " + tr("ошибок", "failed") + " · " + failed);
       save.disabled = entries.every(e => e.done);
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
-    finally { saving = false; setBusy(false); panel.inert = false; }
+    finally { saving = false; setBusy(false); panel.inert = false; updateAnalysisControls(); }
   }, "primary");
+  updateAnalysisControls();
+  return autoAnalyze ? runAnalysis() : undefined;
 }
 
 const savedKey = "careerassist.publicFeeds";
@@ -144,7 +338,7 @@ function readFeeds() {
   } catch { return []; }
 }
 
-export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh}) {
+export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
   const heading = tr("Вставка и поиск вакансий","Paste and find vacancies");
   toolbar.replaceChildren(node("h1",heading));
@@ -155,7 +349,20 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";
-  form.append(config,action);
+  const options = aiOptions(aiPreferences);
+  const ai = node("label", null, "intake-choice");
+  const enabled = node("input");
+  enabled.type = "checkbox";
+  enabled.checked = Boolean(options);
+  enabled.disabled = !options;
+  ai.append(enabled, node("span", tr("Анализировать вакансии с ИИ", "Analyze vacancies with AI")));
+  const aiHint = !options ? tr("Подключите провайдера в настройках, чтобы извлекать условия из объявления.",
+    "Connect a provider in Settings to extract requirements from the posting.")
+    : options.provider === "ollama" ? tr("Текст объявления обрабатывает локальная модель Ollama.",
+      "The local Ollama model processes the posting text.")
+      : tr(`Текст объявления отправляется в ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`,
+        `The posting text is sent to ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`);
+  form.append(config, ai, node("small", aiHint), action);
   const status = node("p");
   status.setAttribute("role","status");
   const panel = node("section",null,"workspace-form intake-review");
@@ -317,7 +524,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       const result = await load();
       if (!isCurrent() || generation!==serial) return;
       notify(result.message || "");
-      review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh,setBusy},notify);
+      await review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh,setBusy, options,
+        autoAnalyze:enabled.checked, refineTitle: ["paste", "telegram"].includes(provider.value)},notify);
     } catch (cause) { if (isCurrent() && generation===serial) notify(errorText(cause,lang)); }
     finally { setBusy(false); }
   };

@@ -97,7 +97,7 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
   keyHelp.textContent = t("aiKeySession");
   controls.key.setAttribute("aria-describedby", keyHelp.id);
   const provider = bindProvider(controls,
-    {invoke, lang, isCurrent, aiPreferences: settings.aiPreferences, managePreferences: true,
+    {invoke, lang, isCurrent, aiPreferences: settings.aiPreferences, managePreferences: true, showAccount: true,
       onBusy: busy => { languageSelect.disabled = busy; }},
     () => {
       keyHelp.hidden = controls.keyField.hidden;

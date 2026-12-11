@@ -108,7 +108,7 @@ export async function renderDocuments(vacancyId, ctx) {
   const choices = el("div", null, "actions");
   choices.append(button(general ? t.generalAction : t.tailoredAction, () => start("resume"), "primary"));
   if (!general) choices.append(button(t.letterAction, () => start("letter")));
-  ctx.toolbar.replaceChildren(el("h1", general ? t.general : t.documents), button(general ? t.backProfile : t.back, ctx.back));
+  ctx.toolbar.replaceChildren(el("h1", general ? t.general : t.documents), button(ctx.backLabel ?? (general ? t.backProfile : t.back), ctx.back));
   const editor = el("section");
   const history = el("section", null, "card");
   ctx.content.replaceChildren();

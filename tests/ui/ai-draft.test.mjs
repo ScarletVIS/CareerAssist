@@ -9,7 +9,7 @@ class Control extends EventTarget {
 
 function controls() {
   return Object.fromEntries(
-    "draft provider key model request apply proposal result status help modelField keyField account login logout".split(" ")
+    "draft provider key model request apply proposal result status help modelField keyField account accountStatus login logout".split(" ")
       .map(name => [name, new Control()])
   );
 }
@@ -127,6 +127,38 @@ test("sign-in is explicit, separate from rewrite, and sends no draft", async () 
   assert.equal(nodes.result.hidden, true);
   nodes.apply.onclick();
   assert.match(nodes.draft.value, /added after/);
+});
+
+test("settings read the active Codex account and refresh it after sign-out", async () => {
+  const nodes = controls();
+  let finishInitial;
+  const calls = [];
+  bindProvider(nodes, {lang: "en", aiPreferences: {provider: "codex"}, showAccount: true,
+    isCurrent: () => true, invoke(command) {
+      calls.push(command);
+      if (calls.length === 1) return new Promise(resolve => { finishInitial = resolve; });
+      return command === "ai_codex_account" ? {signedIn: false} : undefined;
+    }});
+  assert.equal(nodes.accountStatus.textContent, "Checking Codex account…");
+  finishInitial({signedIn: true, email: "example@example.test"});
+  await Promise.resolve();
+  assert.equal(nodes.accountStatus.textContent, "ChatGPT account · example@example.test");
+  await nodes.logout.onclick();
+  assert.equal(nodes.accountStatus.textContent, "Not signed in to ChatGPT.");
+  assert.deepEqual(calls, ["ai_codex_account", "ai_logout_codex", "ai_codex_account"]);
+});
+
+test("an account lookup that finishes after a provider switch stays hidden", async () => {
+  const nodes = controls();
+  let finish;
+  bindProvider(nodes, {lang: "en", aiPreferences: {provider: "codex"}, showAccount: true,
+    isCurrent: () => true, invoke: () => new Promise(resolve => { finish = resolve; })});
+  nodes.provider.value = "ollama";
+  nodes.provider.onchange();
+  finish({signedIn: true, email: "stale@example.test"});
+  await Promise.resolve();
+  assert.equal(nodes.accountStatus.hidden, true);
+  assert.equal(nodes.accountStatus.textContent, "");
 });
 
 test("errors and input limits leave draft usable for a manual save or retry", async () => {

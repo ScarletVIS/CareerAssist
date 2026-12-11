@@ -35,8 +35,8 @@ fn library(db: Db<'_>) -> Result<Library, String> {
     with_db(db, store::library)
 }
 #[tauri::command]
-fn vacancy_cards(db: Db<'_>) -> Result<Vec<store::vacancy_cards::Card>, String> {
-    with_db(db, store::vacancy_cards::list)
+fn vacancy_cards(db: Db<'_>, id: Option<i64>) -> Result<Vec<store::vacancy_cards::Card>, String> {
+    with_db(db, |conn| store::vacancy_cards::list(conn, id))
 }
 #[tauri::command]
 fn save_vacancy(
@@ -187,7 +187,9 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             ai::ai_rewrite,
+            ai::vacancy::ai_analyze_vacancy,
             ai::ai_test_connection,
+            ai::ai_codex_account,
             ai::ai_login_codex,
             ai::ai_logout_codex,
             catalog_commands::catalog_list,

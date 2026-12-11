@@ -15,11 +15,14 @@
 #due-count:not(:empty){margin-top:.25rem;color:var(--warning);font-size:.78rem}
 
 .intake-config,.intake-review,.intake-card details[open]{display:grid;gap:.75rem}
-.intake-card label.intake-choice{display:flex;align-items:center;gap:.6rem;font-size:1.1rem}
-.intake-choice input[type=checkbox]{width:auto}
+.workspace-form label.intake-choice{display:flex;align-items:center;gap:.6rem}
+.intake-card label.intake-choice{font-size:1.1rem}
 .intake-card{display:grid;gap:.65rem}
 .intake-review{margin-top:1.25rem}
 .intake-review .actions{align-items:end}
+.intake-ai-state:not(:empty){color:var(--error)}
+.intake-requirements,.intake-requirements fieldset{display:grid;gap:.65rem}
+.intake-review [role=status]:empty,.intake-ai-state:empty{display:none}
 
 .profile-form{max-width:52rem}
 .profile-section{min-width:0;display:grid;gap:.8rem;border-top:1px solid var(--line);padding:.65rem 0 .5rem}
@@ -36,3 +39,4 @@
 .settings-section h2{margin-bottom:1rem}
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form [role=status]:empty{display:none}
+.settings-section .workspace-form .codex-account{overflow-wrap:anywhere}

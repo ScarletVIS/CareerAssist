@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {editVacancyDetails, formatVacancyPay} from "../../desktop/components/fit.mjs";
-import {vacancyCards} from "../../desktop/components/vacancy-cards.mjs";
+import {vacancyCards, vacancyDetail} from "../../desktop/components/vacancy-cards.mjs";
 
 class Element {
   children = [];
@@ -25,7 +25,7 @@ test("vacancy pay distinguishes a range, one bound, and an exact amount", () => 
   assert.equal(formatVacancyPay({salary: null}, "en"), "");
 });
 
-test("cards cap visible skills, preserve the whole skill set for editing and show zero as a score", () => {
+test("preview cards cap skills, show zero as a score and open through the only button", () => {
   const items = [
     {id: 1, title: "Rust engineer", company: "Example", skills: Array.from({length: 12}, (_, i) => `Skill ${i + 1}`),
       location: "Krasnoyarsk", workFormat: "remote", employmentType: "partTime", description: "Develop desktop tools", source: "example.org",
@@ -35,11 +35,11 @@ test("cards cap visible skills, preserve the whole skill set for editing and sho
   const visits = [];
   globalThis.document = {createElement: tag => new Element(tag)};
   try {
-    const grid = vacancyCards(items, {lang: "en", openReport: id => visits.push(id), edit: item => visits.push(item.skills.length)});
+    const grid = vacancyCards(items, {lang: "en", open: id => visits.push(id)});
     const [populated, empty] = grid.children;
     const nodes = populated.descendants();
     const copy = nodes.map(node => node.textContent);
-    for (const value of ["Rust engineer", "Example", "Krasnoyarsk", "Work arrangement", "Remote",
+    for (const value of ["Rust engineer", "Example", "Krasnoyarsk", "Work format", "Remote",
       "Employment type", "Part-time", "example.org", "Develop desktop tools",
       "0/100", "Matching skills 0/12", "+2"]) assert.ok(copy.includes(value), value);
     assert.equal(nodes.filter(node => node.className === "tag").length, 10);
@@ -47,9 +47,30 @@ test("cards cap visible skills, preserve the whole skill set for editing and sho
     assert.equal(empty.descendants().find(node => node.tagName === "strong").textContent, "—");
     const emptyEmployment = empty.descendants().find(node => node.textContent === "Employment type");
     assert.equal(emptyEmployment.parentElement.children[1].textContent, "Unspecified");
-    nodes.find(node => node.textContent === "Report").onclick();
-    nodes.find(node => node.textContent === "Edit").onclick();
-    assert.deepEqual(visits, [1, 12]);
+    const buttons = nodes.filter(node => node.tagName === "button");
+    assert.equal(buttons.length, 1);
+    assert.equal(buttons[0].textContent, "Rust engineer");
+    buttons[0].onclick();
+    assert.deepEqual(visits, [1]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("full cards show every skill, both descriptions and saved analysis", () => {
+  const original = `Develop desktop tools\n${"Original source text. ".repeat(40)}`;
+  const item = {id: 1, title: "Rust engineer", skills: Array.from({length: 12}, (_, i) => `Skill ${i + 1}`),
+    employmentType: "partTime", salaryMin: 100, salaryBasisUnknown: true, customDescription: "Edited description",
+    requirements: {months: 24, languages: [{code: "en", level: "b2"}], seniority: "senior"}};
+  globalThis.document = {createElement: tag => new Element(tag)};
+  try {
+    const card = vacancyDetail(item, [{description: original, analysis: "Remote development role", url: "https://example.org/jobs/1"}], "en");
+    const nodes = card.descendants();
+    const copy = nodes.map(node => node.textContent);
+    for (const value of ["Part-time", "Pay · Tax basis unspecified", "24 mo.", "EN B2", "senior", "Edited description", "AI analysis", "Remote development role",
+      original, "https://example.org/jobs/1", "Skill 12"]) assert.ok(copy.includes(value), value);
+    assert.equal(nodes.filter(node => node.className === "tag").length, 12);
+    assert.ok(!copy.includes("+2"));
   } finally {
     delete globalThis.document;
   }

@@ -72,12 +72,12 @@ fn failed_edit_rolls_back_record_and_links() {
 #[test]
 fn later_schema_is_preserved() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch("PRAGMA user_version=9").unwrap();
+    db.execute_batch("PRAGMA user_version=10").unwrap();
     assert!(initialize(&mut db).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
 }
 
@@ -199,7 +199,7 @@ fn migration_from_v2_keeps_existing_application_without_inventing_history() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
 }
 

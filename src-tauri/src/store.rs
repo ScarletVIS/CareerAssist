@@ -37,7 +37,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=8).contains(&version) {
+    if !(0..=9).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -70,6 +70,9 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 8 {
         tx.execute_batch(include_str!("schema-v8.sql"))?;
+    }
+    if version < 9 {
+        tx.execute_batch(include_str!("schema-v9.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -122,7 +125,7 @@ pub fn save_job_with_details(
     };
     let id = write_job(&tx, &job, unknown_skills)?;
     if let Some(details) = details {
-        fit::save_vacancy_details(&tx, id, details)?;
+        fit::save_vacancy_details(&tx, id, details, None)?;
     }
     tx.commit()?;
     Ok(id)
@@ -210,13 +213,14 @@ pub fn library(conn: &mut Connection) -> Result<Library> {
     Ok(snapshot)
 }
 
-fn read_jobs(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Job>> {
+fn read_jobs(tx: &rusqlite::Transaction, id: Option<i64>) -> rusqlite::Result<Vec<Job>> {
     let mut stmt = tx.prepare(
         "SELECT v.id, v.title, v.company, s.name
          FROM vacancy v LEFT JOIN vacancy_skill vs ON vs.vacancy_id = v.id
-         LEFT JOIN skill s ON s.id = vs.skill_id ORDER BY v.id DESC, s.normalized",
+         LEFT JOIN skill s ON s.id = vs.skill_id
+         WHERE v.id BETWEEN ?1 AND ?2 ORDER BY v.id DESC, s.normalized",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([id.unwrap_or(i64::MIN), id.unwrap_or(i64::MAX)])?;
     let mut jobs: Vec<Job> = Vec::new();
     while let Some(row) = rows.next()? {
         let id = Some(row.get(0)?);
@@ -236,7 +240,7 @@ fn read_jobs(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Job>> {
 }
 
 fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
-    let vacancies = read_jobs(tx)?;
+    let vacancies = read_jobs(tx, None)?;
     let cases = tx
         .prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
         .query_map([], |r| {

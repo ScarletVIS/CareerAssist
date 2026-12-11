@@ -9,6 +9,7 @@ class Element {
     this.children = [];
     this.value = "";
   }
+  get valueAsNumber() { return Number(this.value); }
   append(...elements) {
     for (const element of elements) {
       element.parentElement = this;
@@ -45,10 +46,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond) {
+function setup(respond, aiPreferences) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang: "en", aiPreferences, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -68,6 +69,91 @@ function setup(respond) {
     submit: () => find(el => el.tag === "form").onsubmit({preventDefault() {}}),
     refreshes: () => refreshes, leave: () => {active = false;}};
 }
+
+test("AI enriches pasted vacancies before confirmation and keeps the source stable", async t => {
+  installDom(t);
+  const description = "HIRING\nStudio North builds tools in Tbilisi. Rust required. 4,000 GEL monthly.";
+  const ui = setup(command => command === "ai_analyze_vacancy" ? {
+    title: "Platform engineer", company: "Studio North", skills: ["Rust"],
+    metadata: {location: "Tbilisi", salaryMin: 4000, salary: 4000, currency: "GEL", period: "month"},
+    conditions: {months: 24, seniority: "middle", languages: [{code: "en", level: "b2"}]},
+    analysis: "Build tools. Ask about the tax basis.",
+  } : {id: 12, existing: false}, {provider:"codex"});
+  ui.field("Vacancy text or JobSpy CSV").value = description;
+  await ui.submit();
+  assert.deepEqual(ui.calls, [["ai_analyze_vacancy", {provider: "codex", language: "en",
+    posting: {title: "HIRING", company: "", skills: [], description}}]]);
+  assert.equal(ui.field("Vacancy title").value, "Platform engineer");
+  assert.equal(ui.field("Required skills, comma-separated").value, "Rust");
+  assert.equal(ui.field("City or region").value, "Tbilisi");
+  assert.equal(ui.field("AI analysis").value, "Build tools. Ask about the tax basis.");
+  ui.field("Company").value = "Studio North Ltd.";
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls[1], ["save_intake", {
+    item: {title: "Platform engineer", company: "Studio North Ltd.", skills: ["Rust"], url: "", description,
+      metadata: {location: "Tbilisi", salaryMin: 4000, salary: 4000, currency: "GEL", period: "month", salaryBasisUnknown: true}},
+    original: {title: "HIRING", company: "", skills: [], url: "", description},
+    conditions: {months: 24, seniority: "middle", languages: [{code: "en", level: "b2", certificate: ""}]},
+    analysis: "Build tools. Ask about the tax basis.",
+  }]);
+});
+
+test("source preview keeps structured fields and can retry a failed AI analysis", async t => {
+  installDom(t);
+  const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salary: 5000, currency: "USD", period: "month", salaryNet: true};
+  let attempts = 0;
+  const ui = setup(command => {
+    if (command === "headhunter_vacancies") {
+      return [{title: "Engineer", company: "Example", description: "Build tools with Rust.",
+        skills: ["SQL"], url: "https://hh.ru/vacancy/7", metadata}];
+    }
+    if (command === "save_intake") return {id: 7, existing: false};
+    if (++attempts === 1) throw new Error("Провайдер недоступен / Provider offline");
+    return {title: "Different title", company: "Different company", skills: ["Rust", "sql"],
+      metadata: {location: "Moscow", workFormat: "office", currency: "RUB", salary: 100000},
+      analysis: "Build tools."};
+  }, {provider: "ollama", models: {ollama: "fixture"}});
+  ui.provider("hh");
+  ui.field("Search terms or an hh.ru vacancy URL").value = "https://hh.ru/vacancy/7";
+  ui.field("hh.ru application developer email").value = "dev@example.com";
+  await ui.submit();
+  ui.find(el => el.textContent === "Provider offline");
+  assert.equal(ui.field("City or region").value, "Krasnoyarsk");
+  await ui.click("Analyze selected");
+  await ui.click("Save selected");
+  const saved = ui.calls.at(-1)[1];
+  assert.equal(saved.item.title, "Engineer");
+  assert.equal(saved.item.company, "Example");
+  assert.deepEqual(saved.item.metadata, metadata);
+  assert.deepEqual(saved.item.skills, ["SQL", "Rust"]);
+  assert.equal(saved.analysis, "Build tools.");
+});
+
+test("editing posting text clears unchanged AI suggestions and keeps reviewed pay and fields", async t => {
+  installDom(t);
+  const ui = setup(command => command === "ai_analyze_vacancy" ? {
+    title: "Engineer", company: "Example", skills: ["Rust"],
+    metadata: {location: "Tbilisi", salary: 4000, currency: "GEL", period: "month"},
+    conditions: {months: 24, languages: [{code: "en", level: "b2"}]},
+    analysis: "Build tools.",
+  } : {id: 1, existing: false}, {provider: "codex"});
+  ui.field("Vacancy text or JobSpy CSV").value = "HIRING\nUse Rust.";
+  await ui.submit();
+  ui.field("Company").value = "Reviewed company";
+  ui.field("Maximum pay offered").value = "4500";
+  ui.click("Add language");
+  const languages = tree(ui.cards()[0]).filter(el => el.tag === "label" && el.textContent === "Language code, e.g. en");
+  languages[1].children[0].value = "en";
+  ui.field("Description").value = "Different duties and requirements.";
+  ui.field("Description").oninput();
+  assert.equal(ui.field("City or region").value, "");
+  assert.equal(ui.field("Experience in months").value, "");
+  assert.equal(ui.field("Company").value, "Reviewed company");
+  assert.equal(ui.field("Maximum pay offered").valueAsNumber, 4500);
+  assert.equal(ui.field("Currency code, e.g. USD").value, "GEL");
+  assert.equal(ui.field("Required skills, comma-separated").value, "");
+  assert.equal(ui.field("AI analysis").parentElement.hidden, true);
+});
 
 test("batch preview is local, requires a title and saves only confirmed, edited rows", async t => {
   installDom(t);

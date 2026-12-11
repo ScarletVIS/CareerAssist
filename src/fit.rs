@@ -18,6 +18,8 @@ pub struct Conditions {
     pub salary_min: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub salary_net: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub salary_basis_unknown: bool,
     pub currency: String,
     pub period: String,
     pub seniority: String,
@@ -170,7 +172,9 @@ pub fn assess(
     let salary = candidate
         .salary
         .filter(|_| {
-            candidate.salary_net == vacancy.salary_net
+            !candidate.salary_basis_unknown
+                && !vacancy.salary_basis_unknown
+                && candidate.salary_net == vacancy.salary_net
                 && !candidate.currency.is_empty()
                 && candidate.currency == vacancy.currency
                 && !candidate.period.is_empty()
@@ -256,6 +260,9 @@ mod tests {
         assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
         vacancy.period = candidate.period.clone();
         assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, Some(0));
+        vacancy.salary_basis_unknown = true;
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
+        vacancy.salary_basis_unknown = false;
         candidate.salary_net = true;
         assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
     }

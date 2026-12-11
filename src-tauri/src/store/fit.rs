@@ -1,6 +1,6 @@
 use super::Result;
 pub(crate) use careerassist::fit::Conditions;
-use careerassist::fit::{Assessment, assess};
+use careerassist::fit::{Assessment, Language, assess};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -35,6 +35,16 @@ pub(crate) struct VacancyDetails {
     pub currency: String,
     pub period: String,
     pub salary_net: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub salary_basis_unknown: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Requirements {
+    pub months: Option<u32>,
+    pub languages: Vec<Language>,
+    pub seniority: String,
 }
 
 #[derive(Serialize)]
@@ -201,6 +211,7 @@ pub(super) fn save_vacancy_details(
     conn: &Connection,
     id: i64,
     details: &VacancyDetails,
+    requirements: Option<&Requirements>,
 ) -> Result<()> {
     let mut conditions = decode(
         conn.query_row(
@@ -217,6 +228,12 @@ pub(super) fn save_vacancy_details(
     conditions.currency = details.currency.trim().to_ascii_uppercase();
     conditions.period = details.period.trim().to_owned();
     conditions.salary_net = details.salary_net;
+    conditions.salary_basis_unknown = details.salary_basis_unknown;
+    if let Some(requirements) = requirements {
+        conditions.months = requirements.months;
+        conditions.languages.clone_from(&requirements.languages);
+        conditions.seniority.clone_from(&requirements.seniority);
+    }
     save(conn, Some(id), &conditions)?;
     write_card_fields(
         conn,

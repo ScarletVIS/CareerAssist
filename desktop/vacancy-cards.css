@@ -122,6 +122,13 @@
 .vacancy-card-full .vacancy-skills-heading h2, .vacancy-full-description h2 { font-size: 1rem; }
 .vacancy-full-description p { margin-top: .35rem; white-space: pre-wrap; }
 .vacancy-full-description small { display: block; margin-top: .35rem; }
+.vacancy-analysis-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+.vacancy-analysis [role=status]:empty { display: none; }
+.vacancy-analysis-result { display: grid; gap: .75rem; margin-top: .75rem; }
+.vacancy-analysis-result textarea { display: block; margin-top: .25rem; }
+.vacancy-analysis-fields { margin: 0; display: grid; gap: .45rem; }
+.vacancy-analysis-fields label { display: flex; align-items: baseline; gap: .5rem; }
+.vacancy-analysis-fields small { margin: 0; }
 
 #vacancy-fields { margin-top: 1rem; }
 #vacancy-details { margin-top: .65rem; gap: .65rem; }

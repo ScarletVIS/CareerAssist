@@ -1,15 +1,19 @@
 pub(crate) mod backup;
 pub(crate) mod catalog;
 pub(crate) mod chat;
+pub(crate) mod cv_import;
 pub(crate) mod documents;
 pub(crate) mod experience;
 pub(crate) mod fit;
 pub(crate) mod import;
 pub(crate) mod intake;
+pub(crate) mod linkedin_searches;
 mod report;
 mod skills;
+pub(crate) mod telegram_channels;
 #[cfg(test)]
 mod tests;
+pub(crate) mod vacancy_analysis;
 pub(crate) mod vacancy_cards;
 pub(crate) mod workspace;
 
@@ -37,7 +41,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=9).contains(&version) {
+    if !(0..=11).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -74,8 +78,23 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 9 {
         tx.execute_batch(include_str!("schema-v9.sql"))?;
     }
+    if version < 10 {
+        tx.execute_batch(include_str!("schema-v10.sql"))?;
+        intake::backfill_dedup_keys(&tx)?;
+    }
+    if version < 11 {
+        tx.execute_batch(include_str!("schema-v11.sql"))?;
+    }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+fn drop_v11_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE linkedin_search_post; DROP TABLE linkedin_search; DROP TABLE linkedin_cooldown;",
+    )
+    .unwrap();
 }
 
 #[derive(Serialize, Deserialize)]
@@ -85,7 +104,7 @@ pub struct Job {
     pub company: String,
     pub skills: Vec<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Story {
     pub id: Option<i64>,
     pub title: String,
@@ -170,7 +189,19 @@ pub fn save_story_with_details(
     details: Option<&experience::StoryDetails>,
 ) -> Result<i64> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let id = write_story(&tx, &story)?;
+    let allow_unknown_skills = if story.skills.is_empty()
+        && let Some(id) = story.id
+    {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM story WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM story_skill WHERE story_id=?1))",
+            [id],
+            |row| row.get(0),
+        )?
+    } else {
+        false
+    };
+    let id = write_story(&tx, &story, allow_unknown_skills)?;
     if let Some(details) = details {
         experience::write_story_details(&tx, id, details)?;
     }
@@ -178,9 +209,13 @@ pub fn save_story_with_details(
     Ok(id)
 }
 
-fn write_story(tx: &rusqlite::Transaction, story: &Story) -> Result<i64> {
+fn write_story(
+    tx: &rusqlite::Transaction,
+    story: &Story,
+    allow_unknown_skills: bool,
+) -> Result<i64> {
     let title = story.title.trim();
-    if story.skills.is_empty() {
+    if story.skills.is_empty() && !allow_unknown_skills {
         return Err("Добавьте хотя бы один навык.".into());
     }
     if title.is_empty() {

@@ -3,10 +3,16 @@ use super::*;
 #[test]
 fn claude_receives_just_the_prompt_and_key_on_its_https_endpoint() {
     let client = client().unwrap();
-    let req = claude_request(&client, "Synthetic draft", "example-model", "example-key")
-        .unwrap()
-        .build()
-        .unwrap();
+    let req = claude_request(
+        &client,
+        "Synthetic draft",
+        "example-model",
+        "example-key",
+        4096,
+    )
+    .unwrap()
+    .build()
+    .unwrap();
     assert_eq!(req.url().as_str(), CLAUDE_MESSAGES);
     assert_eq!(req.headers()["x-api-key"], "example-key");
     assert!(req.headers()["x-api-key"].is_sensitive());
@@ -16,7 +22,7 @@ fn claude_receives_just_the_prompt_and_key_on_its_https_endpoint() {
         body,
         json!({"messages":[{"role":"user", "content":"Synthetic draft"}],"model":"example-model","max_tokens":4096})
     );
-    assert!(claude_request(&client, "", "", "bad\nheader").is_err());
+    assert!(claude_request(&client, "", "", "bad\nheader", 4096).is_err());
 }
 
 #[test]
@@ -37,7 +43,7 @@ fn ollama_uses_an_explicit_local_source_even_for_the_default_tag() {
     ] {
         assert!(local_model(name).is_err(), "{name}");
     }
-    let req = ollama_request(&client().unwrap(), "Synthetic draft", "demo:3b")
+    let req = ollama_request(&client().unwrap(), "Synthetic draft", "demo:3b", 8192)
         .unwrap()
         .build()
         .unwrap();
@@ -49,6 +55,7 @@ fn ollama_uses_an_explicit_local_source_even_for_the_default_tag() {
         json!([{"role":"user","content":"Synthetic draft"}])
     );
     assert_eq!(body["stream"], false);
+    assert_eq!(body["options"]["num_predict"], 8192);
     assert!(body.get("tools").is_none());
 }
 

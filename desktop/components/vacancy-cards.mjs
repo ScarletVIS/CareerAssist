@@ -118,7 +118,7 @@ export function vacancyCards(items, {lang, open}) {
   return grid;
 }
 
-export function vacancyDetail(item, sources, lang) {
+export function vacancyDetail(item, sources, lang, analysisPanel) {
   const t = key => text(lang, key);
   const card = node("article", null, "vacancy-card vacancy-card-full");
   const {top, title} = cardHeader(item, t);
@@ -132,8 +132,9 @@ export function vacancyDetail(item, sources, lang) {
     description.append(node("h2", t("vacancyDescription")), node("p", item.customDescription));
     card.append(description);
   }
+  if (analysisPanel) card.append(analysisPanel);
   for (const source of sources) {
-    if (source.analysis) {
+    if (source.analysis && !analysisPanel) {
       const analysis = node("section", null, "vacancy-full-description");
       analysis.append(node("h2", t("vacancyAnalysis")), node("p", source.analysis));
       card.append(analysis);

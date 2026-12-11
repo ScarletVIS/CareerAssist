@@ -32,6 +32,7 @@ In **Settings → Appearance**, choose the interface language and a light, dark,
 ### Profile, job fit, and backups
 
 - **Profile** stores your name, professional headline, experience, job preferences, target roles and levels, contacts, languages and certificates, and education. Open **Profile → General résumé** and select **Compose general résumé** to draft one from your profile. You can include selected cases, edit the text, and save a version.
+- **CV import** is available from Profile and Experience. Choose a searchable PDF, DOCX, TXT, or Markdown file up to 5 MB, or paste the text. **Analyze CV** sends the displayed text to the configured AI provider. Review the proposed fields, edit them, and select what to save. The import fills blank profile fields and adds skills, workplaces, projects, cases, and achievements to their respective sections. For a scan, extract the text first and paste it into the import dialog.
 - **Job fit** uses your profile and case skills, experience, languages, location and work arrangement, compensation, and seniority. Enter experience in months and use gross pay, currency, and pay period for compensation comparisons. The report takes your city and preferred work arrangement from your profile.
 - **JSON import** accepts jobAssist v2 [vacancy](examples/vacancy.json) and [experience](examples/experience.json) files. Review the records and skills before importing. Workplaces and projects are imported as cases. The desktop report uses required skills. Experience requirements, alternatives, and preferred skills appear in the preview for you to review. Exact duplicates are skipped.
 - **Backups** export your collection to a portable JSON file. Check the record counts before restoring a backup, which replaces the entire local collection, including your profile, preferences, applications, history, document versions, vacancy chats, and catalog links. To add records to your current collection, use the jobAssist import.
@@ -46,12 +47,14 @@ Open **Vacancies → Paste and find vacancies**. Paste one or more job postings,
 |---|---|
 | hh.ru | Enter keywords or a link to a search or posting. Provide the contact email for the hh.ru app developer and a token if required. Search results contain excerpts. Individual postings include the full description and skills. |
 | Telegram | Enter a public channel URL such as `https://t.me/s/channel` or a post URL. Pick vacancies from recent available text posts. You can filter by text before loading the preview. |
-| LinkedIn via Apify | Enter keywords or a LinkedIn Jobs URL with a `keywords` parameter, an Apify token, and a result count. Each search starts one paid run with a USD 1 event-charge limit. After a timeout, check the Apify run history before trying again. [Actor pricing](https://apify.com/ivanvs/fast-linkedin-job-scraper/pricing) |
+| LinkedIn | Enter keywords or a LinkedIn Jobs search URL with a `keywords` parameter and set a maximum of 1–100 results. The app searches public LinkedIn pages directly without a token. The public results may contain fewer vacancies than requested. Some postings may lack descriptions. |
 | Greenhouse, Lever, and Ashby | Enter the HTTPS URL of a company job board or an individual posting. You can filter a board by job title. |
 | We Work Remotely and Himalayas | Choose a feed and result count. Use title keywords to narrow the results by role. [We Work Remotely](https://weworkremotely.com/remote-job-rss-feed) · [Himalayas](https://himalayas.app/docs/remote-jobs-rss) |
 | Custom source | Enter up to 10 public HTTPS URLs, one per line. Use direct URLs for RSS, Atom, or HTML with JSON-LD `JobPosting` markup. CareerAssist saves named sources on this device. For other sites, paste the posting text. |
 
 Review the title, company, description, and skills in the preview. Deselect unwanted entries and click **Save selected**. You can fill in missing skills later. Reimporting the same URL preserves local edits. For entries without URLs, duplicates are detected by matching the confirmed fields. The report retains the description and source URL after restart. Import tokens are used in the open form.
+
+To check LinkedIn automatically, open **LinkedIn → Scheduled searches** and save a query with an interval from 30 minutes to 7 days. While CareerAssist is open, it checks for recent vacancies and stops paging when it reaches previously seen results. Open **Review vacancies** to save or dismiss selected postings. If LinkedIn responds with HTTP 429, CareerAssist waits before sending further LinkedIn requests. Results received so far remain available for review. The schedule and queue stay in the local database when you transfer your collection between profiles using a JSON backup.
 
 ### jobAssist catalog
 

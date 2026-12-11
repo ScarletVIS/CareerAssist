@@ -1,12 +1,13 @@
 use super::{
-    MAX_SAFE_ID, Result, catalog, chat, documents, experience, fit, intake,
+    MAX_SAFE_ID, Result, catalog, chat, documents, experience, fit, intake, telegram_channels,
+    vacancy_analysis,
     workspace::{self, Application, Profile},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,6 +30,18 @@ struct Backup {
     chat_turns: Option<Vec<chat::Turn>>,
     #[serde(rename = "intakeSources")]
     intake_sources: Option<Vec<intake::Entry>>,
+    #[serde(
+        default,
+        rename = "vacancyAnalyses",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    vacancy_analyses: Vec<vacancy_analysis::Entry>,
+    #[serde(
+        default,
+        rename = "telegramChannels",
+        skip_serializing_if = "Option::is_none"
+    )]
+    telegram_channels: Option<telegram_channels::Snapshot>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +129,8 @@ impl Backup {
                 pending_publications: Some(Vec::new()),
                 chat_turns: Some(Vec::new()),
                 intake_sources: Some(Vec::new()),
+                vacancy_analyses: Vec::new(),
+                telegram_channels: None,
             }),
             2..=VERSION => serde_json::from_str(json),
             other => {
@@ -175,7 +190,7 @@ impl Backup {
         let mut case_ids = HashSet::new();
         for case in &self.cases {
             valid_id(case.id, &mut case_ids)?;
-            valid_card(&case.title, &case.skill_ids, &skill_ids, false)?;
+            valid_card(&case.title, &case.skill_ids, &skill_ids, true)?;
         }
         documents::validate(&self.documents, &vacancy_ids, &case_ids, &tracked)?;
         self.tracker.validate(&tracked)?;
@@ -197,7 +212,9 @@ impl Backup {
         }
         match (self.version, self.intake_sources.as_deref()) {
             (2 | 3, None) => {}
-            (4..=VERSION, Some(entries)) => intake::validate(entries, &vacancy_ids)?,
+            (4..=VERSION, Some(entries)) => {
+                intake::validate(entries, &vacancy_ids, self.version >= 9)?
+            }
             _ => return Err("Ошибка структуры резервной копии: intakeSources.".into()),
         }
         match (self.version, &self.experience) {
@@ -206,6 +223,17 @@ impl Backup {
                 experience::validate(snapshot, &case_ids, &normalized_names)?
             }
             _ => return Err("Ошибка структуры резервной копии: experience.".into()),
+        }
+        if self.version < 9
+            && (!self.vacancy_analyses.is_empty() || self.telegram_channels.is_some())
+        {
+            return Err(
+                "Ошибка структуры резервной копии: vacancyAnalyses / telegramChannels.".into(),
+            );
+        }
+        vacancy_analysis::validate(&self.vacancy_analyses, &vacancy_ids)?;
+        if let Some(channels) = &self.telegram_channels {
+            telegram_channels::validate(channels)?;
         }
         Ok(())
     }
@@ -305,6 +333,9 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
     let pending_publications = Some(catalog::pending(&tx)?);
     let chat_turns = Some(chat::snapshot(&tx)?);
     let intake_sources = Some(intake::snapshot(&tx)?);
+    let vacancy_analyses = vacancy_analysis::snapshot(&tx)?;
+    let channels = telegram_channels::snapshot(&tx)?;
+    let telegram_channels = (!channels.is_empty()).then_some(channels);
     tx.commit()?;
     let backup = Backup {
         version: VERSION,
@@ -321,6 +352,8 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
         pending_publications,
         chat_turns,
         intake_sources,
+        vacancy_analyses,
+        telegram_channels,
     };
     backup.validate()?;
     Ok(serde_json::to_string_pretty(&backup)?)
@@ -395,6 +428,14 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     if let Some(entries) = &backup.intake_sources {
         intake::restore(&tx, entries)?;
     }
+    vacancy_analysis::restore(&tx, &backup.vacancy_analyses)?;
+    telegram_channels::restore(
+        &tx,
+        backup
+            .telegram_channels
+            .as_ref()
+            .unwrap_or(&Default::default()),
+    )?;
     tx.commit()?;
     Ok(backup.summary())
 }

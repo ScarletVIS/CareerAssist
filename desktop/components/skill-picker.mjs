@@ -82,6 +82,7 @@ export function createSkillPicker({input, addButton, chips, suggestions, createB
   addButton.onclick = () => { add(input.value); input.focus(); };
 
   return {
+    get names() { return draft.names; },
     reset(names, available) {
       draft = new SkillSelection(names);
       catalog = available;

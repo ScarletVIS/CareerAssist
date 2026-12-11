@@ -3,43 +3,49 @@ use careerassist::fit::GRADES;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ProfileDetails {
-    family_name: String,
-    country: String,
+    pub(in crate::store) family_name: String,
+    pub(in crate::store) country: String,
     writing_form: String,
     employment: Vec<String>,
     search_countries: Vec<String>,
     visa_status: String,
     desired_salary: Option<u32>,
-    positions: Vec<Position>,
-    contacts: Vec<Contact>,
-    education: Vec<Education>,
+    pub(in crate::store) positions: Vec<Position>,
+    pub(in crate::store) contacts: Vec<Contact>,
+    pub(in crate::store) education: Vec<Education>,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Position {
-    title: String,
-    level: String,
+pub(in crate::store) struct Position {
+    pub(in crate::store) title: String,
+    #[serde(default)]
+    pub(in crate::store) level: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct Contact {
-    kind: String,
-    value: String,
-    primary: bool,
+pub(in crate::store) struct Contact {
+    pub(in crate::store) kind: String,
+    pub(in crate::store) value: String,
+    #[serde(default)]
+    pub(in crate::store) primary: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Education {
+pub(in crate::store) struct Education {
     institution: String,
+    #[serde(default)]
     degree: String,
+    #[serde(default)]
     specialty: String,
+    #[serde(default)]
     start_date: String,
+    #[serde(default)]
     end_date: String,
 }
 
@@ -48,7 +54,7 @@ fn country_code(value: &str) -> bool {
 }
 
 impl ProfileDetails {
-    pub(super) fn is_empty(&self) -> bool {
+    pub(in crate::store) fn is_empty(&self) -> bool {
         self == &Self::default()
     }
 

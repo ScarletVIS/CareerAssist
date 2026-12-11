@@ -30,7 +30,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Entry {
     pub id: Option<i64>,
@@ -91,7 +91,7 @@ fn valid_month(value: &str) -> bool {
 }
 
 impl Entry {
-    fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<()> {
         if self.title.trim().is_empty()
             || (self.kind == Kind::Workplace && self.company.trim().is_empty())
         {
@@ -240,7 +240,7 @@ pub(crate) fn snapshot(tx: &Transaction) -> Result<Snapshot> {
     })
 }
 
-fn write_entry(tx: &Transaction, entry: &Entry) -> Result<i64> {
+pub(super) fn write_entry(tx: &Transaction, entry: &Entry) -> Result<i64> {
     entry.validate()?;
     let workplace = direct_workplace(entry.workplace_id, entry.project_id, |id| lookup(tx, id))?;
     let id = tx.query_row(

@@ -36,7 +36,7 @@ fn round_trip_preserves_ids_links_unused_skills_profile_and_tracker() {
     let snapshot = export(&mut source).unwrap();
     let report_before = report(&mut source, 7).unwrap();
     let data: Value = serde_json::from_str(&snapshot).unwrap();
-    assert_eq!(data["version"], 8);
+    assert_eq!(data["version"], 9);
     for key in ["skills", "vacancies", "cases", "profile", "applications"] {
         assert_eq!(data[key], example()[key], "{key}");
     }
@@ -64,12 +64,51 @@ fn empty_library_and_copy_without_workspace_fields_can_be_restored() {
 }
 
 #[test]
+fn channels_and_repeated_analysis_round_trip_with_the_original_vacancy_id() {
+    let mut source = database();
+    restore(&mut source, &example().to_string()).unwrap();
+    let mut v8: Value = serde_json::from_str(&export(&mut source).unwrap()).unwrap();
+    v8["version"] = json!(8);
+    vacancy_analysis::save(&mut source, 7, "Use Rust for platform work.", None).unwrap();
+    telegram_channels::save(&source, "@example_jobs", 60, "rust", true).unwrap();
+    let check = telegram_channels::begin(&source, "example_jobs", 1000, false)
+        .unwrap()
+        .unwrap();
+    let post = intake::Draft {
+        title: "Rust engineer".into(),
+        company: String::new(),
+        skills: Vec::new(),
+        description: "Maintain the Rust release tools used by the platform team.".into(),
+        url: "https://t.me/example_jobs/40".into(),
+        metadata: None,
+    };
+    telegram_channels::complete(&mut source, &check, 1001, Ok(std::slice::from_ref(&post)))
+        .unwrap();
+    let backup = export(&mut source).unwrap();
+
+    let mut dest = database();
+    restore(&mut dest, &backup).unwrap();
+    assert_eq!(export(&mut dest).unwrap(), backup);
+    assert_eq!(
+        vacancy_analysis::get(&dest, 7).unwrap().as_deref(),
+        Some("Use Rust for platform work.")
+    );
+    assert_eq!(
+        telegram_channels::pending(&dest, "example_jobs").unwrap(),
+        [post]
+    );
+    restore(&mut dest, &v8.to_string()).unwrap();
+    assert!(vacancy_analysis::get(&dest, 7).unwrap().is_none());
+    assert!(telegram_channels::list(&dest).unwrap().is_empty());
+}
+
+#[test]
 fn invalid_json_references_and_versions_leave_data_untouched() {
     let mut db = database();
     restore(&mut db, &example().to_string()).unwrap();
     let before = export(&mut db).unwrap();
     for (pointer, replacement) in [
-        ("/version", json!(9)),
+        ("/version", json!(10)),
         ("/skills/1/id", json!(10)),
         ("/cases/0/id", json!(9_007_199_254_740_993_i64)),
         ("/skills/1/name", json!("RUST")),

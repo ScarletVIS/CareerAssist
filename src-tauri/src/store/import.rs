@@ -99,7 +99,7 @@ pub(crate) fn preview(kind: Kind, json: &str) -> Result<Draft> {
     Ok(draft)
 }
 
-fn keys(names: &[String]) -> BTreeSet<String> {
+pub(super) fn keys(names: &[String]) -> BTreeSet<String> {
     names
         .iter()
         .map(|n| {
@@ -163,7 +163,7 @@ pub(crate) fn apply(conn: &mut Connection, draft: Draft) -> Result<Imported> {
             s.result.trim().to_owned(),
             keys(&s.skills),
         )) {
-            write_story(&tx, &s)?;
+            write_story(&tx, &s, false)?;
             added += 1;
         }
     }

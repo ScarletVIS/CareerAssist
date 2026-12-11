@@ -230,6 +230,13 @@ a{color:var(--accent);text-underline-offset:3px}
 #backup-error{color:var(--error)}
 nav button span[data-i18n]{color:inherit}
 dialog article { margin:1rem 0; padding:.6rem 0; border-top:1px solid var(--line) }
+#cv-import-dialog{width:min(46rem,94vw)}
+#cv-import-dialog .cv-import-review{display:grid;gap:.8rem}
+#cv-import-dialog .cv-import-review:empty,#cv-import-dialog p:empty{display:none}
+#cv-import-dialog .cv-import-record{margin:.65rem 0;padding:.5rem 0}
+#cv-import-dialog .cv-import-record :is(summary,label){margin-top:.45rem}
+#cv-import-dialog .intake-choice{display:flex;align-items:center;gap:.45rem}
+#cv-import-dialog footer{justify-content:flex-end;margin-top:1rem}
 
 #case-context,#case-reflection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 .8rem}
 #case-context label:last-child{grid-column:1/-1}

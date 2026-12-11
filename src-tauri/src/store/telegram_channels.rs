@@ -1,0 +1,424 @@
+use super::{
+    Result,
+    intake::{
+        Draft, canonical_telegram_post, description_identity, find_duplicate,
+        remember_duplicate_link,
+    },
+};
+use crate::telegram::{canonical_public_post, channel_name};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+const NOT_FOUND: &str = "Канал Telegram не найден. / Telegram channel not found.";
+const INVALID_POST: &str = "Проверьте ссылку на сообщение канала. / Check the channel post link.";
+const STALE_SCAN: &str = "Настройки канала изменились во время проверки. Запустите её снова. / Channel settings changed during the check. Run it again.";
+const INVALID_BACKUP: &str =
+    "Некорректный список Telegram-каналов в копии. / Invalid Telegram channel list in backup.";
+const DISPLAY_LIMIT: usize = 100;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Channel {
+    channel: String,
+    interval_minutes: i64,
+    filter: String,
+    enabled: bool,
+    last_checked: Option<i64>,
+    last_error: Option<String>,
+    pending: i64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Check {
+    id: i64,
+    revision: i64,
+    filter: String,
+    pub(crate) channel: String,
+}
+
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanResult {
+    pub(crate) added: usize,
+    pub(crate) existing: usize,
+}
+
+const CHANNEL_QUERY: &str =
+    "SELECT c.channel,c.interval_minutes,c.filter,c.enabled,c.last_checked,c.last_error,
+            (SELECT COUNT(*) FROM telegram_channel_post p WHERE p.channel_id=c.id AND p.dismissed=0)
+     FROM telegram_channel c";
+
+fn read_channel(row: &rusqlite::Row<'_>) -> rusqlite::Result<Channel> {
+    Ok(Channel {
+        channel: row.get(0)?,
+        interval_minutes: row.get(1)?,
+        filter: row.get(2)?,
+        enabled: row.get(3)?,
+        last_checked: row.get(4)?,
+        last_error: row.get(5)?,
+        pending: row.get(6)?,
+    })
+}
+
+pub(crate) fn list(conn: &Connection) -> Result<Vec<Channel>> {
+    let mut stmt = conn.prepare(&format!("{CHANNEL_QUERY} ORDER BY c.channel"))?;
+    Ok(stmt
+        .query_map([], read_channel)?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn check_settings(interval_minutes: i64, filter: &str) -> Result<()> {
+    if !(5..=10_080).contains(&interval_minutes) {
+        return Err(
+            "Укажите интервал от 5 минут до 7 суток. / Enter an interval from 5 minutes to 7 days."
+                .into(),
+        );
+    }
+    if filter.chars().count() > 200 || filter.chars().any(char::is_control) {
+        return Err("Введите фильтр длиной до 200 символов в одной строке. / Enter a single-line filter up to 200 characters.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn save(
+    conn: &Connection,
+    input: &str,
+    interval_minutes: i64,
+    filter: &str,
+    enabled: bool,
+) -> Result<Channel> {
+    let channel = channel_name(input)?;
+    let filter = filter.trim();
+    check_settings(interval_minutes, filter)?;
+    conn.execute(
+        "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(channel) DO UPDATE SET
+         interval_minutes=excluded.interval_minutes, filter=excluded.filter, enabled=excluded.enabled,
+         last_checked=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_checked END,
+         last_error=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_error END,
+         revision=revision+1 WHERE telegram_channel.interval_minutes<>excluded.interval_minutes
+             OR telegram_channel.filter<>excluded.filter OR telegram_channel.enabled<>excluded.enabled",
+        params![channel, interval_minutes, filter, enabled],
+    )?;
+    Ok(conn.query_row(
+        &format!("{CHANNEL_QUERY} WHERE c.channel=?1"),
+        [&channel],
+        read_channel,
+    )?)
+}
+
+pub(crate) fn remove(conn: &Connection, input: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM telegram_channel WHERE channel=?1",
+        [channel_name(input)?],
+    )?;
+    Ok(())
+}
+
+const DUE: &str = "enabled=1 AND (last_checked IS NULL OR last_checked<=?1-interval_minutes*60 OR last_checked>?1)";
+
+pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT channel FROM telegram_channel WHERE {DUE} ORDER BY last_checked,channel"
+    ))?;
+    Ok(stmt
+        .query_map([now], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(crate) fn begin(
+    conn: &Connection,
+    channel: &str,
+    now: i64,
+    force: bool,
+) -> Result<Option<Check>> {
+    let check = conn
+        .query_row(
+            &format!(
+                "SELECT id,revision,filter FROM telegram_channel WHERE channel=?2 AND (?3 OR ({DUE}))"
+            ),
+            params![now, channel, force],
+            |row| {
+                Ok(Check {
+                    id: row.get(0)?,
+                    revision: row.get(1)?,
+                    filter: row.get(2)?,
+                    channel: channel.to_owned(),
+                })
+            },
+        )
+        .optional()?;
+    if force && check.is_none() {
+        return Err(NOT_FOUND.into());
+    }
+    Ok(check)
+}
+
+fn post_number(channel: &str, url: &str) -> Result<(String, i64)> {
+    let url = canonical_public_post(url).ok_or(INVALID_POST)?;
+    let path = url.strip_prefix("https://t.me/").ok_or(INVALID_POST)?;
+    let (owner, post) = path.split_once('/').ok_or(INVALID_POST)?;
+    if owner != channel {
+        return Err(INVALID_POST.into());
+    }
+    let id = post.parse()?;
+    Ok((url, id))
+}
+
+pub(crate) fn complete(
+    conn: &mut Connection,
+    check: &Check,
+    now: i64,
+    outcome: std::result::Result<&[Draft], &str>,
+) -> Result<ScanResult> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let error = outcome
+        .as_ref()
+        .err()
+        .map(|text| text.chars().take(1000).collect::<String>());
+    if tx.execute(
+        "UPDATE telegram_channel SET last_checked=?1,last_error=?2 WHERE id=?3 AND revision=?4",
+        params![now, error, check.id, check.revision],
+    )? == 0
+    {
+        return Err(STALE_SCAN.into());
+    }
+    let filter = check.filter.to_lowercase();
+    let mut counts = ScanResult::default();
+    if let Ok(drafts) = outcome {
+        for draft in drafts
+            .iter()
+            .filter(|draft| filter.is_empty() || draft.description.to_lowercase().contains(&filter))
+        {
+            let (url, post_id) = post_number(&check.channel, &draft.url)?;
+            let body_key = description_identity(&draft.description);
+            let admitted: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM telegram_channel_post WHERE channel_id=?1 AND url=?2)",
+                params![check.id, url],
+                |row| row.get(0),
+            )?;
+            if admitted {
+                counts.existing += 1;
+                continue;
+            }
+            let repeated_body: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM telegram_channel_post WHERE body_key=?1)",
+                [&body_key],
+                |row| row.get(0),
+            )?;
+            let duplicate = find_duplicate(&tx, draft)?;
+            if let Some(id) = duplicate {
+                remember_duplicate_link(&tx, id, draft)?;
+            }
+            // Keep the post ID for skipped copies so future scans cannot queue them again.
+            if repeated_body || duplicate.is_some() {
+                tx.execute(
+                    "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,dismissed)
+                     VALUES(?1,?2,?3,'','',1)",
+                    params![check.id, url, post_id],
+                )?;
+                counts.existing += 1;
+            } else {
+                tx.execute(
+                    "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![check.id, url, post_id, draft.title, draft.description, body_key],
+                )?;
+                counts.added += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(counts)
+}
+
+pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
+    let channel = channel_name(input)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.title,p.description,p.url FROM telegram_channel_post p
+         JOIN telegram_channel c ON c.id=p.channel_id WHERE c.channel=?1 AND p.dismissed=0
+         ORDER BY p.post_id DESC",
+    )?;
+    let mut rows = stmt.query([channel])?;
+    let mut pending = Vec::new();
+    while pending.len() < DISPLAY_LIMIT {
+        let Some(row) = rows.next()? else { break };
+        let draft = Draft {
+            title: row.get(0)?,
+            company: String::new(),
+            skills: Vec::new(),
+            description: row.get(1)?,
+            url: row.get(2)?,
+            metadata: None,
+        };
+        if find_duplicate(conn, &draft)?.is_none() {
+            pending.push(draft);
+        }
+    }
+    Ok(pending)
+}
+
+pub(crate) fn dismiss(conn: &mut Connection, input: &str, urls: &[String]) -> Result<()> {
+    let channel = channel_name(input)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for url in urls {
+        let (url, _) = post_number(&channel, url)?;
+        tx.execute(
+            "UPDATE telegram_channel_post SET dismissed=1 WHERE url=?1
+             AND channel_id=(SELECT id FROM telegram_channel WHERE channel=?2)",
+            params![url, channel],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// Called in the same transaction as the vacancy write (including an existing match).
+pub(crate) fn resolve_import(conn: &Connection, original: &Draft, reviewed: &Draft) -> Result<()> {
+    for draft in [original, reviewed] {
+        let url = canonical_telegram_post(&draft.url);
+        let body_key = description_identity(&draft.description);
+        if let Some(url) = url {
+            conn.execute(
+                "UPDATE telegram_channel_post SET dismissed=1 WHERE url=?1",
+                [url],
+            )?;
+        }
+        if let Some(key) = body_key {
+            conn.execute(
+                "UPDATE telegram_channel_post SET dismissed=1 WHERE body_key=?1",
+                [key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    channels: Vec<SavedChannel>,
+}
+
+impl Snapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedChannel {
+    channel: String,
+    interval_minutes: i64,
+    filter: String,
+    enabled: bool,
+    last_checked: Option<i64>,
+    last_error: Option<String>,
+    posts: Vec<SavedPost>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedPost {
+    url: String,
+    title: String,
+    description: String,
+    dismissed: bool,
+}
+
+pub(crate) fn snapshot(conn: &Connection) -> Result<Snapshot> {
+    let channels = list(conn)?;
+    let mut read = conn.prepare(
+        "SELECT p.url,p.title,p.description,p.dismissed FROM telegram_channel_post p
+         JOIN telegram_channel c ON c.id=p.channel_id WHERE c.channel=?1 ORDER BY p.post_id",
+    )?;
+    let mut backup = Snapshot::default();
+    for channel in channels {
+        let posts = read
+            .query_map([&channel.channel], |row| {
+                Ok(SavedPost {
+                    url: row.get(0)?,
+                    title: row.get(1)?,
+                    description: row.get(2)?,
+                    dismissed: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        backup.channels.push(SavedChannel {
+            channel: channel.channel,
+            interval_minutes: channel.interval_minutes,
+            filter: channel.filter,
+            enabled: channel.enabled,
+            last_checked: channel.last_checked,
+            last_error: channel.last_error,
+            posts,
+        });
+    }
+    Ok(backup)
+}
+
+pub(crate) fn validate(backup: &Snapshot) -> Result<()> {
+    let mut channels = HashSet::new();
+    let mut bodies = HashSet::new();
+    for channel in &backup.channels {
+        if channel_name(&channel.channel)? != channel.channel
+            || !channels.insert(&channel.channel)
+            || channel.filter.trim() != channel.filter
+            || channel.last_checked.is_some_and(|time| time < 0)
+            || channel
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.chars().count() > 1000 || channel.last_checked.is_none())
+        {
+            return Err(INVALID_BACKUP.into());
+        }
+        check_settings(channel.interval_minutes, &channel.filter)?;
+        let mut urls = HashSet::new();
+        for post in &channel.posts {
+            let (url, _) = post_number(&channel.channel, &post.url)?;
+            let marker = post.dismissed && post.title.is_empty() && post.description.is_empty();
+            if url != post.url
+                || !urls.insert(&post.url)
+                || (!marker && (post.title.trim().is_empty() || post.description.trim().is_empty()))
+                || description_identity(&post.description).is_some_and(|body| !bodies.insert(body))
+            {
+                return Err(INVALID_BACKUP.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+// Called inside backup's transaction after validation.
+pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
+    conn.execute("DELETE FROM telegram_channel", [])?;
+    for channel in &backup.channels {
+        conn.execute(
+            "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled,last_checked,last_error)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                channel.channel, channel.interval_minutes, channel.filter, channel.enabled,
+                channel.last_checked, channel.last_error
+            ],
+        )?;
+        let channel_id = conn.last_insert_rowid();
+        for post in &channel.posts {
+            let (_, post_id) = post_number(&channel.channel, &post.url)?;
+            conn.execute(
+                "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key,dismissed)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    channel_id, post.url, post_id, post.title, post.description,
+                    description_identity(&post.description), post.dismissed
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

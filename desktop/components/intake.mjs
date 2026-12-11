@@ -1,12 +1,14 @@
 import {parseVacancies} from "./vacancy-parser.mjs";
 import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
+import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
+import {renderLinkedinSearches} from "./linkedin-searches.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
   hh: ["hh.ru", "hh.ru"],
   telegram: ["Telegram", "Telegram"],
-  linkedin: ["LinkedIn через Apify", "LinkedIn via Apify"],
+  linkedin: ["LinkedIn", "LinkedIn"],
   greenhouse: ["Greenhouse", "Greenhouse"],
   lever: ["Lever", "Lever"],
   ashby: ["Ashby", "Ashby"],
@@ -57,16 +59,6 @@ function mergeSkills(known, suggested) {
   return [...names.values()];
 }
 
-function aiOptions(preferences) {
-  const provider = preferences?.provider;
-  if (provider === "codex") return {provider};
-  const model = preferences?.models?.[provider]?.trim();
-  if (provider === "ollama" && model) return {provider, model};
-  const apiKey = preferences?.apiKey?.trim();
-  if (provider === "claude" && model && apiKey) return {provider, model, apiKey};
-  return null;
-}
-
 function suggestedTerms(known, suggested) {
   const result = {...known};
   for (const key of ["location", "workFormat", "employmentType"]) {
@@ -85,11 +77,13 @@ function revertSuggestions(current, before, suggested) {
     [key, JSON.stringify(value) === JSON.stringify(suggested[key]) ? before[key] : value]));
 }
 
-function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle}, notify) {
+function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle, inboxChannel, linkedinInbox}, notify) {
   const summary = node("h2", tr("Предпросмотр", "Preview") + " · " + rows.length);
   panel.replaceChildren(summary);
   if (!rows.length) {
-    panel.append(node("p", tr("Вакансий по этому запросу нет.", "No vacancies matched this request.")));
+    panel.append(node("p", inboxChannel ? tr("Новых постов для просмотра нет.", "No new posts to review.")
+      : linkedinInbox != null ? tr("Новых вакансий для просмотра нет.", "No new vacancies to review.")
+        : tr("Вакансий по этому запросу нет.", "No vacancies matched this request.")));
     return;
   }
   const controls = node("div", null, "actions");
@@ -143,7 +137,8 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     const state = node("p");
     card.append(detail, aiState, state);
     cards.append(card);
-    const entry = {checked,title,company,url,description,skills,state,card,detail,analysis,aiState,done:false,analyzed:false};
+    const entry = {checked,title,company,url,description,skills,state,card,analysis,aiState,
+      originalUrl:item.url,done:false,analyzed:false};
     title.oninput = () => { name.textContent = title.value; };
     description.oninput = () => {
       if (!undoAnalysis) return;
@@ -169,10 +164,13 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       if (baseTerms.salaryBasisUnknown && !edited.salaryBasisUnknown) metadata.salaryBasisUnknown = false;
       if (edited.salaryBasisUnknown && (edited.salary != null || edited.salaryMin != null)) metadata.salaryBasisUnknown = true;
       const conditions = readRequirements();
-      return {item: {title:title.value, company:company.value, url:url.value,
-        description:description.value, skills:readSkills(skills.value),
-        ...(Object.keys(metadata).length && {metadata})},
-      ...(entry.analyzed && {original:item}),
+      const reviewed = {title:title.value, company:company.value, url:url.value,
+        description:description.value, skills:readSkills(skills.value)};
+      const sourceEdited = reviewed.title !== item.title || reviewed.company !== item.company ||
+        reviewed.url !== item.url || reviewed.description !== item.description ||
+        reviewed.skills.join(", ") !== item.skills.join(", ");
+      return {item: {...reviewed, ...(Object.keys(metadata).length && {metadata})},
+      ...((inboxChannel || linkedinInbox != null || sourceEdited || entry.analyzed) && {original:item}),
       ...(analysis.value.trim() && {analysis:analysis.value.trim()}),
       ...(conditions.months != null || conditions.seniority || conditions.languages.length ? {conditions} : {})};
     };
@@ -228,6 +226,12 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     common.value = "";
   });
   let saving = false, analyzing = false, stopRequested = false;
+  function markDone(entry, label) {
+    entry.state.textContent = label;
+    entry.checked.checked = false;
+    entry.checked.disabled = entry.done = true;
+    entry.card.inert = true;
+  }
   const analysisActions = node("div", null, "actions");
   const analyze = button(analysisActions, tr("Анализировать выбранные", "Analyze selected"), () => runAnalysis());
   const stop = button(analysisActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
@@ -304,28 +308,64 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     setBusy(true);
     panel.inert = true;
     let added = 0, existing = 0, failed = 0;
+    const acknowledged = [];
     try {
       for (const [entry, payload] of pending) {
         if (!isCurrent()) break;
         try {
           const result = await invoke("save_intake", payload);
           if (result.existing) existing++; else added++;
-          entry.state.textContent = result.existing ? tr("Уже в коллекции", "Already in collection") : tr("Сохранено", "Saved");
-          entry.checked.checked = false;
-          entry.checked.disabled = entry.done = true;
-          entry.card.inert = true;
+          markDone(entry, result.existing ? tr("Уже в коллекции", "Already in collection") : tr("Сохранено", "Saved"));
+          if (linkedinInbox != null) acknowledged.push(entry.originalUrl);
         } catch (cause) {
           entry.state.textContent = errorText(cause,lang);
           failed++;
         }
       }
-      if (added || existing) await refresh();
+      if (added || existing) {
+        try {
+          if (acknowledged.length) await invoke("dismiss_linkedin_posts", {id: linkedinInbox, urls: acknowledged});
+        } finally {
+          await refresh();
+        }
+      }
       if (isCurrent()) notify(tr("Добавлено", "Added") + " · " + added + ", " + tr("уже было", "already present") + " · " + existing +
         ", " + tr("ошибок", "failed") + " · " + failed);
       save.disabled = entries.every(e => e.done);
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
     finally { saving = false; setBusy(false); panel.inert = false; updateAnalysisControls(); }
   }, "primary");
+  if (inboxChannel || linkedinInbox != null) {
+    button(panel, tr("Пропустить выбранные", "Dismiss selected"), async () => {
+      if (saving || analyzing || !isCurrent()) return;
+      const selected = entries.filter(entry => entry.checked.checked && !entry.done);
+      if (!selected.length) {
+        notify(inboxChannel ? tr("Выберите посты, которые хотите пропустить.", "Select the posts you want to dismiss.")
+          : tr("Выберите вакансии, которые хотите пропустить.", "Select the vacancies you want to dismiss."));
+        return;
+      }
+      saving = true;
+      setBusy(true);
+      panel.inert = true;
+      try {
+        const urls = selected.map(entry => entry.originalUrl);
+        if (inboxChannel) await invoke("dismiss_telegram_posts", {channel: inboxChannel, urls});
+        else await invoke("dismiss_linkedin_posts", {id: linkedinInbox, urls});
+        if (!isCurrent()) return;
+        for (const entry of selected) markDone(entry, tr("Пропущено", "Dismissed"));
+        if (linkedinInbox != null) await refresh();
+        notify(tr("Пропущено", "Dismissed") + ` · ${selected.length}`);
+        save.disabled = entries.every(entry => entry.done);
+      } catch (cause) {
+        if (isCurrent()) notify(errorText(cause, lang));
+      } finally {
+        saving = false;
+        setBusy(false);
+        panel.inert = false;
+        updateAnalysisControls();
+      }
+    });
+  }
   updateAnalysisControls();
   return autoAnalyze ? runAnalysis() : undefined;
 }
@@ -338,18 +378,19 @@ function readFeeds() {
   } catch { return []; }
 }
 
-export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences}) {
+export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,inboxChannel}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
-  const heading = tr("Вставка и поиск вакансий","Paste and find vacancies");
+  const heading = inboxChannel ? tr("Новые посты", "New posts") + ` · @${inboxChannel}`
+    : tr("Вставка и поиск вакансий","Paste and find vacancies");
   toolbar.replaceChildren(node("h1",heading));
-  button(toolbar,tr("К вакансиям","Back to vacancies"),back);
+  button(toolbar,inboxChannel ? tr("К каналам", "Back to channels") : tr("К вакансиям","Back to vacancies"),back);
   const form = node("form",null,"workspace-form");
-  const provider = field(form,tr("Источник","Source"),"select");
-  for (const [id,labels] of Object.entries(providers)) provider.add(new Option(tr(...labels),id));
+  const provider = inboxChannel ? null : field(form,tr("Источник","Source"),"select");
+  if (provider) for (const [id,labels] of Object.entries(providers)) provider.add(new Option(tr(...labels),id));
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";
-  const options = aiOptions(aiPreferences);
+  const options = vacancyAnalysisOptions(aiPreferences);
   const ai = node("label", null, "intake-choice");
   const enabled = node("input");
   enabled.type = "checkbox";
@@ -366,17 +407,24 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const status = node("p");
   status.setAttribute("role","status");
   const panel = node("section",null,"workspace-form intake-review");
-  content.replaceChildren(form,status,panel);
+  const schedules = node("div");
+  content.replaceChildren(form,status,schedules,panel);
   const notify = message => { status.textContent = message; };
-  let generation = 0, busy = false, load;
-  function setBusy(value) { busy = value; form.inert = value; }
+  let generation = 0, busy = false, load, reloadLinkedinSearches;
+  function setBusy(value) { busy = form.inert = schedules.inert = value; }
   function resetPreview() { ++generation; panel.replaceChildren(); notify(""); }
   function configure() {
     resetPreview();
     config.replaceChildren();
-    const id = provider.value;
+    schedules.replaceChildren();
+    reloadLinkedinSearches = undefined;
     action.textContent = tr("Загрузить предпросмотр","Load preview");
     const run = (cmd,args) => invoke(cmd,args);
+    if (inboxChannel) {
+      load = () => run("telegram_inbox", {channel: inboxChannel});
+      return;
+    }
+    const id = provider.value;
     if (id === "paste") {
       const input = field(config,tr("Текст вакансий или CSV JobSpy","Vacancy text or JobSpy CSV"),"textarea");
       input.rows = 7;
@@ -470,17 +518,27 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     }
     const limit = field(config,tr("Максимум результатов","Maximum results"));
     limit.type="number"; limit.min=1; limit.max=100; limit.value=20; limit.required=true;
-    if (id === "hh" || id === "linkedin") {
-      const contact = id === "hh" ? field(config,tr("Почта разработчика приложения hh.ru","hh.ru application developer email")) : null;
-      if (contact) { contact.type="email"; contact.required=true; }
-      const token = field(config,id === "hh" ? tr("Токен hh.ru","hh.ru token") : tr("Токен Apify","Apify token"));
-      token.type="password"; token.autocomplete="off"; token.required=id==="linkedin";
-      config.append(node("small",id === "hh" ? tr("Поиск возвращает выдержки из объявлений. Для полного описания вставьте ссылку на вакансию. При отказе API укажите действующий токен.",
-        "Search returns posting snippets. Paste a vacancy URL for its full description. Supply a valid token if the API denies access.") :
-        tr("Запуск fast-linkedin-job-scraper расходует средства или кредиты Apify. Предел оплаты событий — 1 USD за запуск. Токен действует только в этой форме.",
-        "Running fast-linkedin-job-scraper uses your Apify account funds or credits. The event charge cap is USD 1 per run. The token is used only in this form.")));
-      if (id==="linkedin") action.textContent=tr("Запустить сбор в Apify","Run scraper on Apify");
-      load = () => run(id==="hh"?"headhunter_vacancies":"linkedin_vacancies",{input:input.value,token:token.value,limit:Number(limit.value),...(contact?{contact:contact.value}:{})});
+    if (id === "linkedin") {
+      config.append(node("small",tr("Поиск использует общедоступную выдачу LinkedIn. Результатов может быть меньше указанного максимума.",
+        "Search uses public LinkedIn results and may return fewer vacancies than the maximum you set.")));
+      action.textContent=tr("Найти вакансии","Search for jobs");
+      load = () => run("linkedin_vacancies",{input:input.value,limit:Number(limit.value)});
+      reloadLinkedinSearches = renderLinkedinSearches({
+        host: schedules, lang, invoke, errorMessage: cause => errorText(cause, lang),
+        isCurrent: () => isCurrent() && provider.value === "linkedin",
+        readSearch: () => ({input: input.value, limit: Number(limit.value)}),
+        openInbox: id => preview(() => invoke("linkedin_search_inbox", {id}), id),
+      });
+      return;
+    }
+    if (id === "hh") {
+      const contact = field(config,tr("Почта разработчика приложения hh.ru","hh.ru application developer email"));
+      contact.type="email"; contact.required=true;
+      const token = field(config,tr("Токен hh.ru","hh.ru token"));
+      token.type="password"; token.autocomplete="off";
+      config.append(node("small",tr("Поиск возвращает выдержки из объявлений. Для полного описания вставьте ссылку на вакансию. При отказе API укажите действующий токен.",
+        "Search returns posting snippets. Paste a vacancy URL for its full description. Supply a valid token if the API denies access.")));
+      load = () => run("headhunter_vacancies",{input:input.value,token:token.value,contact:contact.value,limit:Number(limit.value)});
       return;
     }
     const filter = field(config,tr("Слова в названии (необязательно)","Words in the title (optional)"));
@@ -512,22 +570,32 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       return rows;
     };
   }
-  provider.onchange = () => { action.disabled = false; configure(); };
+  if (provider) provider.onchange = () => { action.disabled = false; configure(); };
   config.oninput = () => { resetPreview(); action.disabled = false; };
-  form.onsubmit = async event => {
+  form.onsubmit = event => {
     event.preventDefault();
+    return preview(load);
+  };
+  async function preview(request, linkedinInbox) {
     if (busy) return;
     resetPreview();
     const serial = generation;
     setBusy(true); notify(tr("Готовим предпросмотр…","Preparing preview…"));
     try {
-      const result = await load();
+      const result = await request();
       if (!isCurrent() || generation!==serial) return;
-      notify(result.message || "");
-      await review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh,setBusy, options,
-        autoAnalyze:enabled.checked, refineTitle: ["paste", "telegram"].includes(provider.value)},notify);
+      notify(result.message ? errorText(result.message,lang) : "");
+      const refreshPreview = async () => {
+        await refresh();
+        await reloadLinkedinSearches?.();
+      };
+      const rendered = review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh:refreshPreview,setBusy, options,
+        autoAnalyze:enabled.checked && linkedinInbox == null, refineTitle: Boolean(inboxChannel) || ["paste", "telegram"].includes(provider?.value),
+        inboxChannel,linkedinInbox},notify);
+      if (linkedinInbox != null) panel.scrollIntoView?.({block: "nearest"});
+      await rendered;
     } catch (cause) { if (isCurrent() && generation===serial) notify(errorText(cause,lang)); }
     finally { setBusy(false); }
-  };
+  }
   configure();
 }

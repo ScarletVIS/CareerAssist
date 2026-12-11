@@ -5,12 +5,15 @@ mod boards;
 mod catalog;
 mod catalog_commands;
 mod catalog_publish;
+mod cv_file;
 mod experience_commands;
 mod headhunter;
 mod intake;
 mod linkedin;
+mod linkedin_searches;
 mod store;
 mod telegram;
+mod telegram_channels;
 mod updates;
 mod vacancy_chat;
 
@@ -165,12 +168,22 @@ fn apply_import(
     with_db(db, |conn| store::import::apply(conn, draft))
 }
 
+#[tauri::command]
+fn apply_cv_import(
+    db: Db<'_>,
+    draft: store::cv_import::Draft,
+) -> Result<store::cv_import::Imported, String> {
+    with_db(db, |conn| store::cv_import::apply(conn, draft))
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(backup_files::Pending::default())
+        .manage(telegram_channels::Scans::default())
+        .manage(linkedin_searches::Runs::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
@@ -183,10 +196,13 @@ fn main() {
             let path = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&path)?;
             app.manage(Mutex::new(store::open(&path.join("careerassist.sqlite3"))?));
+            telegram_channels::start(app.handle().clone());
+            linkedin_searches::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             ai::ai_rewrite,
+            ai::cv::ai_parse_cv,
             ai::vacancy::ai_analyze_vacancy,
             ai::ai_test_connection,
             ai::ai_codex_account,
@@ -207,9 +223,23 @@ fn main() {
             boards::board_vacancies,
             headhunter::headhunter_vacancies,
             telegram::telegram_vacancies,
-            linkedin::linkedin_vacancies,
+            linkedin_searches::linkedin_vacancies,
+            linkedin_searches::linkedin_searches,
+            linkedin_searches::save_linkedin_search,
+            linkedin_searches::remove_linkedin_search,
+            linkedin_searches::scan_linkedin_search,
+            linkedin_searches::linkedin_search_inbox,
+            linkedin_searches::dismiss_linkedin_posts,
             intake::save_intake,
+            intake::vacancy_analysis,
+            intake::save_vacancy_analysis,
             intake::vacancy_sources,
+            telegram_channels::telegram_channels,
+            telegram_channels::save_telegram_channel,
+            telegram_channels::remove_telegram_channel,
+            telegram_channels::scan_telegram_channel,
+            telegram_channels::telegram_inbox,
+            telegram_channels::dismiss_telegram_posts,
             updates::check_update,
             updates::install_update,
             library,
@@ -236,6 +266,8 @@ fn main() {
             save_fit,
             preview_import,
             apply_import,
+            cv_file::read_cv_file,
+            apply_cv_import,
             backup_files::export_backup,
             backup_files::choose_backup,
             backup_files::restore_backup

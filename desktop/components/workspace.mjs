@@ -7,6 +7,7 @@ const labels = {
     location: "Город или регион", workFormat: "Предпочитаемый формат работы",
     summary: "О профессиональном опыте", skills: "Навыки профиля", add: "Добавить",
     remove: "Убрать", save: "Сохранить", profileSaved: "Профиль сохранён",
+    saveBeforeImport: "Сначала сохраните изменения профиля.",
     applicationSaved: "Отклик сохранён", newApplication: "Добавить отклик", edit: "Изменить",
     cancel: "Отмена", vacancy: "Вакансия", status: "Статус", nextAction: "Следующее действие",
     empty: "Пока нет откликов", first: "Добавьте отклик и укажите, что нужно сделать дальше.",
@@ -23,6 +24,7 @@ const labels = {
     location: "City or region", workFormat: "Preferred work arrangement",
     summary: "Career summary", skills: "Profile skills", add: "Add",
     remove: "Remove", save: "Save", profileSaved: "Profile saved",
+    saveBeforeImport: "Save your profile changes before importing a CV.",
     applicationSaved: "Application saved", newApplication: "Add application", edit: "Edit",
     cancel: "Cancel", vacancy: "Vacancy", status: "Status", nextAction: "Next action",
     empty: "No applications yet", first: "Add an application and record what you plan to do next.",
@@ -105,14 +107,22 @@ async function showProfile(ctx, text) {
     createButton: action, onChange() {}, removeLabel: name => text.remove + " " + name,
   });
   picker.reset(profile.skills, ctx.library.skills);
+  const draft = () => JSON.stringify([readFields(), picker.names, input.value]);
+  let saved = draft();
   submitControls(form, text, async () => {
     const data = readFields();
     data.item.skills = picker.commit();
     await ctx.invoke("save_profile", data);
+    saved = draft();
     ctx.notice(text.profileSaved);
     await ctx.refresh?.();
   });
   ctx.content.append(form);
+  return () => {
+    if (!form.inert && draft() === saved) return true;
+    ctx.notice(text.saveBeforeImport);
+    return false;
+  };
 }
 
 function localDay(now) {
@@ -268,7 +278,7 @@ export async function renderWorkspace(page, ctx) {
   ctx.toolbar.replaceChildren(element("h1", text[page]));
   ctx.content.replaceChildren();
   try {
-    if (page === "profile") await showProfile(ctx, text);
+    if (page === "profile") return await showProfile(ctx, text);
     else await showApplications(ctx, text);
   } catch (error) {
     if (ctx.isCurrent()) {

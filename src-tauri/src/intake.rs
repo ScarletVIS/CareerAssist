@@ -57,3 +57,20 @@ pub(crate) fn sources(conn: &Connection, id: i64) -> store::Result<Vec<Original>
 pub(crate) fn vacancy_sources(db: Db<'_>, id: i64) -> Result<Vec<Original>, String> {
     with_db(db, |conn| sources(conn, id))
 }
+
+#[tauri::command]
+pub(crate) fn vacancy_analysis(db: Db<'_>, id: i64) -> Result<Option<String>, String> {
+    with_db(db, |conn| store::vacancy_analysis::get(conn, id))
+}
+
+#[tauri::command]
+pub(crate) fn save_vacancy_analysis(
+    db: Db<'_>,
+    id: i64,
+    analysis: String,
+    suggestions: Option<store::vacancy_analysis::Suggestions>,
+) -> Result<(), String> {
+    with_db(db, |conn| {
+        store::vacancy_analysis::save(conn, id, &analysis, suggestions)
+    })
+}

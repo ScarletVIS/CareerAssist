@@ -3,6 +3,7 @@ use dom_query::Document;
 use std::collections::BTreeMap;
 
 const INVALID_LINK: &str = "Введите публичную ссылку t.me на канал или сообщение. / Enter a public t.me channel or message link.";
+const INVALID_CHANNEL: &str = "Введите ссылку на публичный канал Telegram или его @имя. / Enter a public Telegram channel URL or its @handle.";
 const NO_MESSAGES: &str = "В публичном предпросмотре нет доступных текстовых сообщений. / No text messages are available in the public preview.";
 
 #[derive(Debug, PartialEq)]
@@ -53,6 +54,30 @@ fn post_id(id: &str) -> Option<u32> {
     id.parse().ok().filter(|&id| id > 0)
 }
 
+pub(crate) fn channel_name(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let target = if input.contains('/') {
+        Target::parse(input)
+    } else {
+        Target::parse(&format!(
+            "t.me/{}",
+            input.strip_prefix('@').unwrap_or(input)
+        ))
+    };
+    match target {
+        Ok(Target {
+            channel,
+            post: None,
+        }) => Ok(channel),
+        _ => Err(INVALID_CHANNEL.into()),
+    }
+}
+
+pub(crate) fn canonical_public_post(input: &str) -> Option<String> {
+    let target = Target::parse(input).ok()?;
+    Some(format!("https://t.me/{}/{}", target.channel, target.post?))
+}
+
 fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
     let document = Document::from(html);
     document
@@ -98,11 +123,24 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
 #[tauri::command]
 pub(crate) async fn telegram_vacancies(input: String) -> Result<Vec<Listing>, String> {
     let target = Target::parse(&input)?;
+    fetch(&target).await
+}
+
+pub(crate) async fn channel_vacancies(channel: &str) -> Result<Vec<Listing>, String> {
+    let channel = channel_name(channel)?;
+    fetch(&Target {
+        channel,
+        post: None,
+    })
+    .await
+}
+
+async fn fetch(target: &Target) -> Result<Vec<Listing>, String> {
     let bytes = get(&target.preview_url()).await?;
     let html = std::str::from_utf8(&bytes).map_err(
         |_| "Страница Telegram имеет неверную кодировку. / The Telegram page is not valid UTF-8.",
     )?;
-    parse_messages(html, &target)
+    parse_messages(html, target)
 }
 
 #[cfg(test)]
@@ -156,6 +194,21 @@ mod tests {
             "https://t.me/a%2Fbcd",
         ] {
             assert!(Target::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn saved_channels_use_the_same_handle_for_links_and_usernames() {
+        for input in [
+            "https://t.me/s/Example_Jobs/",
+            "https://t.me/Example_Jobs",
+            "@Example_Jobs",
+            " example_jobs ",
+        ] {
+            assert_eq!(channel_name(input).unwrap(), "example_jobs");
+        }
+        for input in ["https://t.me/example_jobs/42", "t.me/+invite", "@12345"] {
+            assert!(channel_name(input).is_err(), "{input}");
         }
     }
 

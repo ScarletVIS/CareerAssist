@@ -1,6 +1,6 @@
 use super::fit::{self, Requirements};
 use super::{Job, Result, catalog::Imported, write_job};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -68,7 +68,7 @@ fn normalized_url(url: &str) -> Result<String> {
     Ok(parsed.into())
 }
 
-fn normalized_analysis(value: Option<&str>) -> Result<Option<&str>> {
+pub(super) fn normalized_analysis(value: Option<&str>) -> Result<Option<&str>> {
     let text = value.map(str::trim).filter(|text| !text.is_empty());
     if text.is_some_and(|value| value.chars().count() > 4000) {
         return Err(
@@ -76,6 +76,284 @@ fn normalized_analysis(value: Option<&str>) -> Result<Option<&str>> {
         );
     }
     Ok(text)
+}
+
+pub(crate) fn canonical_telegram_post(url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(url.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str() != Some("t.me")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    crate::telegram::canonical_public_post(url.as_str())
+}
+
+const MIN_DESCRIPTION_WORDS: usize = 12;
+const MIN_DESCRIPTION_ALPHANUMERIC: usize = 120;
+const DESCRIPTION_PREFIX_LENGTH: usize = 180;
+const MAX_TELEGRAM_ALIASES: usize = 256;
+const INVALID_TELEGRAM_ALIAS: &str =
+    "Недопустимая или повторяющаяся ссылка Telegram. / Invalid or duplicate Telegram alias.";
+
+fn normalized_words(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+pub(crate) fn description_identity(text: &str) -> Option<String> {
+    // Short announcements and boilerplate alone do not identify a posting across sources.
+    if text.split_whitespace().take(MIN_DESCRIPTION_WORDS).count() < MIN_DESCRIPTION_WORDS
+        || text
+            .chars()
+            .filter(|character| character.is_alphanumeric())
+            .take(MIN_DESCRIPTION_ALPHANUMERIC)
+            .count()
+            < MIN_DESCRIPTION_ALPHANUMERIC
+    {
+        return None;
+    }
+    Some(normalized_words(text))
+}
+
+fn description_prefix(identity: &str) -> String {
+    // The index narrows the lookup. A match still requires the entire normalized text.
+    identity.chars().take(DESCRIPTION_PREFIX_LENGTH).collect()
+}
+
+fn insert_dedup_keys(
+    tx: &Transaction<'_>,
+    id: i64,
+    urls: [&str; 2],
+    descriptions: [&str; 2],
+    aliases: &[String],
+) -> Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO vacancy_intake_key(kind, value, vacancy_id) VALUES (?1, ?2, ?3)
+         ON CONFLICT(kind, value, vacancy_id) DO NOTHING",
+    )?;
+    for key in urls.into_iter().filter_map(canonical_telegram_post) {
+        stmt.execute(params!["telegram", key, id])?;
+    }
+    for alias in aliases {
+        stmt.execute(params!["telegram", alias, id])?;
+    }
+    for identity in descriptions.into_iter().filter_map(description_identity) {
+        stmt.execute(params!["description", description_prefix(&identity), id])?;
+    }
+    Ok(())
+}
+
+pub(super) fn backfill_dedup_keys(tx: &Transaction<'_>) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT vacancy_id, url, description, reviewed_url, reviewed_description FROM vacancy_intake",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let original_url: String = row.get(1)?;
+        let original_description: String = row.get(2)?;
+        let reviewed_url: Option<String> = row.get(3)?;
+        let reviewed_description: Option<String> = row.get(4)?;
+        insert_dedup_keys(
+            tx,
+            row.get(0)?,
+            [&original_url, reviewed_url.as_deref().unwrap_or("")],
+            [
+                &original_description,
+                reviewed_description.as_deref().unwrap_or(""),
+            ],
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn find_duplicate(conn: &Connection, draft: &Draft) -> Result<Option<i64>> {
+    let normalized = draft.normalized()?;
+    find_duplicate_normalized(conn, &normalized, &normalized)
+}
+
+fn matches_description(row: &Row<'_>, company: &str, text: &str) -> rusqlite::Result<bool> {
+    let mut known_company = false;
+    let mut matches_company = false;
+    for column in [1, 2] {
+        let stored_company: String = row.get(column)?;
+        let stored_company = normalized_words(&stored_company);
+        known_company |= !stored_company.is_empty();
+        matches_company |= stored_company == company;
+    }
+    if !company.is_empty() && known_company && !matches_company {
+        return Ok(false);
+    }
+    let original: String = row.get(3)?;
+    let reviewed: Option<String> = row.get(4)?;
+    Ok([Some(original), reviewed]
+        .into_iter()
+        .flatten()
+        .any(|candidate| normalized_words(&candidate) == text))
+}
+
+fn telegram_aliases(
+    conn: &Connection,
+    id: i64,
+    source: &str,
+    reviewed: Option<&str>,
+) -> rusqlite::Result<Vec<String>> {
+    let mut aliases = conn.prepare_cached(
+        "SELECT value FROM vacancy_intake_key
+         WHERE vacancy_id=?1 AND kind='telegram' AND value NOT IN (?2, ?3)
+         ORDER BY value",
+    )?;
+    aliases
+        .query_map(
+            params![
+                id,
+                canonical_telegram_post(source).unwrap_or_default(),
+                reviewed
+                    .and_then(canonical_telegram_post)
+                    .unwrap_or_default()
+            ],
+            |row| row.get(0),
+        )?
+        .collect()
+}
+
+pub(crate) fn remember_duplicate_link(tx: &Transaction<'_>, id: i64, draft: &Draft) -> Result<()> {
+    let Some(url) = canonical_telegram_post(&draft.url) else {
+        return Ok(());
+    };
+    let taken: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vacancy_intake_key WHERE kind='telegram' AND value=?1)",
+        [&url],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Ok(());
+    }
+    let Some(text) = description_identity(&draft.description) else {
+        return Ok(());
+    };
+    // A link supplied together with a duplicate belongs to the same job only
+    // when its own posting matches the saved text.
+    let company = normalized_words(&draft.company);
+    let row = tx.query_row(
+        "SELECT i.vacancy_id, i.company, v.company, i.description, i.reviewed_description, i.url, i.reviewed_url
+         FROM vacancy_intake i JOIN vacancy v ON v.id=i.vacancy_id WHERE i.vacancy_id=?1",
+        [id],
+        |row| {
+            if matches_description(row, &company, &text)? {
+                Ok(Some((row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?)))
+            } else {
+                Ok(None)
+            }
+        },
+    )?;
+    if let Some((source, reviewed)) = row
+        && telegram_aliases(tx, id, &source, reviewed.as_deref())?.len() < MAX_TELEGRAM_ALIASES
+    {
+        tx.execute(
+            "INSERT INTO vacancy_intake_key(kind,value,vacancy_id) VALUES ('telegram',?1,?2)",
+            params![url, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn find_duplicate_normalized(
+    conn: &Connection,
+    identity: &Draft,
+    reviewed: &Draft,
+) -> Result<Option<i64>> {
+    let exact = if identity.url.is_empty() {
+        conn.query_row(
+            "SELECT vacancy_id FROM vacancy_intake
+             WHERE url='' AND title=?1 AND company=?2 AND skills=?3 AND description=?4",
+            params![
+                identity.title,
+                identity.company,
+                serde_json::to_string(&identity.skills)?,
+                identity.description
+            ],
+            |r| r.get(0),
+        )
+    } else {
+        conn.query_row(
+            "SELECT vacancy_id FROM vacancy_intake WHERE url<>'' AND url=?1",
+            [&identity.url],
+            |r| r.get(0),
+        )
+    }
+    .optional()?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+
+    if !identity.url.is_empty() || !reviewed.url.is_empty() {
+        let by_link = conn
+            .query_row(
+                "SELECT vacancy_id FROM (
+                   SELECT vacancy_id FROM vacancy_intake WHERE url<>'' AND url IN (?1, ?2)
+                   UNION ALL
+                   SELECT vacancy_id FROM vacancy_intake WHERE reviewed_url<>'' AND reviewed_url IN (?1, ?2)
+                 ) ORDER BY vacancy_id LIMIT 1",
+                params![identity.url, reviewed.url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if by_link.is_some() {
+            return Ok(by_link);
+        }
+    }
+    let urls = [
+        Some(&identity.url),
+        (identity.url != reviewed.url).then_some(&reviewed.url),
+    ];
+    let mut link_keys = conn.prepare_cached(
+        "SELECT vacancy_id FROM vacancy_intake_key
+         WHERE kind='telegram' AND value=?1 ORDER BY vacancy_id LIMIT 1",
+    )?;
+    for url in urls
+        .into_iter()
+        .flatten()
+        .filter_map(|url| canonical_telegram_post(url))
+    {
+        if let Some(id) = link_keys.query_row([url], |r| r.get(0)).optional()? {
+            return Ok(Some(id));
+        }
+    }
+
+    let candidates = [
+        Some(identity),
+        (identity.description != reviewed.description || identity.company != reviewed.company)
+            .then_some(reviewed),
+    ];
+    let mut by_description = conn.prepare_cached(
+        "SELECT i.vacancy_id, i.company, v.company, i.description, i.reviewed_description
+         FROM vacancy_intake_key k
+         JOIN vacancy_intake i ON i.vacancy_id=k.vacancy_id
+         JOIN vacancy v ON v.id=i.vacancy_id
+         WHERE k.kind='description' AND k.value=?1 ORDER BY k.vacancy_id",
+    )?;
+    for draft in candidates.into_iter().flatten() {
+        let Some(text) = description_identity(&draft.description) else {
+            continue;
+        };
+        let company = normalized_words(&draft.company);
+        let mut rows = by_description.query([description_prefix(&text)])?;
+        while let Some(row) = rows.next()? {
+            if matches_description(row, &company, &text)? {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Serialize)]
@@ -113,6 +391,8 @@ pub(super) struct Entry {
     reviewed_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     analysis: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    telegram_aliases: Vec<String>,
 }
 
 impl Entry {
@@ -133,7 +413,16 @@ impl Entry {
                 self.analysis
             ],
         )?;
-        Ok(())
+        insert_dedup_keys(
+            tx,
+            self.vacancy_id,
+            [&d.url, self.reviewed_url.as_deref().unwrap_or("")],
+            [
+                &d.description,
+                self.reviewed_description.as_deref().unwrap_or(""),
+            ],
+            &self.telegram_aliases,
+        )
     }
 }
 
@@ -164,30 +453,12 @@ pub(crate) fn save_review(
         return Err("Нет исходного объявления. / Missing source posting.".into());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing: Option<i64> = tx
-        .query_row(
-            "WITH matches AS (
-                 SELECT vacancy_id, url = ?1 AND (
-                     ?1 <> '' OR (title=?3 AND company=?4 AND skills=?5 AND description=?6)
-                 ) AS original_match,
-                 (url <> '' AND url IN (?1, ?2)) OR
-                 (reviewed_url <> '' AND reviewed_url IN (?1, ?2)) AS link_match
-                 FROM vacancy_intake
-             )
-             SELECT vacancy_id FROM matches WHERE original_match OR link_match
-             ORDER BY original_match DESC, vacancy_id LIMIT 1",
-            params![
-                identity.url,
-                normalized.url,
-                identity.title,
-                identity.company,
-                serde_json::to_string(&identity.skills)?,
-                identity.description
-            ],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(id) = existing {
+    if let Some(id) = find_duplicate_normalized(&tx, identity, &normalized)? {
+        remember_duplicate_link(&tx, id, identity)?;
+        if identity != &normalized {
+            remember_duplicate_link(&tx, id, &normalized)?;
+        }
+        super::telegram_channels::resolve_import(&tx, identity, &normalized)?;
         tx.commit()?;
         return Ok(Imported { id, existing: true });
     }
@@ -206,6 +477,7 @@ pub(crate) fn save_review(
             review.requirements,
         )?;
     }
+    super::telegram_channels::resolve_import(&tx, identity, &normalized)?;
     Entry {
         vacancy_id: id,
         reviewed_description: (identity.description != normalized.description)
@@ -213,6 +485,7 @@ pub(crate) fn save_review(
         reviewed_url: (identity.url != normalized.url).then(|| normalized.url.clone()),
         draft: original.unwrap_or(normalized),
         analysis: normalized_analysis(review.analysis)?.map(str::to_owned),
+        telegram_aliases: Vec::new(),
     }
     .insert(&tx)?;
     tx.commit()?;
@@ -230,28 +503,47 @@ pub(super) fn snapshot(tx: &Transaction<'_>) -> Result<Vec<Entry>> {
     let mut rows = stmt.query([])?;
     let mut entries = Vec::new();
     while let Some(row) = rows.next()? {
+        let id = row.get(0)?;
+        let url: String = row.get(5)?;
+        let reviewed_url: Option<String> = row.get(7)?;
         entries.push(Entry {
-            vacancy_id: row.get(0)?,
+            vacancy_id: id,
+            telegram_aliases: telegram_aliases(tx, id, &url, reviewed_url.as_deref())?,
             draft: Draft {
                 title: row.get(1)?,
                 company: row.get(2)?,
                 skills: serde_json::from_str(&row.get::<_, String>(3)?)?,
                 description: row.get(4)?,
-                url: row.get(5)?,
+                url,
                 metadata: None,
             },
             reviewed_description: row.get(6)?,
-            reviewed_url: row.get(7)?,
+            reviewed_url,
             analysis: row.get(8)?,
         });
     }
     Ok(entries)
 }
 
-pub(super) fn validate(entries: &[Entry], vacancies: &HashSet<i64>) -> Result<()> {
+pub(super) fn validate(
+    entries: &[Entry],
+    vacancies: &HashSet<i64>,
+    allow_telegram_aliases: bool,
+) -> Result<()> {
     let mut ids = HashSet::new();
     let mut urls = HashSet::new();
     let mut blocks = HashSet::new();
+    // Older data may contain several source URLs for one canonical post. Preserve
+    // each source, and reserve those keys before validating any learned aliases.
+    let mut telegram_keys: HashSet<String> = entries
+        .iter()
+        .flat_map(|entry| {
+            [&entry.draft.url]
+                .into_iter()
+                .chain(entry.reviewed_url.iter())
+        })
+        .filter_map(|url| canonical_telegram_post(url))
+        .collect();
     for entry in entries {
         let draft = &entry.draft;
         if !vacancies.contains(&entry.vacancy_id)
@@ -291,6 +583,18 @@ pub(super) fn validate(entries: &[Entry], vacancies: &HashSet<i64>) -> Result<()
                 return Err(
                     "Недопустимый или повторяющийся URL. / Invalid or duplicate URL.".into(),
                 );
+            }
+        }
+        if (!allow_telegram_aliases && !entry.telegram_aliases.is_empty())
+            || entry.telegram_aliases.len() > MAX_TELEGRAM_ALIASES
+        {
+            return Err(INVALID_TELEGRAM_ALIAS.into());
+        }
+        for alias in &entry.telegram_aliases {
+            if canonical_telegram_post(alias).as_deref() != Some(alias)
+                || !telegram_keys.insert(alias.clone())
+            {
+                return Err(INVALID_TELEGRAM_ALIAS.into());
             }
         }
     }

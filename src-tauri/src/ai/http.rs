@@ -95,6 +95,7 @@ fn claude_request(
     prompt: &str,
     model: &str,
     api_key: &str,
+    output_tokens: u32,
 ) -> Result<RequestBuilder, String> {
     let mut key = HeaderValue::from_str(api_key.trim()).map_err(|_| {
         "Введите корректный API-ключ Anthropic. / Enter a valid Claude API key.".to_string()
@@ -108,7 +109,7 @@ fn claude_request(
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
         .json(&json!({
-            "model": model, "max_tokens": 4096,
+            "model": model, "max_tokens": output_tokens,
             "messages": [{"role": "user", "content": prompt}]
         })))
 }
@@ -137,8 +138,13 @@ fn claude_text(bytes: &[u8]) -> Result<String, String> {
     nonempty(parts.join("\n"))
 }
 
-pub async fn claude(prompt: &str, model: &str, api_key: &str) -> Result<String, String> {
-    let request = claude_request(&client()?, prompt, model, api_key)?;
+pub(super) async fn claude(
+    prompt: &str,
+    model: &str,
+    api_key: &str,
+    output_tokens: u32,
+) -> Result<String, String> {
+    let request = claude_request(&client()?, prompt, model, api_key, output_tokens)?;
     claude_text(&send(request, Service::Claude).await?)
 }
 
@@ -166,11 +172,16 @@ fn local_model(input: &str) -> Result<String, String> {
     Ok(format!("{repository}:{tag}:local"))
 }
 
-fn ollama_request(client: &Client, prompt: &str, model: &str) -> Result<RequestBuilder, String> {
+fn ollama_request(
+    client: &Client,
+    prompt: &str,
+    model: &str,
+    output_tokens: u32,
+) -> Result<RequestBuilder, String> {
     let model = local_model(model)?;
     Ok(client.post(OLLAMA_CHAT).json(&json!({
         "model": model, "messages": [{"role": "user", "content": prompt}],
-        "stream": false, "options": {"num_predict": 4096}
+        "stream": false, "options": {"num_predict": output_tokens}
     })))
 }
 
@@ -210,8 +221,12 @@ fn nonempty(text: String) -> Result<String, String> {
     }
 }
 
-pub async fn ollama(prompt: &str, model: &str) -> Result<String, String> {
-    let request = ollama_request(&client()?, prompt, model)?;
+pub(super) async fn ollama(
+    prompt: &str,
+    model: &str,
+    output_tokens: u32,
+) -> Result<String, String> {
+    let request = ollama_request(&client()?, prompt, model, output_tokens)?;
     ollama_text(&send(request, Service::Ollama).await?)
 }
 

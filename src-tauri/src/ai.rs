@@ -1,5 +1,6 @@
 //! Text editing and vacancy analysis. No database handle or collection is passed to providers.
 mod codex;
+pub(crate) mod cv;
 mod http;
 pub(crate) mod vacancy;
 
@@ -10,6 +11,7 @@ use tokio::sync::Mutex;
 
 const MAX_DRAFT: usize = 32_000;
 const MAX_RESULT: usize = 64_000;
+const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 static REQUEST: Mutex<()> = Mutex::const_new(());
 
 #[derive(Deserialize)]
@@ -87,6 +89,17 @@ pub(crate) async fn generate(
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<String, String> {
+    generate_with_output_limit(app, provider, prompt, model, api_key, DEFAULT_OUTPUT_TOKENS).await
+}
+
+async fn generate_with_output_limit(
+    app: &AppHandle,
+    provider: Provider,
+    prompt: String,
+    model: Option<String>,
+    api_key: Option<String>,
+    output_tokens: u32,
+) -> Result<String, String> {
     let _request = REQUEST
         .try_lock()
         .map_err(|_| "Запрос уже выполняется. / A request is already running.")?;
@@ -98,9 +111,11 @@ pub(crate) async fn generate(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() < 4096 && !s.chars().any(char::is_control))
                 .ok_or("Введите API-ключ Anthropic. / Enter your Anthropic API key.")?;
-            http::claude(&prompt, model_name(model.as_deref())?, key).await?
+            http::claude(&prompt, model_name(model.as_deref())?, key, output_tokens).await?
         }
-        Provider::Ollama => http::ollama(&prompt, model_name(model.as_deref())?).await?,
+        Provider::Ollama => {
+            http::ollama(&prompt, model_name(model.as_deref())?, output_tokens).await?
+        }
     };
     if answer.trim().is_empty() || answer.chars().count() > MAX_RESULT {
         return Err(

@@ -1,12 +1,15 @@
 import {text, localizePage, localizeError} from "./i18n.mjs";
 import {renderIntake} from "./components/intake.mjs";
+import {renderTelegramChannels} from "./components/telegram-channels.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
 import {vacancyCards, vacancyDetail} from "./components/vacancy-cards.mjs";
+import {createVacancyAnalysis} from "./components/vacancy-analysis.mjs";
 import {renderWorkspace} from "./components/workspace.mjs";
 import {openImport} from "./components/import.mjs";
+import {openCvImport} from "./components/cv-import.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
 import {bindUpdateDialog} from "./components/updates.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
@@ -109,7 +112,7 @@ function navigate(next, id = null, versionId = null) {
   content.replaceChildren();
   byId("toolbar").replaceChildren();
   for (const [tab, target] of Object.entries(pages)) {
-    const owner = page === "documents" && id == null ? "profile" : (["vacancy","report","documents","chat","catalog","intake"].includes(page) ? "vacancies" : page);
+    const owner = page === "documents" && id == null ? "profile" : (["vacancy","report","documents","chat","catalog","intake","telegram-channels","telegram-inbox"].includes(page) ? "vacancies" : page);
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
     else byId(tab).removeAttribute("aria-current");
@@ -120,8 +123,21 @@ function navigate(next, id = null, versionId = null) {
     isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
   const backToVacancy = () => navigate("vacancy", id);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
+  const openCv = () => openCvImport({
+    lang, invoke, notice, aiPreferences: () => settings.aiPreferences,
+    async afterImport() {
+      try {
+        await refresh();
+        if (isCurrent()) navigate(next, id);
+      } catch (error) { showError(error); }
+    },
+  });
   if (page === "intake") {
     renderIntake({...context, refresh});
+  } else if (page === "telegram-channels") {
+    renderTelegramChannels({...context, openInbox: channel => navigate("telegram-inbox", channel)}).catch(showError);
+  } else if (page === "telegram-inbox") {
+    renderIntake({...context, inboxChannel: id, refresh, back: () => navigate("telegram-channels")});
   } else if (page === "catalog") {
     renderCatalog({...context, afterBatchImport: refresh, afterImport: async result => {
       await refresh();
@@ -140,12 +156,20 @@ function navigate(next, id = null, versionId = null) {
   } else if (page === "profile" || page === "applications") {
     const isCurrent = () => generation === current;
     renderWorkspace(page, {invoke, content: byId("content"), toolbar: byId("toolbar"), library, lang, notice, isCurrent, refresh, onTrackerChange: refreshReminders, openDocuments: (id, version) => navigate("documents", id, version)})
-      .then(() => { if (isCurrent() && page === "profile") byId("toolbar").append(button(t("generalResume"), () => navigate("documents"))); })
+      .then(canImport => {
+        if (!isCurrent() || next !== "profile") return;
+        const actions = node("div", null, "actions");
+        if (canImport) actions.append(button(t("importCv"), () => { if (canImport()) openCv(); }));
+        actions.append(button(t("generalResume"), () => navigate("documents")));
+        context.toolbar.append(actions);
+      })
       .catch(showError);
   } else if (page === "experience") {
     renderExperience({...context, tab: id ?? "workplaces", openTab: tab => navigate("experience", tab),
       editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
-      openProfile: () => navigate("profile"), refresh, notice}).catch(showError);
+      openProfile: () => navigate("profile"), refresh, notice})
+      .then(() => { if (isCurrent()) context.toolbar.append(button(t("importCv"), openCv)); })
+      .catch(showError);
   } else showCollection({...context, returnFocusId}).catch(showError);
 }
 async function importCollection(kind) {
@@ -161,6 +185,7 @@ async function showCollection({content, toolbar, isCurrent, lang, returnFocusId}
   const controls = node("div", null, "actions");
   controls.append(
     button(t("intake"), () => navigate("intake")),
+    button(t("telegramChannels"), () => navigate("telegram-channels")),
     button(t("catalog"), () => navigate("catalog")),
     button(t("importJob"), () => importCollection("vacancy")),
     button(t("addJob"), () => edit("vacancies"), "primary")
@@ -184,11 +209,13 @@ async function showCollection({content, toolbar, isCurrent, lang, returnFocusId}
   content.append(vacancyCards(vacancies, actions));
   if (returnFocusId !== null) byId(`vacancy-title-${returnFocusId}`)?.firstElementChild?.focus();
 }
-async function showVacancy({content, toolbar, lang, isCurrent, back}, id) {
+async function showVacancy(context, id) {
+  const {content, toolbar, lang, isCurrent, back} = context;
   toolbar.append(button(t("backToJobs"), back));
-  const [[item], sources] = await Promise.all([
+  const [[item], sources, analysis] = await Promise.all([
     invoke("vacancy_cards", {id}),
-    invoke("vacancy_sources", {id})
+    invoke("vacancy_sources", {id}),
+    invoke("vacancy_analysis", {id})
   ]);
   if (!isCurrent()) return;
   if (!item) throw new Error(t("vacancyNotFound"));
@@ -200,7 +227,12 @@ async function showVacancy({content, toolbar, lang, isCurrent, back}, id) {
     button(t("edit"), () => edit("vacancies", item))
   );
   toolbar.append(actions);
-  content.append(vacancyDetail(item, sources, lang));
+  const analysisPanel = createVacancyAnalysis({...context, item, sources, analysis,
+    async onSaved() {
+      await refresh();
+      if (isCurrent()) navigate("vacancy", id);
+    }});
+  content.append(vacancyDetail(item, sources, lang, analysisPanel));
   content.querySelector("h1").focus();
 }
 async function showReport(id, current) {
@@ -258,7 +290,7 @@ form.onsubmit = async e => {
   e.preventDefault();
   if (saving) return;
   const selected = picker.commit();
-  const existingUnspecified = editKind === "vacancies" && library.vacancies.some(job => job.id === editId && job.skills.length === 0);
+  const existingUnspecified = editId != null && library[editKind].some(item => item.id === editId && item.skills.length === 0);
   if (!selected.length && !existingUnspecified) { message("form-error", t("missingSkill")); byId("skill").focus(); return; }
   const values = new FormData(form);
   const job = editKind === "vacancies";

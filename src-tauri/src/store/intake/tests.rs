@@ -14,6 +14,21 @@ fn draft(url: &str) -> Draft {
     }
 }
 
+const POSTING: &str = "Maintain and improve the internal developer platform for a distributed team in Berlin. +    The role includes reviewing operational changes, designing release safeguards and writing service documentation. +    Applicants need production experience with Rust, Linux and PostgreSQL. Work with the product support team.";
+
+fn drop_v10_tables(conn: &Connection) {
+    store::drop_v11_tables(conn);
+    conn.execute_batch(
+        "DROP TABLE telegram_channel_post;
+         DROP TABLE telegram_channel;
+         DROP TABLE vacancy_analysis;
+         DROP TABLE vacancy_intake_key;
+         DROP INDEX intake_reviewed_url;
+         PRAGMA user_version = 9;",
+    )
+    .unwrap();
+}
+
 #[test]
 fn migrate_v4_and_reopen_without_changing_existing_matches() {
     let dir = tempfile::tempdir().unwrap();
@@ -66,8 +81,292 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        11
     );
+}
+
+#[test]
+fn public_telegram_links_compare_by_channel_and_post_number() {
+    for link in [
+        "https://t.me/Example_Jobs/42",
+        "https://t.me/s/EXAMPLE_JOBS/042/?single#context",
+        "http://T.ME/Example_Jobs/42?embed=1&mode=tme",
+    ] {
+        assert_eq!(
+            canonical_telegram_post(link).as_deref(),
+            Some("https://t.me/example_jobs/42"),
+            "{link}"
+        );
+    }
+    for link in [
+        "https://t.me.evil.example/example_jobs/42",
+        "https://example.org@t.me/example_jobs/42",
+        "https://t.me:8443/example_jobs/42",
+        "https://t.me/c/123456/42",
+        "https://t.me/example_jobs/42/17",
+        "https://t.me/s/example_jobs",
+        "https://t.me/example_jobs/0",
+        "https://t.me/example_jobs/9999999999999",
+    ] {
+        assert!(canonical_telegram_post(link).is_none(), "{link}");
+    }
+}
+
+#[test]
+fn reposts_match_literal_meaningful_text_across_channels_and_paste() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let original = Draft {
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/42")
+    };
+    let first = save(&mut db, &original).unwrap().id;
+    for url in ["https://t.me/another_jobs/536", ""] {
+        let copy = Draft {
+            title: "Platform Engineer".into(),
+            skills: vec![],
+            company: String::new(),
+            description: POSTING.replace(' ', " \t\n").to_uppercase(),
+            ..draft(url)
+        };
+        assert_eq!(find_duplicate(&db, &copy).unwrap(), Some(first));
+        let repeat = save(&mut db, &copy).unwrap();
+        assert!(repeat.existing);
+        assert_eq!(repeat.id, first);
+    }
+
+    let different_post = Draft {
+        description: POSTING.replace("the product support team", "a new security division"),
+        ..draft("https://t.me/example_jobs/43")
+    };
+    assert!(!save(&mut db, &different_post).unwrap().existing);
+    let different_company = Draft {
+        company: "Another employer".into(),
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/44")
+    };
+    assert!(!save(&mut db, &different_company).unwrap().existing);
+    assert!(
+        !save(&mut db, &draft("https://t.me/example_jobs/45"))
+            .unwrap()
+            .existing
+    );
+    assert!(
+        !save(&mut db, &draft("https://t.me/example_jobs/46"))
+            .unwrap()
+            .existing
+    );
+    assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 5);
+}
+
+#[test]
+fn a_duplicate_telegram_link_stays_attached_after_its_text_changes_and_restore() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let original = Draft {
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/42")
+    };
+    let first = save(&mut db, &original).unwrap().id;
+    let repost = Draft {
+        url: "https://t.me/s/ANOTHER_JOBS/053/?single".into(),
+        ..original.clone()
+    };
+    let duplicate = save(&mut db, &repost).unwrap();
+    assert!(duplicate.existing);
+    assert_eq!(duplicate.id, first);
+
+    let serialized = backup::export(&mut db).unwrap();
+    let raw: Value = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(
+        raw["intakeSources"][0]["telegramAliases"],
+        json!(["https://t.me/another_jobs/53"])
+    );
+    let mut restored = store::open(Path::new(":memory:")).unwrap();
+    backup::restore(&mut restored, &serialized).unwrap();
+    for conn in [&mut db, &mut restored] {
+        let changed = draft("https://t.me/another_jobs/53");
+        assert_eq!(find_duplicate(conn, &changed).unwrap(), Some(first));
+        let saved = save(conn, &changed).unwrap();
+        assert!(saved.existing);
+        assert_eq!(saved.id, first);
+        assert_eq!(source(conn, first).unwrap().unwrap().url, original.url);
+    }
+}
+
+#[test]
+fn duplicate_backup_aliases_cannot_reassign_another_source() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let primary = Draft {
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/42")
+    };
+    save(&mut db, &primary).unwrap();
+    let other_url = "https://t.me/example_jobs/43";
+    save(&mut db, &draft(other_url)).unwrap();
+    let alias = "https://t.me/another_jobs/53";
+    save(
+        &mut db,
+        &Draft {
+            url: alias.into(),
+            ..primary.clone()
+        },
+    )
+    .unwrap();
+
+    let serialized = backup::export(&mut db).unwrap();
+    let raw: Value = serde_json::from_str(&serialized).unwrap();
+    for aliases in [
+        json!([other_url]),
+        json!([alias, alias]),
+        json!(["https://t.me/s/another_jobs/53"]),
+        json!(["https://different.example/post/53"]),
+    ] {
+        let mut corrupted = raw.clone();
+        corrupted["intakeSources"][0]["telegramAliases"] = aliases;
+        assert!(backup::restore(&mut db, &corrupted.to_string()).is_err());
+    }
+    let mut corrupted = raw.clone();
+    corrupted["intakeSources"][1]["telegramAliases"] = json!([alias]);
+    assert!(backup::restore(&mut db, &corrupted.to_string()).is_err());
+    let mut old = raw;
+    old["version"] = json!(8);
+    assert!(backup::restore(&mut db, &old.to_string()).is_err());
+    assert_eq!(backup::export(&mut db).unwrap(), serialized);
+}
+
+#[test]
+fn an_unrelated_reviewed_link_is_not_remembered_as_a_duplicate() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let original = Draft {
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/42")
+    };
+    let id = save(&mut db, &original).unwrap().id;
+    let other = draft("https://t.me/example_jobs/43");
+    let result = save_review(
+        &mut db,
+        &other,
+        Review {
+            original: Some(&original),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(result.existing);
+    assert_eq!(result.id, id);
+    assert_eq!(find_duplicate(&db, &other).unwrap(), None);
+}
+
+#[test]
+fn backfills_legacy_source_keys_and_regenerates_them_after_backup_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library");
+    let mut old = store::open(&path).unwrap();
+    let original = Draft {
+        description: POSTING.into(),
+        ..draft("http://t.me/s/Example_Jobs/042?single")
+    };
+    let first = save(&mut old, &original).unwrap().id;
+    let edited = Draft {
+        description: format!("{POSTING} Updated team requirements and workplace."),
+        ..draft("https://t.me/another_jobs/54")
+    };
+    let pre_edit = Draft {
+        description: format!("{POSTING} An older description from a different posting."),
+        ..draft("https://t.me/another_jobs/53")
+    };
+    let second = save_review(
+        &mut old,
+        &edited,
+        Review {
+            original: Some(&pre_edit),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id;
+    drop_v10_tables(&old);
+    // SQLite v9 allowed another URL spelling for the same Telegram post.
+    old.execute(
+        "INSERT INTO vacancy(title, company) VALUES ('Earlier copy', 'Example')",
+        [],
+    )
+    .unwrap();
+    let legacy_copy = old.last_insert_rowid();
+    let legacy_url = "https://t.me/s/example_jobs/42?from=legacy";
+    old.execute(
+        "INSERT INTO vacancy_intake(vacancy_id,title,company,skills,description,url)
+         VALUES (?1,'Earlier copy','Example','[]',?2,?3)",
+        params![legacy_copy, POSTING, legacy_url],
+    )
+    .unwrap();
+    drop(old);
+
+    let mut db = store::open(&path).unwrap();
+    let checks = [
+        (draft("https://t.me/example_jobs/42"), first),
+        (draft(legacy_url), legacy_copy),
+        (draft("https://t.me/another_jobs/53"), second),
+        (draft("https://t.me/s/ANOTHER_JOBS/54/?embed=1"), second),
+        (
+            Draft {
+                url: "https://t.me/another_jobs/99".into(),
+                ..edited
+            },
+            second,
+        ),
+    ];
+    let backup = backup::export(&mut db).unwrap();
+    let mut restored = store::open(Path::new(":memory:")).unwrap();
+    backup::restore(&mut restored, &backup).unwrap();
+    for (post, id) in checks {
+        assert_eq!(find_duplicate(&db, &post).unwrap(), Some(id));
+        assert_eq!(find_duplicate(&restored, &post).unwrap(), Some(id));
+    }
+    assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 3);
+    assert_eq!(store::library(&mut restored).unwrap().vacancies.len(), 3);
+    assert_eq!(source(&db, first).unwrap().unwrap().url, original.url);
+}
+
+#[test]
+fn a_failed_dedup_key_write_rolls_back_the_vacancy_and_source() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_intake_key BEFORE INSERT ON vacancy_intake_key
+         BEGIN SELECT RAISE(ABORT,'failure'); END",
+    )
+    .unwrap();
+    let post = draft("https://t.me/example_jobs/42");
+    assert!(save(&mut db, &post).is_err());
+    assert_eq!(find_duplicate(&db, &post).unwrap(), None);
+    assert!(store::library(&mut db).unwrap().vacancies.is_empty());
+}
+
+#[test]
+fn simultaneous_imports_of_the_same_telegram_post_create_one_vacancy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library");
+    let mut initial = store::open(&path).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let results = std::thread::scope(|scope| {
+        let handles = [
+            (store::open(&path).unwrap(), "https://t.me/Example_Jobs/42"),
+            (
+                store::open(&path).unwrap(),
+                "https://t.me/s/example_jobs/042?single",
+            ),
+        ]
+        .map(|(mut conn, url)| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                save(&mut conn, &draft(url)).unwrap()
+            })
+        });
+        handles.map(|handle| handle.join().unwrap())
+    });
+    assert_eq!(results[0].id, results[1].id);
+    assert_ne!(results[0].existing, results[1].existing);
+    assert_eq!(store::library(&mut initial).unwrap().vacancies.len(), 1);
 }
 
 #[test]
@@ -226,6 +525,7 @@ fn reviewed_import_migrates_reopens_and_deduplicates_using_original_input() {
     let legacy_report = store::report(&mut db, legacy_id).unwrap();
     let mut legacy_backup: Value = serde_json::from_str(&backup::export(&mut db).unwrap()).unwrap();
     legacy_backup["version"] = json!(7);
+    drop_v10_tables(&db);
     db.execute_batch(
         "ALTER TABLE vacancy_intake DROP COLUMN analysis;
          ALTER TABLE vacancy_intake DROP COLUMN reviewed_description;

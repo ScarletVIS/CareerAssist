@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {renderIntake} from "../../desktop/components/intake.mjs";
+import {renderTelegramChannels} from "../../desktop/components/telegram-channels.mjs";
 
 class Element {
   constructor(tag, text = "") {
@@ -46,10 +47,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences) {
+function setup(respond, aiPreferences, inboxChannel) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", aiPreferences, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang: "en", aiPreferences, inboxChannel, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -178,8 +179,10 @@ test("batch preview is local, requires a title and saves only confirmed, edited 
   ui.field("Vacancy title", first).value = "Corrected title";
   ui.field("Source link", first).value = "https://jobs.example/role";
   await ui.click("Save selected");
-  assert.deepEqual(ui.calls, [["save_intake", {item: {title: "Corrected title", company: "Example",
-    url: "https://jobs.example/role", description: "First\nCompany: Example", skills: ["Rust"]}}]]);
+  assert.deepEqual(ui.calls, [["save_intake", {
+    item: {title: "Corrected title", company: "Example", url: "https://jobs.example/role", description: "First\nCompany: Example", skills: ["Rust"]},
+    original: {title: "First", company: "Example", url: "", description: "First\nCompany: Example", skills: []},
+  }]]);
   assert.equal(ui.refreshes(), 1);
   assert.equal(check(first).disabled, true);
   assert.match(ui.status(), /Added · 1/);
@@ -210,8 +213,73 @@ test("HeadHunter conditions are retained with an edited vacancy after confirmati
   assert.equal(ui.calls.length, 1);
   ui.field("Vacancy title", ui.cards()[0]).value = "Edited engineer";
   await ui.click("Save selected");
-  assert.deepEqual(ui.calls[1], ["save_intake", {item: {title: "Edited engineer", skills: ["Rust"],
-    company: "Example", description: "Build tools.", url: "https://hh.ru/vacancy/6", metadata}}]);
+  assert.deepEqual(ui.calls[1], ["save_intake", {
+    item: {title: "Edited engineer", skills: ["Rust"], company: "Example", description: "Build tools.", url: "https://hh.ru/vacancy/6", metadata},
+    original: {title: "Engineer", skills: ["Rust"], company: "Example", description: "Build tools.", url: "https://hh.ru/vacancy/6", metadata},
+  }]);
+});
+
+test("Telegram inbox saves reviewed posts and dismisses the original links of other selected posts", async t => {
+  installDom(t);
+  const rows = [
+    {title: "Engineer", company: "", skills: [], description: "Build tools.", url: "https://t.me/example_jobs/14"},
+    {title: "Announcement", company: "", skills: [], description: "Community news.", url: "https://t.me/example_jobs/13"},
+  ];
+  const ui = setup(command => {
+    if (command === "telegram_inbox") return rows;
+    if (command === "save_intake") return {id: 4, existing: false};
+    assert.equal(command, "dismiss_telegram_posts");
+  }, undefined, "example_jobs");
+  await ui.submit();
+  const [vacancy, announcement] = ui.cards();
+  const checkbox = root => ui.find(el => el.type === "checkbox", root);
+  await ui.click("Clear selection");
+  checkbox(vacancy).checked = true;
+  ui.field("Vacancy title", vacancy).value = "Platform engineer";
+  await ui.click("Save selected");
+  checkbox(announcement).checked = true;
+  ui.field("Source link", announcement).value = "";
+  await ui.click("Dismiss selected");
+  assert.deepEqual(ui.calls, [
+    ["telegram_inbox", {channel:"example_jobs"}],
+    ["save_intake", {item: {...rows[0], title:"Platform engineer"}, original: rows[0]}],
+    ["dismiss_telegram_posts", {channel:"example_jobs", urls:[rows[1].url]}],
+  ]);
+  assert.equal(checkbox(announcement).disabled, true);
+});
+
+test("channel settings keep the in-flight draft locked and open the persisted review queue", async t => {
+  installDom(t);
+  t.mock.method(globalThis, "setTimeout", () => {});
+  const content = new Element("section"), toolbar = new Element("div");
+  const calls = [];
+  let rows = [], finish, opened;
+  await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true,
+    back() {}, openInbox: channel => { opened = channel; },
+    invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (name === "telegram_channels") return rows;
+      assert.equal(name, "save_telegram_channel");
+      return new Promise(resolve => { finish = resolve; });
+    }});
+  const find = (tag, label) => tree(content).find(element => element.tag === tag && element.textContent === label);
+  const address = find("label", "Public channel").children[0];
+  const interval = find("label", "Check interval in minutes").children[0];
+  const filter = find("label", "Phrase in post text (optional)").children[0];
+  address.value = "@Example_Jobs";
+  interval.value = "20";
+  filter.value = "Engineer";
+  const saving = tree(content).find(element => element.tag === "form").onsubmit({preventDefault() {}});
+  assert.equal(address.disabled, true);
+  assert.equal(filter.disabled, true);
+  assert.deepEqual(calls[1], ["save_telegram_channel", {input:"@Example_Jobs", intervalMinutes:20,
+    filter:"Engineer", enabled:true}]);
+  rows = [{channel:"example_jobs", intervalMinutes:20, filter:"Engineer", enabled:true, pending:1}];
+  finish(rows[0]);
+  await saving;
+  assert.equal(address.disabled, false);
+  find("button", "Review posts · 1").onclick();
+  assert.equal(opened, "example_jobs");
 });
 
 test("after mixed results a retry sends only the failed row, even after repeated clicks", async t => {
@@ -256,6 +324,127 @@ test("requesting a board preview passes the source, filter and limit without sav
   await pending;
   assert.equal(ui.cards().length, 0);
   assert.equal(ui.refreshes(), 0);
+});
+
+test("LinkedIn searches without credentials and saves only selected vacancies after preview", async t => {
+  installDom(t);
+  const vacancies = [
+    {title: "Backend developer", company: "Example", description: "Build web services.", skills: [],
+      url: "https://www.linkedin.com/jobs/view/123"},
+    {title: "Platform engineer", company: "Sample", description: "", skills: [],
+      url: "https://www.linkedin.com/jobs/view/456"},
+  ];
+  let attempts = 0;
+  const ui = setup(command => {
+    if (command === "save_intake") return {id: 1, existing: false};
+    if (++attempts === 1) throw new Error("Выдача недоступна / Public search is unavailable");
+    return {rows: vacancies, message: "Загружена часть результатов / Showing partial results"};
+  });
+  ui.provider("linkedin");
+  const source = ui.field("Source");
+  assert.ok(source.children.some(option => option.value === "linkedin" && option.textContent === "LinkedIn"));
+  assert.ok(!tree(source.closest("form")).some(el => el.type === "password"));
+  const query = ui.field("Keywords or LinkedIn jobs search URL");
+  query.value = "https://www.linkedin.com/jobs/search/?keywords=Rust&f_WT=2";
+  ui.field("Maximum results").value = "4";
+  assert.deepEqual(ui.calls, []);
+  await ui.submit();
+  const search = ["linkedin_vacancies", {input: query.value, limit: 4}];
+  assert.deepEqual(ui.calls, [search]);
+  assert.equal(ui.status(), "Public search is unavailable");
+  assert.equal(ui.cards().length, 0);
+  assert.equal(query.value, search[1].input);
+  await ui.submit();
+  assert.deepEqual(ui.calls, [search, search]);
+  assert.equal(ui.status(), "Showing partial results");
+  const [first, second] = ui.cards();
+  assert.equal(ui.field("Source link", first).value, vacancies[0].url);
+  assert.equal(ui.field("Source link", second).value, vacancies[1].url);
+  await ui.click("Clear selection");
+  ui.find(el => el.type === "checkbox", second).checked = true;
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls, [search, search, ["save_intake", {item: vacancies[1]}]]);
+  assert.equal(ui.refreshes(), 1);
+});
+
+test("LinkedIn schedules persist settings and review queued vacancies before storing them", async t => {
+  installDom(t);
+  const job = {title: "Platform engineer", company: "Sample", description: "", skills: [],
+    url: "https://www.linkedin.com/jobs/view/456"};
+  const other = {...job, title: "Other vacancy", url: "https://www.linkedin.com/jobs/view/789"};
+  const reviewedUrl = "https://company.example/platform";
+  let search;
+  const ui = setup((command, args) => {
+    if (command === "linkedin_searches") return search ? [search] : [];
+    if (command === "save_linkedin_search") {
+      search = {...args, id: 8, nextAt: 1_800_000_000, pending: search?.pending ?? 0};
+      return search;
+    }
+    if (command === "scan_linkedin_search") {
+      assert.deepEqual(args, {id: 8});
+      search = {...search, pending: 2, lastError: "Поиск отложен / Search postponed"};
+      return search;
+    }
+    if (command === "linkedin_search_inbox") {
+      assert.deepEqual(args, {id: 8});
+      return [job, other];
+    }
+    if (command === "save_intake") {
+      if (args.item.title === other.title) throw new Error("Storage busy");
+      assert.deepEqual(args, {item: {...job, url: reviewedUrl}, original: job});
+      return {id: 52, existing: true};
+    }
+    if (command === "dismiss_linkedin_posts") {
+      assert.deepEqual(args, {id: 8, urls: [search.pending === 2 ? job.url : other.url]});
+      search = {...search, pending: search.pending - 1};
+      return;
+    }
+    if (command === "remove_linkedin_search") {
+      assert.deepEqual(args, {id: 8});
+      search = undefined;
+      return;
+    }
+    assert.fail(`Unexpected command ${command}`);
+  }, {provider: "codex"});
+  ui.provider("linkedin");
+  ui.field("Keywords or LinkedIn jobs search URL").value = "Rust";
+  ui.field("Maximum results").value = "100";
+  const section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
+  assert.deepEqual(ui.calls, []);
+  section.open = true;
+  await section.ontoggle();
+  const query = ui.field("Scheduled search query");
+  const interval = ui.field("Check interval in minutes");
+  const form = query.closest("form");
+  const submit = () => form.onsubmit({preventDefault() {}});
+  assert.equal(query.value, "Rust");
+  assert.equal(ui.field("Maximum jobs per check").value, 100);
+  interval.value = "90";
+  await submit();
+  assert.deepEqual(ui.calls[1], ["save_linkedin_search", {
+    id: null, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true,
+  }]);
+  assert.equal(ui.find(el => el.textContent === "Review vacancies · 0").disabled, true);
+  await ui.click("Check now");
+  ui.find(el => el.textContent === "Search postponed");
+  await ui.click("Review vacancies · 2");
+  assert.equal(ui.field("Source link").value, job.url);
+  ui.field("Source link").value = reviewedUrl;
+  assert.ok(!ui.calls.some(([command]) => command === "save_intake"));
+  await ui.click("Save selected");
+  ui.find(el => el.textContent === "Storage busy");
+  ui.find(el => el.textContent === "Review vacancies · 1");
+  await ui.click("Dismiss selected");
+  assert.equal(ui.find(el => el.textContent === "Review vacancies · 0").disabled, true);
+  ui.click("Edit settings");
+  assert.equal(query.readOnly, true);
+  assert.equal(interval.value, 90);
+  await submit();
+  assert.deepEqual(ui.calls.at(-2)[1], {id: 8, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true});
+  ui.click("Remove search");
+  assert.ok(search);
+  await ui.click("Confirm removal");
+  assert.equal(search, undefined);
 });
 
 test("switching source discards an unfinished CSV read and permits a new preview", async t => {

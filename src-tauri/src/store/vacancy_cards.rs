@@ -370,8 +370,14 @@ mod tests {
         let mut legacy: serde_json::Value =
             serde_json::from_str(&store::backup::export(&mut conn).unwrap()).unwrap();
         legacy["version"] = serde_json::json!(6);
+        store::drop_v11_tables(&conn);
         conn.execute_batch(
-            "ALTER TABLE fit_vacancy DROP COLUMN employment_type;
+            "DROP INDEX intake_reviewed_url;
+             DROP TABLE vacancy_intake_key;
+             DROP TABLE telegram_channel_post;
+             DROP TABLE telegram_channel;
+             DROP TABLE vacancy_analysis;
+             ALTER TABLE fit_vacancy DROP COLUMN employment_type;
              ALTER TABLE vacancy_intake DROP COLUMN analysis;
              ALTER TABLE vacancy_intake DROP COLUMN reviewed_description;
              ALTER TABLE vacancy_intake DROP COLUMN reviewed_url;

@@ -23,6 +23,11 @@
 .intake-ai-state:not(:empty){color:var(--error)}
 .intake-requirements,.intake-requirements fieldset{display:grid;gap:.65rem}
 .intake-review [role=status]:empty,.intake-ai-state:empty{display:none}
+.telegram-channel-form{margin-bottom:1.5rem}
+.telegram-channel-form [role=status]:empty{display:none}
+.telegram-channel-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,23rem),1fr));gap:.75rem;align-items:start}
+.telegram-channel-list .telegram-channel{display:grid;gap:.35rem;min-width:0;margin:0}
+.telegram-channel .actions{margin-top:.35rem}
 
 .profile-form{max-width:52rem}
 .profile-section{min-width:0;display:grid;gap:.8rem;border-top:1px solid var(--line);padding:.65rem 0 .5rem}

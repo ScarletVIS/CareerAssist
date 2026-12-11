@@ -184,7 +184,7 @@ jobs:
           trap 'hdiutil detach "$mountpoint"' EXIT
           contents="$mountpoint/CareerAssist.app/Contents"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")
-          lipo -verify_arch arm64 x86_64 "$contents/MacOS/$executable"
+          lipo "$contents/MacOS/$executable" -verify_arch arm64 x86_64
           ditto "$mountpoint/CareerAssist.app" "$RUNNER_TEMP/CareerAssist.app"
       - name: Check first launch from the installed macOS app
         timeout-minutes: 5

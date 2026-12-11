@@ -17,6 +17,21 @@ pub(crate) struct BackupFit {
 struct VacancyConditions {
     vacancy_id: i64,
     conditions: Conditions,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct VacancyDetails {
+    pub description: String,
+    pub location: String,
+    pub work_format: String,
+    pub salary_min: Option<u32>,
+    pub salary: Option<u32>,
+    pub currency: String,
+    pub period: String,
+    pub salary_net: bool,
 }
 
 #[derive(Serialize)]
@@ -24,26 +39,13 @@ struct VacancyConditions {
 pub(crate) struct Report {
     profile: Conditions,
     vacancy: Conditions,
+    description: String,
     covered_skills: u32,
     required_skills: u32,
     assessment: Assessment,
 }
 
-fn load(conn: &Connection, id: Option<i64>) -> Result<Conditions> {
-    let data: Option<String> = match id {
-        Some(id) => conn
-            .query_row(
-                "SELECT conditions FROM fit_vacancy WHERE vacancy_id=?1",
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?,
-        None => conn
-            .query_row("SELECT conditions FROM fit_profile WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .optional()?,
-    };
+fn decode(data: Option<String>) -> Result<Conditions> {
     Ok(match data {
         Some(json) => serde_json::from_str(&json)?,
         None => Conditions::default(),
@@ -51,29 +53,76 @@ fn load(conn: &Connection, id: Option<i64>) -> Result<Conditions> {
 }
 
 pub(crate) fn profile_conditions(conn: &Connection) -> Result<Conditions> {
-    load(conn, None)
+    decode(
+        conn.query_row("SELECT conditions FROM fit_profile WHERE id=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?,
+    )
 }
 
-pub(crate) fn get(conn: &mut Connection, id: i64) -> Result<Report> {
-    let tx = conn.transaction()?;
-    let mut profile = load(&tx, None)?;
-    (profile.location, profile.work_format) = tx.query_row(
+pub(super) fn assessment_profile(conn: &Connection) -> Result<Conditions> {
+    let mut profile = profile_conditions(conn)?;
+    (profile.location, profile.work_format) = conn.query_row(
         "SELECT location, work_format FROM profile WHERE id=1",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let vacancy = load(&tx, Some(id))?;
-    let (covered_skills, required_skills) = tx.query_row(
-        "SELECT COUNT(CASE WHEN EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id) OR EXISTS (SELECT 1 FROM story_skill s WHERE s.skill_id=vs.skill_id)
+    Ok(profile)
+}
+
+pub(super) struct VacancyInput {
+    pub id: i64,
+    pub conditions: Conditions,
+    pub description: String,
+    pub covered_skills: u32,
+    pub required_skills: u32,
+}
+
+pub(super) fn vacancy_inputs(conn: &Connection, id: Option<i64>) -> Result<Vec<VacancyInput>> {
+    let mut stmt = conn.prepare(
+        "SELECT v.id, f.conditions, COALESCE(f.description, ''),
+         COUNT(CASE WHEN EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id)
+         OR EXISTS (SELECT 1 FROM story_skill s WHERE s.skill_id=vs.skill_id)
          OR EXISTS (SELECT 1 FROM experience_skill es JOIN experience_entry e ON e.id=es.entry_id
                     WHERE es.skill_id=vs.skill_id AND e.kind IN ('workplace','project')) THEN 1 END), COUNT(vs.skill_id)
-         FROM vacancy v LEFT JOIN vacancy_skill vs ON v.id=vs.vacancy_id WHERE v.id=?1 GROUP BY v.id", [id], |row| Ok((row.get(0)?, row.get(1)?))
+         FROM vacancy v
+         LEFT JOIN vacancy_skill vs ON v.id=vs.vacancy_id
+         LEFT JOIN fit_vacancy f ON v.id=f.vacancy_id
+         WHERE v.id BETWEEN ?1 AND ?2 GROUP BY v.id"
     )?;
+    let mut rows = stmt.query(params![id.unwrap_or(i64::MIN), id.unwrap_or(i64::MAX)])?;
+    let mut inputs = Vec::new();
+    while let Some(row) = rows.next()? {
+        inputs.push(VacancyInput {
+            id: row.get(0)?,
+            conditions: decode(row.get(1)?)?,
+            description: row.get(2)?,
+            covered_skills: row.get(3)?,
+            required_skills: row.get(4)?,
+        });
+    }
+    Ok(inputs)
+}
+
+pub(crate) fn get(conn: &mut Connection, id: i64) -> Result<Report> {
+    let tx = conn.transaction()?;
+    let profile = assessment_profile(&tx)?;
+    let VacancyInput {
+        conditions: vacancy,
+        description,
+        covered_skills,
+        required_skills,
+        ..
+    } = vacancy_inputs(&tx, Some(id))?
+        .pop()
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let assessment = assess(&profile, &vacancy, covered_skills, required_skills);
     tx.commit()?;
     Ok(Report {
         profile,
         vacancy,
+        description,
         covered_skills,
         required_skills,
         assessment,
@@ -85,12 +134,17 @@ fn validate_conditions(id: Option<i64>, item: &Conditions) -> Result<()> {
     if id.is_none() && (!item.location.is_empty() || !item.work_format.is_empty()) {
         return Err("Город и формат работы изменяются в профиле.".into());
     }
+    if id.is_none() && item.salary_min.is_some() {
+        return Err(
+            "В профиле укажите минимальную оплату. / Enter your minimum pay in your profile."
+                .into(),
+        );
+    }
     if id.is_some()
         && (!matches!(
             item.work_format.as_str(),
             "" | "remote" | "office" | "hybrid"
-        ) || item.relocation
-            || item.salary_net)
+        ) || item.relocation)
     {
         return Err("Проверьте формат работы в вакансии.".into());
     }
@@ -108,9 +162,52 @@ pub(crate) fn save(conn: &Connection, id: Option<i64>, item: &Conditions) -> Res
     Ok(())
 }
 
+fn validate_description(description: &str) -> Result<()> {
+    if description.chars().count() > 2000 {
+        return Err(
+            "Сократите описание до 2000 символов. / Shorten the description to 2,000 characters."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn write_description(conn: &Connection, id: i64, description: &str) -> Result<()> {
+    validate_description(description)?;
+    conn.execute(
+        "UPDATE fit_vacancy SET description=?2 WHERE vacancy_id=?1",
+        params![id, description.trim()],
+    )?;
+    Ok(())
+}
+
+pub(super) fn save_vacancy_details(
+    conn: &Connection,
+    id: i64,
+    details: &VacancyDetails,
+) -> Result<()> {
+    let mut conditions = decode(
+        conn.query_row(
+            "SELECT conditions FROM fit_vacancy WHERE vacancy_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?,
+    )?;
+    conditions.location = details.location.trim().to_owned();
+    conditions.work_format = details.work_format.trim().to_owned();
+    conditions.salary_min = details.salary_min;
+    conditions.salary = details.salary;
+    conditions.currency = details.currency.trim().to_ascii_uppercase();
+    conditions.period = details.period.trim().to_owned();
+    conditions.salary_net = details.salary_net;
+    save(conn, Some(id), &conditions)?;
+    write_description(conn, id, &details.description)
+}
+
 pub(crate) fn snapshot(conn: &Connection) -> Result<BackupFit> {
-    let mut stmt =
-        conn.prepare("SELECT vacancy_id,conditions FROM fit_vacancy ORDER BY vacancy_id")?;
+    let mut stmt = conn
+        .prepare("SELECT vacancy_id,conditions,description FROM fit_vacancy ORDER BY vacancy_id")?;
     let mut rows = stmt.query([])?;
     let mut vacancies = Vec::new();
     while let Some(row) = rows.next()? {
@@ -118,10 +215,11 @@ pub(crate) fn snapshot(conn: &Connection) -> Result<BackupFit> {
         vacancies.push(VacancyConditions {
             vacancy_id: row.get(0)?,
             conditions: serde_json::from_str(&json)?,
+            description: row.get(2)?,
         });
     }
     Ok(BackupFit {
-        profile: load(conn, None)?,
+        profile: profile_conditions(conn)?,
         vacancies,
     })
 }
@@ -134,6 +232,7 @@ pub(crate) fn validate(backup: &BackupFit, vacancy_ids: &HashSet<i64>) -> Result
             return Err("Условия связаны с неизвестной или повторяющейся вакансией.".into());
         }
         validate_conditions(Some(vacancy.vacancy_id), &vacancy.conditions)?;
+        validate_description(&vacancy.description)?;
     }
     Ok(())
 }
@@ -144,6 +243,7 @@ pub(crate) fn restore(conn: &Connection, backup: &BackupFit) -> Result<()> {
     save(conn, None, &backup.profile)?;
     for vacancy in &backup.vacancies {
         save(conn, Some(vacancy.vacancy_id), &vacancy.conditions)?;
+        write_description(conn, vacancy.vacancy_id, &vacancy.description)?;
     }
     Ok(())
 }

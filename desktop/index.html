@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><script type="module" src="app.js"></script></head>
+<html lang="ru" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><link rel="stylesheet" href="vacancy-cards.css"><script type="module" src="app.js"></script></head>
 <body>
 <header><span class="mark" aria-hidden="true"></span><strong>CareerAssist</strong><span class="edition" data-i18n="desktop">Рабочий стол</span>
 <button type="button" id="check-updates" data-i18n="checkUpdates">Проверить обновления</button>
@@ -21,6 +21,7 @@
 <h2 id="form-title"></h2>
 <label><span id="title-label">Название</span><input name="title" required autofocus></label>
 <label id="company-field"><span data-i18n="company">Компания</span><input name="company"></label>
+<details id="vacancy-fields" class="fit-editor" hidden><summary data-i18n="vacancyDetails">Регион, формат, зарплата и описание</summary><div id="vacancy-details" class="workspace-fields"></div></details>
 <div id="story-fields"><div id="case-context"></div><label><span data-i18n="action">Что вы сделали</span><textarea name="action" rows="2"></textarea></label><label><span data-i18n="result">Результат</span><textarea name="result" rows="2"></textarea></label><div id="case-reflection"></div></div>
 <fieldset><legend id="skills-label">Навыки</legend>
 <div id="chips"></div>

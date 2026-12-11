@@ -36,7 +36,7 @@ fn round_trip_preserves_ids_links_unused_skills_profile_and_tracker() {
     let snapshot = export(&mut source).unwrap();
     let report_before = report(&mut source, 7).unwrap();
     let data: Value = serde_json::from_str(&snapshot).unwrap();
-    assert_eq!(data["version"], 5);
+    assert_eq!(data["version"], 6);
     for key in ["skills", "vacancies", "cases", "profile", "applications"] {
         assert_eq!(data[key], example()[key], "{key}");
     }
@@ -69,7 +69,7 @@ fn invalid_json_references_and_versions_leave_data_untouched() {
     restore(&mut db, &example().to_string()).unwrap();
     let before = export(&mut db).unwrap();
     for (pointer, replacement) in [
-        ("/version", json!(6)),
+        ("/version", json!(7)),
         ("/skills/1/id", json!(10)),
         ("/cases/0/id", json!(9_007_199_254_740_993_i64)),
         ("/skills/1/name", json!("RUST")),

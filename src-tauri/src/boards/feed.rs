@@ -57,6 +57,7 @@ fn xml_listing(node: Node<'_, '_>, base: &Url) -> Listing {
         skills: vec![],
         description: plain(&description),
         url: link(base, href),
+        metadata: None,
     }
 }
 
@@ -103,6 +104,7 @@ fn json_jobs(
                 skills,
                 description: plain(field(row, "description")),
                 url: link(base, field(row, "url")),
+                metadata: None,
             });
         }
         return;

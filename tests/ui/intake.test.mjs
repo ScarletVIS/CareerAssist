@@ -109,6 +109,25 @@ test("an unknown skill list can be saved as empty", async t => {
     description: "Data analyst\nCreate monthly reports.", url: ""}}]]);
 });
 
+test("HeadHunter conditions are retained with an edited vacancy after confirmation", async t => {
+  installDom(t);
+  const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salaryMin: 100_000,
+    salary: 150_000, currency: "RUB", period: "month", salaryNet: true};
+  const ui = setup(name => name === "headhunter_vacancies"
+    ? [{title: "Engineer", skills: ["Rust"], company: "Example", description: "Build tools.",
+        url: "https://hh.ru/vacancy/6", metadata}]
+    : {id: 6, existing: false});
+  ui.provider("hh");
+  ui.field("Search terms or an hh.ru vacancy URL").value = "https://hh.ru/vacancy/6";
+  ui.field("hh.ru application developer email").value = "dev@example.com";
+  await ui.submit();
+  assert.equal(ui.calls.length, 1);
+  ui.field("Vacancy title", ui.cards()[0]).value = "Edited engineer";
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls[1], ["save_intake", {item: {title: "Edited engineer", skills: ["Rust"],
+    company: "Example", description: "Build tools.", url: "https://hh.ru/vacancy/6", metadata}}]);
+});
+
 test("after mixed results a retry sends only the failed row, even after repeated clicks", async t => {
   installDom(t);
   let finish, firstRun = true;

@@ -14,6 +14,8 @@ pub struct Conditions {
     pub work_format: String,
     pub relocation: bool,
     pub salary: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub salary_min: Option<u32>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub salary_net: bool,
     pub currency: String,
@@ -52,6 +54,15 @@ impl Conditions {
         }
         if !matches!(self.period.as_str(), "" | "hour" | "month" | "year") {
             return Err("Недопустимый период оплаты.");
+        }
+        if self
+            .salary_min
+            .zip(self.salary)
+            .is_some_and(|(min, max)| min > max)
+        {
+            return Err(
+                "Нижняя граница зарплаты должна быть не выше верхней. / The minimum salary cannot exceed the maximum.",
+            );
         }
         Ok(())
     }
@@ -158,7 +169,6 @@ pub fn assess(
     let location = location_score(candidate, vacancy);
     let salary = candidate
         .salary
-        .zip(vacancy.salary)
         .filter(|_| {
             candidate.salary_net == vacancy.salary_net
                 && !candidate.currency.is_empty()
@@ -166,7 +176,10 @@ pub fn assess(
                 && !candidate.period.is_empty()
                 && candidate.period == vacancy.period
         })
-        .map(|(want, top)| percentage(top.into(), want.into()));
+        .and_then(|want| match vacancy.salary {
+            Some(top) => Some(percentage(top.into(), want.into())),
+            None => vacancy.salary_min.filter(|&min| min >= want).map(|_| 100),
+        });
     let seniority = rank(GRADES, &candidate.seniority)
         .zip(rank(GRADES, &vacancy.seniority))
         .map(|(want, need)| match want.abs_diff(need) {
@@ -244,6 +257,29 @@ mod tests {
         vacancy.period = candidate.period.clone();
         assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, Some(0));
         candidate.salary_net = true;
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
+    }
+
+    #[test]
+    fn lower_bound_without_a_maximum_is_used_when_it_meets_the_minimum_pay() {
+        let mut candidate = Conditions {
+            currency: "RUB".into(),
+            period: "month".into(),
+            salary: Some(160_000),
+            salary_net: true,
+            ..Default::default()
+        };
+        let mut vacancy = Conditions {
+            currency: "RUB".into(),
+            period: "month".into(),
+            salary_min: Some(150_000),
+            salary_net: true,
+            ..Default::default()
+        };
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
+        candidate.salary = Some(150_000);
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, Some(100));
+        vacancy.salary_net = false;
         assert_eq!(assess(&candidate, &vacancy, 0, 0).salary, None);
     }
 

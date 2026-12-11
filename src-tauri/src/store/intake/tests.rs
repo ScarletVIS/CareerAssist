@@ -10,6 +10,7 @@ fn draft(url: &str) -> Draft {
         skills: vec!["Rust".into(), "SQL".into()],
         description: "Build local tools".into(),
         url: url.into(),
+        metadata: None,
     }
 }
 
@@ -65,7 +66,7 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
 }
 

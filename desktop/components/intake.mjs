@@ -76,7 +76,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
     const state = node("p");
     card.append(detail,state);
     cards.append(card);
-    return {checked,title,company,url,description,skills,state,card,done:false};
+    return {checked,title,company,url,description,skills,state,card,metadata:item.metadata,done:false};
   });
   const selectAll = checked => entries.forEach(e => { if (!e.done) e.checked.checked = checked; });
   button(controls, tr("Выбрать все", "Select all"), () => selectAll(true));
@@ -114,6 +114,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy}, no
         if (!isCurrent()) break;
         const item = {title:entry.title.value, company:entry.company.value, url:entry.url.value,
           description:entry.description.value, skills:entry.skills.value.split(",").map(s => s.trim()).filter(Boolean)};
+        if (entry.metadata) item.metadata = entry.metadata;
         try {
           const result = await invoke("save_intake", {item});
           if (result.existing) existing++; else added++;

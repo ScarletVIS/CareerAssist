@@ -10,6 +10,7 @@ mod report;
 mod skills;
 #[cfg(test)]
 mod tests;
+pub(crate) mod vacancy_cards;
 pub(crate) mod workspace;
 
 #[cfg(test)]
@@ -36,7 +37,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=6).contains(&version) {
+    if !(0..=7).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -64,6 +65,9 @@ fn initialize(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("schema-experience-v6.sql"))?;
         tx.execute_batch("PRAGMA user_version = 6")?;
     }
+    if version < 7 {
+        tx.execute_batch(include_str!("schema-v7.sql"))?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -90,7 +94,16 @@ pub struct Library {
     pub skills: Vec<String>,
 }
 
+#[cfg(test)]
 pub fn save_job(conn: &mut Connection, job: Job) -> Result<i64> {
+    save_job_with_details(conn, job, None)
+}
+
+pub fn save_job_with_details(
+    conn: &mut Connection,
+    job: Job,
+    details: Option<&fit::VacancyDetails>,
+) -> Result<i64> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let unknown_skills = if job.skills.is_empty()
         && let Some(id) = job.id
@@ -105,6 +118,9 @@ pub fn save_job(conn: &mut Connection, job: Job) -> Result<i64> {
         false
     };
     let id = write_job(&tx, &job, unknown_skills)?;
+    if let Some(details) = details {
+        fit::save_vacancy_details(&tx, id, details)?;
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -191,23 +207,33 @@ pub fn library(conn: &mut Connection) -> Result<Library> {
     Ok(snapshot)
 }
 
+fn read_jobs(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Job>> {
+    let mut stmt = tx.prepare(
+        "SELECT v.id, v.title, v.company, s.name
+         FROM vacancy v LEFT JOIN vacancy_skill vs ON vs.vacancy_id = v.id
+         LEFT JOIN skill s ON s.id = vs.skill_id ORDER BY v.id DESC, s.normalized",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut jobs: Vec<Job> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id = Some(row.get(0)?);
+        if jobs.last().is_none_or(|job| job.id != id) {
+            jobs.push(Job {
+                id,
+                title: row.get(1)?,
+                company: row.get(2)?,
+                skills: Vec::new(),
+            });
+        }
+        if let Some(skill) = row.get(3)? {
+            jobs.last_mut().unwrap().skills.push(skill);
+        }
+    }
+    Ok(jobs)
+}
+
 fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
-    let vacancies = tx
-        .prepare("SELECT id,title,company FROM vacancy ORDER BY id DESC")?
-        .query_map([], |r| {
-            let id = r.get(0)?;
-            Ok(Job {
-                id: Some(id),
-                title: r.get(1)?,
-                company: r.get(2)?,
-                skills: Owner::Vacancy
-                    .skills(tx, id)?
-                    .into_iter()
-                    .map(|s| s.1)
-                    .collect(),
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let vacancies = read_jobs(tx)?;
     let cases = tx
         .prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
         .query_map([], |r| {

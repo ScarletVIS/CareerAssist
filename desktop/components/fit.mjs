@@ -1,6 +1,7 @@
 const words = {
   ru: {
     heading: "Соответствие вакансии",
+    description: "Описание вакансии",
     overall: "Общая оценка",
     component: "Компонент",
     mine: "Мой профиль",
@@ -19,7 +20,10 @@ const words = {
     profile: "Изменить мои данные для всех вакансий",
     vacancy: "Изменить условия этой вакансии",
     wantedPay: "Минимальная оплата", salaryNet: "Сумма на руки", net: "на руки", gross: "до налогов", certificate: "Сертификат",
-    offeredPay: "Верхняя граница оплаты до налогов",
+    offeredPay: "Верхняя граница оплаты",
+    offeredPayMin: "Нижняя граница оплаты",
+    from: "от",
+    upTo: "до",
     currency: "Код валюты, например RUB",
     period: "Период оплаты",
     city: "Город или регион",
@@ -48,6 +52,7 @@ const words = {
   },
   en: {
     heading: "Vacancy fit",
+    description: "Vacancy description",
     overall: "Overall score",
     component: "Component",
     mine: "My profile",
@@ -66,7 +71,10 @@ const words = {
     profile: "Edit my details for all vacancies",
     vacancy: "Edit this vacancy’s requirements",
     wantedPay: "Minimum pay", salaryNet: "Take-home amount", net: "net", gross: "gross", certificate: "Certificate",
-    offeredPay: "Maximum gross pay offered",
+    offeredPay: "Maximum pay offered",
+    offeredPayMin: "Minimum pay offered",
+    from: "from",
+    upTo: "up to",
     currency: "Currency code, e.g. USD",
     period: "Pay period",
     city: "City or region",
@@ -114,7 +122,7 @@ function select(parent, label, values, selected, t) {
   const input = control("select", label, parent);
   input.add(new Option(t.optional, ""));
   for (const value of values) input.add(new Option(t[value] ?? value.toUpperCase(), value));
-  input.value = selected;
+  input.value = selected ?? "";
   return input;
 }
 function button(label, fn) {
@@ -123,18 +131,38 @@ function button(label, fn) {
   input.onclick = fn;
   return input;
 }
-function formatConditions(c, t) {
+export function formatWorkArrangement(value, lang) {
+  const t = words[lang] ?? words.ru;
+  return ["remote", "office", "hybrid"].includes(value) ? t[value] : value;
+}
+export function formatPayBasis(salaryNet, lang) {
+  const t = words[lang] ?? words.ru;
+  return salaryNet ? t.net : t.gross;
+}
+export function formatVacancyPay({salaryMin, salary, currency, period}, lang) {
+  if (salaryMin == null && salary == null) return "";
+  const t = words[lang] ?? words.ru;
+  const display = new Intl.NumberFormat(lang);
+  let amount;
+  if (salaryMin == null) amount = `${t.upTo} ${display.format(salary)}`;
+  else if (salary == null) amount = `${t.from} ${display.format(salaryMin)}`;
+  else if (salaryMin === salary) amount = display.format(salary);
+  else amount = `${display.format(salaryMin)}–${display.format(salary)}`;
+  return [amount, currency].filter(Boolean).join(" ") + (period ? ` / ${t[period]}` : "");
+}
+function formatConditions(c, t, lang, vacancy) {
+  const pay = vacancy ? formatVacancyPay(c, lang) : c.salary == null ? "" : [String(c.salary), c.currency, t[c.period]].filter(Boolean).join(" ");
   return {
     experience: c.months == null ? "" : `${c.months} ${t.monthsUnit}`,
     language: c.languages.map(({code, level}) => [code.toUpperCase(), t[level] ?? level.toUpperCase()].filter(Boolean).join(" ")).join(", "),
     location: [t[c.workFormat] ?? c.workFormat, c.location, c.relocation ? t.relocation : ""].filter(Boolean).join(" · "),
-    salary: c.salary == null ? "" : [String(c.salary), c.currency, t[c.period], c.salaryNet ? t.net : t.gross].filter(Boolean).join(" "),
+    salary: pay ? `${pay} ${formatPayBasis(c.salaryNet, lang)}` : "",
     seniority: c.seniority,
   };
 }
-function showScores(container, data, t) {
-  const mine = formatConditions(data.profile, t);
-  const need = formatConditions(data.vacancy, t);
+function showScores(container, data, t, lang) {
+  const mine = formatConditions(data.profile, t, lang, false);
+  const need = formatConditions(data.vacancy, t, lang, true);
   mine.skills = `${data.coveredSkills} ${t.facts}`;
   need.skills = `${data.requiredSkills} ${t.required}`;
   const score = value => value == null ? t.unavailable : `${value}%`;
@@ -152,6 +180,52 @@ function showScores(container, data, t) {
   container.replaceChildren(el("h2", t.heading), el("p", `${t.overall} — ${score(data.assessment.overall)}`), table, el("p", t.note));
 }
 
+function numberField(fields, label, value) {
+  const input = control("input", label, fields);
+  input.type = "number";
+  input.min = "0";
+  input.max = "4294967295";
+  input.step = "1";
+  input.value = value ?? "";
+  return input;
+}
+function numberValue(input) {
+  return input.value === "" ? null : input.valueAsNumber;
+}
+function payFields(fields, item, profile, t) {
+  const salaryMin = profile ? null : numberField(fields, t.offeredPayMin, item.salaryMin);
+  const salary = numberField(fields, profile ? t.wantedPay : t.offeredPay, item.salary);
+  const currency = control("input", t.currency, fields);
+  currency.value = item.currency ?? "";
+  currency.pattern = "[A-Za-z]{3}";
+  const period = select(fields, t.period, ["hour", "month", "year"], item.period, t);
+  const net = control("input", t.salaryNet, fields);
+  net.type = "checkbox";
+  net.checked = item.salaryNet ?? false;
+  return () => {
+    const pay = {salary: numberValue(salary), currency: currency.value.trim().toUpperCase(), period: period.value, salaryNet: net.checked};
+    return profile ? pay : {...pay, salaryMin: numberValue(salaryMin)};
+  };
+}
+function locationFields(fields, item, t) {
+  const city = control("input", t.city, fields);
+  city.value = item.location ?? "";
+  const format = select(fields, t.format, ["remote", "office", "hybrid"], item.workFormat, t);
+  return () => ({location: city.value.trim(), workFormat: format.value});
+}
+export function editVacancyDetails(fields, item, lang, descriptionLabel) {
+  const t = words[lang] ?? words.ru;
+  const description = control("textarea", descriptionLabel, fields);
+  description.parentElement.className = "vacancy-description-field";
+  description.rows = 3;
+  description.maxLength = 2000;
+  description.value = item.customDescription ?? "";
+  if (!description.value && item.description) description.placeholder = item.description;
+  const readLocation = locationFields(fields, item, t);
+  const readPay = payFields(fields, item, false, t);
+  return () => ({description: description.value.trim(), ...readLocation(), ...readPay()});
+}
+
 function conditionsEditor(item, profile, t, save) {
   const details = el("details");
   details.className = "fit-editor";
@@ -160,35 +234,16 @@ function conditionsEditor(item, profile, t, save) {
   form.className = "workspace-form";
   const fields = el("div");
   fields.className = "workspace-fields";
-  function number(label, value) {
-    const input = control("input", label, fields);
-    input.type = "number";
-    input.min = "0";
-    input.max = "4294967295";
-    input.step = "1";
-    input.value = value ?? "";
-    return input;
-  }
-  const months = number(t.months, item.months);
+  const months = numberField(fields, t.months, item.months);
   const seniority = select(fields, t.seniority, grades, item.seniority, t);
-  const salary = number(profile ? t.wantedPay : t.offeredPay, item.salary);
-  const currency = control("input", t.currency, fields);
-  currency.value = item.currency;
-  currency.pattern = "[A-Za-z]{3}";
-  const period = select(fields, t.period, ["hour", "month", "year"], item.period, t);
-  let city, format, relocation, net;
+  const readPay = payFields(fields, item, profile, t);
+  const readLocation = profile ? () => ({location: "", workFormat: ""}) : locationFields(fields, item, t);
+  let relocation;
   if (profile) {
-    net = control("input", t.salaryNet, fields);
-    net.type = "checkbox";
-    net.checked = item.salaryNet ?? false;
     relocation = control("input", t.relocation, fields);
     relocation.type = "checkbox";
     relocation.checked = item.relocation;
     fields.append(el("p", t.cityHelp));
-  } else {
-    city = control("input", t.city, fields);
-    city.value = item.location;
-    format = select(fields, t.format, ["remote", "office", "hybrid"], item.workFormat, t);
   }
   const languages = el("fieldset");
   languages.append(el("legend", t.languages));
@@ -236,15 +291,11 @@ function conditionsEditor(item, profile, t, save) {
     status.textContent = "";
     try {
       await save({
-        months: months.value === "" ? null : months.valueAsNumber,
+        months: numberValue(months),
         languages: parsed,
-        salaryNet: net?.checked ?? false,
-        salary: salary.value === "" ? null : salary.valueAsNumber,
-        currency: currency.value.trim().toUpperCase(),
-        period: period.value,
+        ...readPay(),
+        ...readLocation(),
         seniority: seniority.value,
-        location: city?.value.trim() ?? "",
-        workFormat: format?.value ?? "",
         relocation: relocation?.checked ?? false,
       });
       status.textContent = t.saved;
@@ -259,9 +310,17 @@ export async function renderFit({content, invoke, lang, isCurrent, id}) {
   const t = words[lang] ?? words.ru;
   const data = await invoke("get_fit", {id});
   if (!isCurrent()) return;
+  if (data.description) {
+    const description = el("section");
+    description.className = "vacancy-report-description";
+    description.append(el("h2", t.description), el("p", data.description));
+    const reportSummary = content.querySelector(".summary") ?? content.querySelector("h1");
+    if (reportSummary) reportSummary.after(description);
+    else content.prepend(description);
+  }
   const scores = el("section");
   scores.className = "fit-scores";
-  showScores(scores, data, t);
+  showScores(scores, data, t, lang);
   content.append(scores);
   let revision = 0;
   for (const profile of [true, false]) {
@@ -270,7 +329,7 @@ export async function renderFit({content, invoke, lang, isCurrent, id}) {
       if (isCurrent()) {
         const current = ++revision;
         const updated = await invoke("get_fit", {id});
-        if (isCurrent() && current === revision) showScores(scores, updated, t);
+        if (isCurrent() && current === revision) showScores(scores, updated, t, lang);
       }
     }));
   }

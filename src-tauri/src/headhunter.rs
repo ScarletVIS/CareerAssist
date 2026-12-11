@@ -1,6 +1,7 @@
 //! HH search yields requirement/responsibility snippets. A vacancy URL requests the
 //! detail resource, which supplies the full description and structured key skills.
 use crate::boards::{Listing, plain, response_bytes};
+use crate::store::intake::Metadata;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect, retry};
 use serde::Deserialize;
 use std::time::Duration;
@@ -144,6 +145,51 @@ struct Name {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Salary {
+    from: Option<i64>,
+    to: Option<i64>,
+    currency: Option<String>,
+    gross: Option<bool>,
+    mode: Option<Id>,
+}
+
+impl Salary {
+    fn apply(&self, metadata: &mut Metadata) {
+        let (Some(gross), Some(currency)) = (self.gross, self.currency.as_deref()) else {
+            return;
+        };
+        let (Ok(from), Ok(to)) = (
+            self.from.map(u32::try_from).transpose(),
+            self.to.map(u32::try_from).transpose(),
+        ) else {
+            return;
+        };
+        if (from.is_none() && to.is_none()) || from.zip(to).is_some_and(|(from, to)| from > to) {
+            return;
+        }
+        if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
+            return;
+        }
+        let period = match self.mode.as_ref().map(|mode| mode.id.as_str()) {
+            Some("MONTH") => "month",
+            Some("HOUR") => "hour",
+            None => "",
+            Some(_) => return,
+        };
+        metadata.salary_min = from;
+        metadata.salary = to;
+        metadata.currency = if currency == "RUR" { "RUB" } else { currency }.into();
+        metadata.period = period.into();
+        metadata.salary_net = !gross;
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct Snippet {
     requirement: Option<String>,
@@ -155,6 +201,11 @@ struct Vacancy {
     id: String,
     name: String,
     employer: Option<Name>,
+    area: Option<Name>,
+    work_format: Option<Vec<Id>>,
+    schedule: Option<Id>,
+    salary_range: Option<Salary>,
+    salary: Option<Salary>,
     closed_for_applicants: bool,
     archived: Option<bool>,
     description: Option<String>,
@@ -164,6 +215,36 @@ struct Vacancy {
 }
 
 impl Vacancy {
+    fn metadata(&self) -> Option<Metadata> {
+        let format = match self.work_format.as_deref() {
+            Some([format]) => match format.id.as_str() {
+                "ON_SITE" => "office",
+                "REMOTE" => "remote",
+                "HYBRID" => "hybrid",
+                _ => "",
+            },
+            None | Some([]) if self.schedule.as_ref().is_some_and(|s| s.id == "remote") => "remote",
+            _ => "",
+        };
+        let mut metadata = Metadata {
+            location: self
+                .area
+                .as_ref()
+                .map_or("", |area| area.name.trim())
+                .into(),
+            work_format: format.into(),
+            ..Default::default()
+        };
+        if let Some(salary) = self.salary_range.as_ref().or(self.salary.as_ref()) {
+            salary.apply(&mut metadata);
+        }
+        (!metadata.location.is_empty()
+            || !metadata.work_format.is_empty()
+            || metadata.salary_min.is_some()
+            || metadata.salary.is_some())
+        .then_some(metadata)
+    }
+
     fn listing(self) -> Result<Option<Listing>, String> {
         if self.closed_for_applicants || self.archived == Some(true) {
             return Ok(None);
@@ -171,6 +252,7 @@ impl Vacancy {
         if !numeric_id(&self.id) || self.name.trim().is_empty() {
             return Err(FORMAT.into());
         }
+        let metadata = self.metadata();
         let description = match self.description {
             Some(full) => plain(&full),
             None => {
@@ -190,6 +272,7 @@ impl Vacancy {
             description,
             url: format!("https://hh.ru/vacancy/{}", self.id),
             skills: self.key_skills.into_iter().map(|s| s.name).collect(),
+            metadata,
         }))
     }
 }

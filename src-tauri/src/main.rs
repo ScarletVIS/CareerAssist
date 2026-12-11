@@ -35,8 +35,18 @@ fn library(db: Db<'_>) -> Result<Library, String> {
     with_db(db, store::library)
 }
 #[tauri::command]
-fn save_vacancy(db: Db<'_>, item: Job) -> Result<i64, String> {
-    with_db(db, |conn| store::save_job(conn, item))
+fn vacancy_cards(db: Db<'_>) -> Result<Vec<store::vacancy_cards::Card>, String> {
+    with_db(db, store::vacancy_cards::list)
+}
+#[tauri::command]
+fn save_vacancy(
+    db: Db<'_>,
+    item: Job,
+    details: Option<store::fit::VacancyDetails>,
+) -> Result<i64, String> {
+    with_db(db, |conn| {
+        store::save_job_with_details(conn, item, details.as_ref())
+    })
 }
 #[tauri::command]
 fn save_case(
@@ -201,6 +211,7 @@ fn main() {
             updates::check_update,
             updates::install_update,
             library,
+            vacancy_cards,
             save_vacancy,
             save_case,
             report,

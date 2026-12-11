@@ -85,6 +85,7 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
                 skills: Vec::new(),
                 description: description.to_owned(),
                 url: format!("https://t.me/{}/{id}", target.channel),
+                metadata: None,
             },
         );
     }

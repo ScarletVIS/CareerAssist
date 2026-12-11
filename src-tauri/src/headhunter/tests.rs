@@ -99,3 +99,48 @@ fn search_returns_public_snippets_and_detail_returns_full_text_and_skills() {
     assert_eq!(row.skills, ["C++"]);
     assert!(listings(&endpoint("https://hh.ru/vacancy/5", 1).unwrap(), &bytes, 1).is_err());
 }
+
+#[test]
+fn imports_structured_conditions_and_keeps_payment_frequency_separate() {
+    let mut row = vacancy("6");
+    row["area"] = json!({"id":"54","name":"Красноярск"});
+    row["work_format"] = json!([{"id":"HYBRID","name":"Гибрид"}]);
+    row["salary"] = json!({"from":90_000,"to":null,"currency":"RUR","gross":true});
+    row["salary_range"] = json!({
+        "from":100_000,"to":150_000,"currency":"RUR","gross":false,
+        "mode":{"id":"MONTH"},"frequency":{"id":"TWICE_PER_MONTH"}
+    });
+    let raw = serde_json::to_vec(&json!({"items":[row]})).unwrap();
+    let report = listings(&endpoint("Rust", 1).unwrap(), &raw, 1).unwrap();
+    let metadata = report[0].metadata.as_ref().unwrap();
+    assert_eq!(metadata.location, "Красноярск");
+    assert_eq!(metadata.work_format, "hybrid");
+    assert_eq!(metadata.salary_min, Some(100_000));
+    assert_eq!(metadata.salary, Some(150_000));
+    assert_eq!(metadata.currency, "RUB");
+    assert_eq!(metadata.period, "month");
+    assert!(metadata.salary_net);
+}
+
+#[test]
+fn imports_legacy_remote_schedule_and_leaves_unknown_conditions_empty() {
+    let mut row = vacancy("6");
+    row["schedule"] = json!({"id":"remote"});
+    row["salary"] = json!({"from":null,"to":6000,"currency":"EUR","gross":true});
+    let metadata = serde_json::from_value::<Vacancy>(row.clone())
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_eq!(metadata.work_format, "remote");
+    assert_eq!(metadata.salary, Some(6000));
+    assert!(metadata.period.is_empty());
+
+    row["work_format"] = json!([{"id":"REMOTE"},{"id":"ON_SITE"}]);
+    row["salary_range"] = json!({"from":5000, "to":6000, "currency":"EUR","mode":{"id":"HOUR"}});
+    assert!(
+        serde_json::from_value::<Vacancy>(row)
+            .unwrap()
+            .metadata()
+            .is_none()
+    );
+}

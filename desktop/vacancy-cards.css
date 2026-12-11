@@ -1,0 +1,106 @@
+.vacancy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 24.5rem), 24.5rem));
+  gap: 1rem;
+}
+
+.vacancy-card {
+  aspect-ratio: 1;
+  min-width: 0;
+  padding: .875rem;
+  display: grid;
+  grid-template-rows: auto auto auto 1fr auto;
+  gap: .55rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--field);
+}
+
+.vacancy-card-top, .vacancy-skills-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: .5rem;
+}
+
+.vacancy-card-top { align-items: start; }
+.vacancy-identity { min-width: 0; }
+.vacancy-identity h2, .vacancy-description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.vacancy-identity h2 { font-size: 1.45rem; }
+.vacancy-identity p, .vacancy-facts dd, .vacancy-skill-list li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vacancy-identity p, .vacancy-muted { color: var(--sub); }
+.vacancy-identity p { margin-top: .15rem; font-size: .875rem; }
+
+.vacancy-score {
+  min-width: 6rem;
+  padding: .3rem .5rem;
+  background: var(--pale);
+  color: var(--green);
+  border-radius: 8px;
+  text-align: center;
+  line-height: 1.2;
+}
+.vacancy-score span { display: block; font-size: .7rem; }
+.vacancy-score strong { font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.vacancy-score-empty { color: var(--sub); background: var(--nav); }
+
+.vacancy-facts {
+  display: grid;
+  grid-template-columns: minmax(0, 1.16fr) minmax(0, .84fr);
+  gap: .4rem .6rem;
+  padding: .38rem .55rem;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  line-height: 1.25;
+}
+.vacancy-facts dt { font-size: .72rem; color: var(--sub); }
+.vacancy-facts dd { margin: .12rem 0 0; font-size: .82rem; font-weight: 600; }
+.vacancy-facts dd.vacancy-muted { font-weight: 400; }
+.vacancy-description { font-size: .85rem; line-height: 1.35; }
+
+.vacancy-skills-heading { align-items: baseline; flex-wrap: wrap; gap: .25rem .5rem; }
+.vacancy-skills-heading h3 { font-size: .82rem; font-weight: 650; }
+.vacancy-skills-heading span, .vacancy-skills > p { font-size: .78rem; color: var(--sub); }
+.vacancy-skill-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, max-content));
+  margin: .22rem 0 0;
+  padding: 0;
+  gap: .18rem .3rem;
+  list-style: none;
+}
+.vacancy-skill-list .tag, .vacancy-extra-skills {
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  padding: .1rem .4rem;
+  font-size: .75rem;
+  line-height: 1.2;
+}
+.vacancy-extra-skills { color: var(--sub); }
+
+.vacancy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem;
+  border-top: 1px solid var(--line);
+  padding-top: .55rem;
+}
+.vacancy-actions button { padding: .29rem .54rem; font-size: .82rem; }
+
+#vacancy-fields { margin-top: 1rem; }
+#vacancy-details { margin-top: .65rem; gap: .65rem; }
+#vacancy-details label { margin: 0; min-width: 0; }
+.vacancy-description-field { grid-column: 1 / -1; }
+.vacancy-report-description p { white-space: pre-wrap; }

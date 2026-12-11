@@ -1,0 +1,376 @@
+use super::{Result, fit, read_jobs};
+use careerassist::fit::assess;
+use rusqlite::Connection;
+use serde::Serialize;
+use std::collections::HashMap;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Card {
+    id: i64,
+    title: String,
+    company: String,
+    skills: Vec<String>,
+    location: String,
+    work_format: String,
+    salary_min: Option<u32>,
+    salary: Option<u32>,
+    salary_net: bool,
+    currency: String,
+    period: String,
+    description: String,
+    custom_description: String,
+    source: String,
+    source_kind: SourceKind,
+    score: Option<u32>,
+    covered_skills: u32,
+    required_skills: u32,
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceKind {
+    #[default]
+    Manual,
+    Intake,
+    Catalog,
+}
+
+#[derive(Default)]
+struct Preview {
+    description: String,
+    domain: String,
+    kind: SourceKind,
+}
+
+const DESCRIPTION_LENGTH: usize = 340;
+
+fn excerpt(description: &str) -> String {
+    let mut chars = description.chars();
+    let head: String = chars.by_ref().take(DESCRIPTION_LENGTH).collect();
+    let mut short = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    if chars.next().is_some() {
+        short.push('…');
+    }
+    short
+}
+
+fn source_previews(conn: &Connection) -> Result<HashMap<i64, Preview>> {
+    let mut stmt = conn.prepare(
+        "WITH origins AS (
+             SELECT v.id, i.description AS intake_description, i.url AS intake_url,
+                    c.description AS catalog_description, c.url AS catalog_url, c.site,
+                    i.vacancy_id IS NOT NULL AND
+                    (trim(i.description) <> '' OR c.vacancy_id IS NULL OR
+                     (i.url <> '' AND trim(c.description) = '')) AS use_intake
+             FROM vacancy v
+             LEFT JOIN vacancy_intake i ON i.vacancy_id = v.id
+             LEFT JOIN catalog_vacancy c ON c.rowid = (
+                 SELECT rowid FROM catalog_vacancy WHERE vacancy_id = v.id
+                 ORDER BY trim(description) = '', site LIMIT 1
+             )
+             WHERE i.vacancy_id IS NOT NULL OR c.vacancy_id IS NOT NULL
+         )
+         SELECT id,
+                substr(CASE WHEN use_intake THEN intake_description ELSE catalog_description END, 1, ?1),
+                CASE WHEN use_intake THEN intake_url ELSE COALESCE(catalog_url, site) END,
+                use_intake
+         FROM origins",
+    )?;
+    let mut rows = stmt.query([(DESCRIPTION_LENGTH + 1) as u32])?;
+    let mut previews = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let description: String = row.get(1)?;
+        let url: Option<String> = row.get(2)?;
+        let kind = if row.get(3)? {
+            SourceKind::Intake
+        } else {
+            SourceKind::Catalog
+        };
+        let domain = url
+            .as_deref()
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host.trim_start_matches("www.").to_owned())
+            })
+            .unwrap_or_default();
+        previews.insert(
+            row.get(0)?,
+            Preview {
+                description: excerpt(&description),
+                domain,
+                kind,
+            },
+        );
+    }
+    Ok(previews)
+}
+
+pub(crate) fn list(conn: &mut Connection) -> Result<Vec<Card>> {
+    let tx = conn.transaction()?;
+    let profile = fit::assessment_profile(&tx)?;
+    let jobs = read_jobs(&tx)?;
+    let mut inputs: HashMap<_, _> = fit::vacancy_inputs(&tx, None)?
+        .into_iter()
+        .map(|input| (input.id, input))
+        .collect();
+    let mut previews = source_previews(&tx)?;
+    tx.commit()?;
+
+    jobs.into_iter()
+        .map(|job| {
+            let id = job.id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let input = inputs
+                .remove(&id)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let preview = previews.remove(&id).unwrap_or_default();
+            let fit::VacancyInput {
+                conditions,
+                description: custom_description,
+                covered_skills,
+                required_skills,
+                ..
+            } = input;
+            let score = assess(&profile, &conditions, covered_skills, required_skills).overall;
+            Ok(Card {
+                id,
+                title: job.title,
+                company: job.company,
+                skills: job.skills,
+                location: conditions.location,
+                work_format: conditions.work_format,
+                salary_min: conditions.salary_min,
+                salary: conditions.salary,
+                salary_net: conditions.salary_net,
+                currency: conditions.currency,
+                period: conditions.period,
+                description: if custom_description.is_empty() {
+                    preview.description
+                } else {
+                    excerpt(&custom_description)
+                },
+                custom_description,
+                source: preview.domain,
+                source_kind: preview.kind,
+                score,
+                covered_skills,
+                required_skills,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{self, intake::Draft, workspace};
+
+    #[test]
+    fn card_uses_the_report_score_and_reopens_with_saved_conditions_and_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("careerassist.sqlite3");
+        let mut conn = store::open(&path).unwrap();
+        assert!(list(&mut conn).unwrap().is_empty());
+        let id = store::intake::save(
+            &mut conn,
+            &Draft {
+                title: "Инженер данных".into(),
+                company: "Пример".into(),
+                skills: vec!["Rust".into(), "SQL".into()],
+                description: format!("Строить\nвитрины. {}", "Описание ".repeat(60)),
+                url: "https://www.example.com/jobs/1".into(),
+                metadata: Some(store::intake::Metadata {
+                    location: "Красноярск".into(),
+                    work_format: "remote".into(),
+                    salary_min: Some(150_000),
+                    salary: Some(200_000),
+                    currency: "RUB".into(),
+                    period: "month".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap()
+        .id;
+        let unspecified = store::intake::save(
+            &mut conn,
+            &Draft {
+                title: "Аналитик".into(),
+                company: String::new(),
+                skills: vec![],
+                description: String::new(),
+                url: "https://jobs.example/analyst".into(),
+                metadata: None,
+            },
+        )
+        .unwrap()
+        .id;
+        workspace::save_profile(
+            &mut conn,
+            workspace::Profile {
+                skills: vec!["Rust".into()],
+                work_format: "remote".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let conditions = fit::Conditions {
+            location: "Красноярск".into(),
+            work_format: "remote".into(),
+            salary_min: Some(150_000),
+            salary: Some(200_000),
+            currency: "RUB".into(),
+            period: "month".into(),
+            ..Default::default()
+        };
+        assert!(
+            fit::save(
+                &conn,
+                Some(id),
+                &fit::Conditions {
+                    salary: Some(100_000),
+                    ..conditions
+                }
+            )
+            .is_err()
+        );
+        drop(conn);
+
+        let mut conn = store::open(&path).unwrap();
+        let cards = list(&mut conn).unwrap();
+        assert_eq!(
+            cards.iter().map(|card| card.id).collect::<Vec<_>>(),
+            [unspecified, id]
+        );
+        assert_eq!(cards[0].score, None);
+        assert_eq!(cards[0].source_kind, SourceKind::Intake);
+        assert_eq!(cards[0].source, "jobs.example");
+        let card = &cards[1];
+        assert_eq!(card.score, Some(60));
+        let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(card.score).unwrap(),
+            report["assessment"]["overall"]
+        );
+        assert_eq!((card.covered_skills, card.required_skills), (1, 2));
+        assert_eq!(
+            (card.location.as_str(), card.work_format.as_str()),
+            ("Красноярск", "remote")
+        );
+        assert_eq!(
+            (card.salary_min, card.salary),
+            (Some(150_000), Some(200_000))
+        );
+        assert_eq!(card.source, "example.com");
+        assert!(card.description.starts_with("Строить витрины."));
+        assert!(card.description.ends_with('…'));
+
+        workspace::save_profile(
+            &mut conn,
+            workspace::Profile {
+                skills: vec!["rust".into(), "sql".into()],
+                work_format: "remote".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(list(&mut conn).unwrap()[1].score, Some(100));
+
+        store::catalog::link_snapshot(
+            &mut conn,
+            "https://catalog.example.org",
+            unspecified,
+            12,
+            "Описание из каталога",
+            None,
+        )
+        .unwrap();
+        let cards = list(&mut conn).unwrap();
+        assert_eq!(cards[0].source_kind, SourceKind::Catalog);
+        assert_eq!(cards[0].source, "catalog.example.org");
+        assert_eq!(cards[0].description, "Описание из каталога");
+    }
+
+    #[test]
+    fn edits_and_backups_keep_manual_description_and_existing_fit_requirements() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("careerassist.sqlite3");
+        let mut conn = store::open(&path).unwrap();
+        let mut job = store::Job {
+            id: None,
+            title: "Инженер".into(),
+            company: String::new(),
+            skills: vec!["Rust".into()],
+        };
+        let id = store::save_job(&mut conn, job).unwrap();
+        fit::save(
+            &conn,
+            Some(id),
+            &fit::Conditions {
+                months: Some(36),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE fit_vacancy DROP COLUMN description; PRAGMA user_version = 6",
+        )
+        .unwrap();
+        let legacy = serde_json::json!({
+            "version": 5,
+            "skills": [{"id": 1, "name": "Rust"}],
+            "vacancies": [{"id": id, "title": "Инженер", "company": "", "skillIds": [1]}],
+            "cases": [], "profile": workspace::Profile::default(), "applications": [],
+            "documents": [], "tracker": workspace::TrackerDetails::default(),
+            "fit": {"profile": {}, "vacancies": [{"vacancyId": id, "conditions": {"months": 36}}]},
+            "experience": store::experience::Snapshot::default(),
+            "catalogSources": [], "pendingPublications": [], "chatTurns": [], "intakeSources": []
+        });
+        drop(conn);
+
+        let mut conn = store::open(&path).unwrap();
+        assert_eq!(list(&mut conn).unwrap()[0].custom_description, "");
+        let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
+        assert_eq!(report["vacancy"]["months"], 36);
+        store::backup::restore(&mut conn, &legacy.to_string()).unwrap();
+        job = store::Job {
+            id: Some(id),
+            title: "Инженер платформы".into(),
+            company: "Пример".into(),
+            skills: vec!["Rust".into()],
+        };
+        let detail = fit::VacancyDetails {
+            description: "Разрабатывать инструменты".into(),
+            location: "Томск".into(),
+            work_format: "office".into(),
+            salary_min: Some(120_000),
+            salary: Some(160_000),
+            salary_net: true,
+            ..Default::default()
+        };
+        store::save_job_with_details(&mut conn, job, Some(&detail)).unwrap();
+        let card = list(&mut conn).unwrap().remove(0);
+        assert_eq!(card.description, detail.description);
+        assert_eq!(card.source_kind, SourceKind::Manual);
+        assert!(card.salary_net);
+        let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
+        assert_eq!(report["vacancy"]["months"], 36);
+        assert_eq!(report["description"], detail.description);
+        let previous = store::backup::export(&mut conn).unwrap();
+        let broken = store::Job {
+            id: Some(id),
+            title: "Should be rolled back".into(),
+            company: String::new(),
+            skills: vec!["SQL".into()],
+        };
+        let invalid = fit::VacancyDetails {
+            description: "x".repeat(2001),
+            ..detail
+        };
+        assert!(store::save_job_with_details(&mut conn, broken, Some(&invalid)).is_err());
+        assert_eq!(store::backup::export(&mut conn).unwrap(), previous);
+        store::backup::restore(&mut conn, &previous).unwrap();
+        assert_eq!(store::backup::export(&mut conn).unwrap(), previous);
+    }
+}

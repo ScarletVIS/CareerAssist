@@ -6,7 +6,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,7 +202,9 @@ impl Backup {
         }
         match (self.version, &self.experience) {
             (2..=4, None) => {}
-            (5, Some(snapshot)) => experience::validate(snapshot, &case_ids, &normalized_names)?,
+            (5..=VERSION, Some(snapshot)) => {
+                experience::validate(snapshot, &case_ids, &normalized_names)?
+            }
             _ => return Err("Ошибка структуры резервной копии: experience.".into()),
         }
         Ok(())

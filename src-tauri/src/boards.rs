@@ -150,6 +150,7 @@ fn listings(
             company: board.company.clone(),
             description,
             skills: vec![],
+            metadata: None,
         });
         if result.len() == limit {
             break;

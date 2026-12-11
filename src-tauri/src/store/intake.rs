@@ -3,6 +3,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub(crate) use super::fit::VacancyDetails as Metadata;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Draft {
@@ -11,6 +13,8 @@ pub(crate) struct Draft {
     pub skills: Vec<String>,
     pub description: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Metadata>,
 }
 
 impl Draft {
@@ -56,6 +60,7 @@ impl Draft {
             skills,
             description: self.description.trim().to_owned(),
             url,
+            metadata: None,
         })
     }
 }
@@ -141,6 +146,9 @@ pub(crate) fn save(conn: &mut Connection, draft: &Draft) -> Result<Imported> {
         skills: draft.skills.clone(),
     };
     let id = write_job(&tx, &job, true)?;
+    if let Some(metadata) = &draft.metadata {
+        super::fit::save_vacancy_details(&tx, id, metadata)?;
+    }
     Entry {
         vacancy_id: id,
         draft: normalized,
@@ -166,6 +174,7 @@ pub(super) fn snapshot(tx: &Transaction<'_>) -> Result<Vec<Entry>> {
                 skills: serde_json::from_str(&row.get::<_, String>(3)?)?,
                 description: row.get(4)?,
                 url: row.get(5)?,
+                metadata: None,
             },
         });
     }

@@ -3,7 +3,8 @@ import {renderIntake} from "./components/intake.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
-import {renderFit} from "./components/fit.mjs";
+import {editVacancyDetails, renderFit} from "./components/fit.mjs";
+import {vacancyCards} from "./components/vacancy-cards.mjs";
 import {renderWorkspace} from "./components/workspace.mjs";
 import {openImport} from "./components/import.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
@@ -26,9 +27,10 @@ const t = key => text(lang, key);
 const pages = {jobs: "vacancies", experience: "experience", profile: "profile", applications: "applications", settings: "settings"};
 const editor = byId("editor");
 const form = byId("form");
+const vacancyFields = byId("vacancy-fields");
 let library = {vacancies: [], cases: [], skills: []};
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
-let editKind, editId, readCaseDetails, saving = false;
+let editKind, editId, readDetails, saving = false;
 const picker = createSkillPicker({
   input: byId("skill"),
   addButton: byId("add-skill"),
@@ -134,7 +136,7 @@ function navigate(next, id = null, versionId = null) {
     renderExperience({...context, tab: id ?? "workplaces", openTab: tab => navigate("experience", tab),
       editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
       openProfile: () => navigate("profile"), refresh, notice}).catch(showError);
-  } else showCollection();
+  } else showCollection(context).catch(showError);
 }
 async function importCollection(kind) {
   try {
@@ -145,7 +147,7 @@ async function importCollection(kind) {
   } catch (error) { message("error", String(error)); }
 }
 
-function showCollection() {
+async function showCollection({content, toolbar, isCurrent, lang}) {
   const controls = node("div", null, "actions");
   controls.append(
     button(t("intake"), () => navigate("intake")),
@@ -153,28 +155,29 @@ function showCollection() {
     button(t("importJob"), () => importCollection("vacancy")),
     button(t("addJob"), () => edit("vacancies"), "primary")
   );
-  byId("toolbar").append(node("h1", t("vacancies")), controls);
-  if (!library.vacancies.length) {
+  toolbar.append(node("h1", t("vacancies")), controls);
+  const actions = {
+    lang,
+    openReport: id => navigate("report", id),
+    openDocuments: id => navigate("documents", id),
+    openChat: id => navigate("chat", id),
+    edit: item => edit("vacancies", item)
+  };
+  let vacancies;
+  try {
+    vacancies = await invoke("vacancy_cards");
+  } catch (error) {
+    if (isCurrent() && library.vacancies.length) content.append(vacancyCards(library.vacancies, actions));
+    throw error;
+  }
+  if (!isCurrent()) return;
+  if (!vacancies.length) {
     const empty = node("section", null, "empty");
     empty.append(node("h2", t("firstJob")), node("p", t("firstJobHelp")));
-    byId("content").append(empty);
+    content.append(empty);
+    return;
   }
-  for (const item of library.vacancies) {
-    const card = node("article", null, "card");
-    if (item.company) card.append(node("p", item.company, "company"));
-    card.append(node("h3", item.title));
-    const tags = node("div", null, "tags");
-    for (const name of item.skills) tags.append(node("span", name, "tag"));
-    const actions = node("div", null, "actions");
-    actions.append(
-      button(t("openReport"), () => navigate("report", item.id)),
-      button(t("documents"), () => navigate("documents", item.id)),
-      button(t("chat"), () => navigate("chat", item.id)),
-      button(t("edit"), () => edit("vacancies", item))
-    );
-    card.append(tags, actions);
-    byId("content").append(card);
-  }
+  content.append(vacancyCards(vacancies, actions));
 }
 async function showReport(id, current) {
   byId("toolbar").append(button(t("backToJobs"), () => navigate("vacancies")), button(t("addCase"), () => edit("cases")));
@@ -213,16 +216,20 @@ async function edit(kind, item = {}, snapshot) {
   byId("skills-label").textContent = t(job ? "requiredSkills" : "caseSkills");
   byId("company-field").hidden = !job;
   byId("story-fields").hidden = job;
+  vacancyFields.hidden = !job || (editId !== null && !("customDescription" in item));
+  vacancyFields.open = false;
+  const details = byId("vacancy-details");
+  details.replaceChildren();
   for (const name of ["title", "company", "action", "result"]) form.elements.namedItem(name).value = item[name] || "";
-  readCaseDetails = job ? null : editCaseDetails(
-    byId("case-context"), byId("case-reflection"), snapshot, item.id, lang
-  );
+  if (job) readDetails = vacancyFields.hidden ? null : editVacancyDetails(details, item, lang, t("vacancyDescription"));
+  else readDetails = editCaseDetails(byId("case-context"), byId("case-reflection"), snapshot, item.id, lang);
   picker.reset(item.skills || [], library.skills);
   editor.showModal();
   form.elements.namedItem("title").focus();
 }
 byId("cancel").onclick = () => { if (!saving) editor.close(); };
 editor.addEventListener("cancel", e => { if (saving) e.preventDefault(); });
+vacancyFields.addEventListener("invalid", () => { vacancyFields.open = true; }, true);
 form.onsubmit = async e => {
   e.preventDefault();
   if (saving) return;
@@ -238,7 +245,7 @@ form.onsubmit = async e => {
   saving = true;
   submit.disabled = true;
   try {
-    await invoke(job ? "save_vacancy" : "save_case", job ? {item} : {item, details: readCaseDetails()});
+    await invoke(job ? "save_vacancy" : "save_case", {item, details: readDetails?.()});
     editor.close();
     await refresh();
     navigate(page, activeId, activeVersion);

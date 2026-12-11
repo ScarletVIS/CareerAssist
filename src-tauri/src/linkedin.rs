@@ -188,6 +188,7 @@ fn listings(bytes: &[u8], limit: u32) -> Result<Vec<Listing>, String> {
             company: job.company.and_then(|c| c.name).unwrap_or_default(),
             description,
             url,
+            metadata: None,
             skills: job
                 .skills
                 .as_deref()

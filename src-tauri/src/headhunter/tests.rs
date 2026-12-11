@@ -105,6 +105,7 @@ fn imports_structured_conditions_and_keeps_payment_frequency_separate() {
     let mut row = vacancy("6");
     row["area"] = json!({"id":"54","name":"Красноярск"});
     row["work_format"] = json!([{"id":"HYBRID","name":"Гибрид"}]);
+    row["employment_form"] = json!({"id":"FULL","name":"Полная"});
     row["salary"] = json!({"from":90_000,"to":null,"currency":"RUR","gross":true});
     row["salary_range"] = json!({
         "from":100_000,"to":150_000,"currency":"RUR","gross":false,
@@ -115,11 +116,45 @@ fn imports_structured_conditions_and_keeps_payment_frequency_separate() {
     let metadata = report[0].metadata.as_ref().unwrap();
     assert_eq!(metadata.location, "Красноярск");
     assert_eq!(metadata.work_format, "hybrid");
+    assert_eq!(metadata.employment_type.as_deref(), Some("fullTime"));
     assert_eq!(metadata.salary_min, Some(100_000));
     assert_eq!(metadata.salary, Some(150_000));
     assert_eq!(metadata.currency, "RUB");
     assert_eq!(metadata.period, "month");
     assert!(metadata.salary_net);
+}
+
+#[test]
+fn imports_supported_employment_types_without_other_metadata() {
+    for (modern, legacy, internship, expected) in [
+        (Some("PART"), Some("full"), Some(false), Some("partTime")),
+        (Some("FULL"), Some("full"), Some(true), Some("internship")),
+        (Some("FULL"), Some("probation"), None, Some("internship")),
+        (None, Some("part"), None, Some("partTime")),
+        (None, Some("full"), None, Some("fullTime")),
+        (None, Some("probation"), None, Some("internship")),
+        (Some("PROJECT"), Some("part"), None, None),
+        (None, Some("volunteer"), None, None),
+        (None, None, None, None),
+    ] {
+        let mut row = vacancy("6");
+        row["employment_form"] = json!(modern.map(|id| json!({"id": id})));
+        row["employment"] = json!(legacy.map(|id| json!({"id": id})));
+        row["internship"] = json!(internship);
+        let result = serde_json::from_value::<Vacancy>(row)
+            .unwrap()
+            .listing()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.metadata.is_some(), expected.is_some());
+        assert_eq!(
+            result
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.employment_type.as_deref()),
+            expected
+        );
+    }
 }
 
 #[test]

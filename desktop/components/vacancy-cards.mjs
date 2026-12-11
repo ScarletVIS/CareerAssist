@@ -1,5 +1,5 @@
 import {text} from "../i18n.mjs";
-import {formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
+import {formatEmploymentType, formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
 
 const skillLimit = 10;
 
@@ -10,8 +10,8 @@ function node(tag, content, className) {
   return element;
 }
 
-function fact(label, value, unknown) {
-  const row = node("div");
+function fact(label, value, unknown, className) {
+  const row = node("div", null, className);
   const detail = node("dd", value || unknown, value ? "" : "vacancy-muted");
   if (value) detail.title = value;
   row.append(node("dt", label), detail);
@@ -87,7 +87,8 @@ export function vacancyCards(items, {lang, openReport, openDocuments, openChat, 
     facts.append(
       fact(t("vacancyRegion"), item.location, unknown),
       fact(t("vacancyFormat"), formatWorkArrangement(item.workFormat, lang), unknown),
-      fact(payLabel, pay, unknown),
+      fact(t("vacancyEmployment"), formatEmploymentType(item.employmentType, lang), unknown),
+      fact(payLabel, pay, unknown, "vacancy-pay"),
       fact(t("vacancySource"), sourceName(item, t), unknown)
     );
 

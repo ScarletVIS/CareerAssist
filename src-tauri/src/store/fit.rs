@@ -19,6 +19,8 @@ struct VacancyConditions {
     conditions: Conditions,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    employment_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -27,6 +29,7 @@ pub(crate) struct VacancyDetails {
     pub description: String,
     pub location: String,
     pub work_format: String,
+    pub employment_type: Option<String>,
     pub salary_min: Option<u32>,
     pub salary: Option<u32>,
     pub currency: String,
@@ -75,13 +78,14 @@ pub(super) struct VacancyInput {
     pub id: i64,
     pub conditions: Conditions,
     pub description: String,
+    pub employment_type: Option<String>,
     pub covered_skills: u32,
     pub required_skills: u32,
 }
 
 pub(super) fn vacancy_inputs(conn: &Connection, id: Option<i64>) -> Result<Vec<VacancyInput>> {
     let mut stmt = conn.prepare(
-        "SELECT v.id, f.conditions, COALESCE(f.description, ''),
+        "SELECT v.id, f.conditions, COALESCE(f.description, ''), f.employment_type,
          COUNT(CASE WHEN EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id)
          OR EXISTS (SELECT 1 FROM story_skill s WHERE s.skill_id=vs.skill_id)
          OR EXISTS (SELECT 1 FROM experience_skill es JOIN experience_entry e ON e.id=es.entry_id
@@ -98,8 +102,9 @@ pub(super) fn vacancy_inputs(conn: &Connection, id: Option<i64>) -> Result<Vec<V
             id: row.get(0)?,
             conditions: decode(row.get(1)?)?,
             description: row.get(2)?,
-            covered_skills: row.get(3)?,
-            required_skills: row.get(4)?,
+            employment_type: row.get(3)?,
+            covered_skills: row.get(4)?,
+            required_skills: row.get(5)?,
         });
     }
     Ok(inputs)
@@ -162,21 +167,32 @@ pub(crate) fn save(conn: &Connection, id: Option<i64>, item: &Conditions) -> Res
     Ok(())
 }
 
-fn validate_description(description: &str) -> Result<()> {
+fn validate_card_fields(description: &str, employment_type: Option<&str>) -> Result<()> {
     if description.chars().count() > 2000 {
         return Err(
             "Сократите описание до 2000 символов. / Shorten the description to 2,000 characters."
                 .into(),
         );
     }
+    if !matches!(
+        employment_type,
+        None | Some("fullTime" | "partTime" | "internship")
+    ) {
+        return Err("Выберите тип занятости. / Choose an employment type.".into());
+    }
     Ok(())
 }
 
-fn write_description(conn: &Connection, id: i64, description: &str) -> Result<()> {
-    validate_description(description)?;
+fn write_card_fields(
+    conn: &Connection,
+    id: i64,
+    description: &str,
+    employment_type: Option<&str>,
+) -> Result<()> {
+    validate_card_fields(description, employment_type)?;
     conn.execute(
-        "UPDATE fit_vacancy SET description=?2 WHERE vacancy_id=?1",
-        params![id, description.trim()],
+        "UPDATE fit_vacancy SET description=?2, employment_type=?3 WHERE vacancy_id=?1",
+        params![id, description.trim(), employment_type],
     )?;
     Ok(())
 }
@@ -202,12 +218,17 @@ pub(super) fn save_vacancy_details(
     conditions.period = details.period.trim().to_owned();
     conditions.salary_net = details.salary_net;
     save(conn, Some(id), &conditions)?;
-    write_description(conn, id, &details.description)
+    write_card_fields(
+        conn,
+        id,
+        &details.description,
+        details.employment_type.as_deref(),
+    )
 }
 
 pub(crate) fn snapshot(conn: &Connection) -> Result<BackupFit> {
     let mut stmt = conn
-        .prepare("SELECT vacancy_id,conditions,description FROM fit_vacancy ORDER BY vacancy_id")?;
+        .prepare("SELECT vacancy_id,conditions,description,employment_type FROM fit_vacancy ORDER BY vacancy_id")?;
     let mut rows = stmt.query([])?;
     let mut vacancies = Vec::new();
     while let Some(row) = rows.next()? {
@@ -216,6 +237,7 @@ pub(crate) fn snapshot(conn: &Connection) -> Result<BackupFit> {
             vacancy_id: row.get(0)?,
             conditions: serde_json::from_str(&json)?,
             description: row.get(2)?,
+            employment_type: row.get(3)?,
         });
     }
     Ok(BackupFit {
@@ -232,7 +254,7 @@ pub(crate) fn validate(backup: &BackupFit, vacancy_ids: &HashSet<i64>) -> Result
             return Err("Условия связаны с неизвестной или повторяющейся вакансией.".into());
         }
         validate_conditions(Some(vacancy.vacancy_id), &vacancy.conditions)?;
-        validate_description(&vacancy.description)?;
+        validate_card_fields(&vacancy.description, vacancy.employment_type.as_deref())?;
     }
     Ok(())
 }
@@ -243,7 +265,12 @@ pub(crate) fn restore(conn: &Connection, backup: &BackupFit) -> Result<()> {
     save(conn, None, &backup.profile)?;
     for vacancy in &backup.vacancies {
         save(conn, Some(vacancy.vacancy_id), &vacancy.conditions)?;
-        write_description(conn, vacancy.vacancy_id, &vacancy.description)?;
+        write_card_fields(
+            conn,
+            vacancy.vacancy_id,
+            &vacancy.description,
+            vacancy.employment_type.as_deref(),
+        )?;
     }
     Ok(())
 }

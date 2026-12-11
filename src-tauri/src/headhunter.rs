@@ -202,6 +202,9 @@ struct Vacancy {
     name: String,
     employer: Option<Name>,
     area: Option<Name>,
+    employment: Option<Id>,
+    employment_form: Option<Id>,
+    internship: Option<bool>,
     work_format: Option<Vec<Id>>,
     schedule: Option<Id>,
     salary_range: Option<Salary>,
@@ -215,6 +218,21 @@ struct Vacancy {
 }
 
 impl Vacancy {
+    fn employment_type(&self) -> Option<&'static str> {
+        let legacy = self.employment.as_ref().map(|value| value.id.as_str());
+        if self.internship.unwrap_or(legacy == Some("probation")) {
+            return Some("internship");
+        }
+        match (
+            self.employment_form.as_ref().map(|value| value.id.as_str()),
+            legacy,
+        ) {
+            (Some("FULL"), _) | (None, Some("full")) => Some("fullTime"),
+            (Some("PART"), _) | (None, Some("part")) => Some("partTime"),
+            _ => None,
+        }
+    }
+
     fn metadata(&self) -> Option<Metadata> {
         let format = match self.work_format.as_deref() {
             Some([format]) => match format.id.as_str() {
@@ -233,6 +251,7 @@ impl Vacancy {
                 .map_or("", |area| area.name.trim())
                 .into(),
             work_format: format.into(),
+            employment_type: self.employment_type().map(str::to_owned),
             ..Default::default()
         };
         if let Some(salary) = self.salary_range.as_ref().or(self.salary.as_ref()) {
@@ -240,6 +259,7 @@ impl Vacancy {
         }
         (!metadata.location.is_empty()
             || !metadata.work_format.is_empty()
+            || metadata.employment_type.is_some()
             || metadata.salary_min.is_some()
             || metadata.salary.is_some())
         .then_some(metadata)

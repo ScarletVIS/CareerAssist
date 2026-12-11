@@ -55,7 +55,7 @@
 
 .vacancy-facts {
   display: grid;
-  grid-template-columns: minmax(0, 1.16fr) minmax(0, .84fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, .9fr) minmax(0, 1.18fr);
   gap: .4rem .6rem;
   padding: .38rem .55rem;
   margin: 0;
@@ -64,6 +64,7 @@
   background: var(--paper);
   line-height: 1.25;
 }
+.vacancy-pay { grid-column: span 2; }
 .vacancy-facts dt { font-size: .72rem; color: var(--sub); }
 .vacancy-facts dd { margin: .12rem 0 0; font-size: .82rem; font-weight: 600; }
 .vacancy-facts dd.vacancy-muted { font-weight: 400; }

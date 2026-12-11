@@ -37,7 +37,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=7).contains(&version) {
+    if !(0..=8).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -67,6 +67,9 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 7 {
         tx.execute_batch(include_str!("schema-v7.sql"))?;
+    }
+    if version < 8 {
+        tx.execute_batch(include_str!("schema-v8.sql"))?;
     }
     tx.commit()?;
     Ok(())

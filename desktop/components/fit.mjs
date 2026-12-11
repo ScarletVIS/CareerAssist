@@ -1,3 +1,5 @@
+import {text} from "../i18n.mjs";
+
 const words = {
   ru: {
     heading: "Соответствие вакансии",
@@ -44,6 +46,9 @@ const words = {
     remote: "Удалённо",
     office: "Офис",
     hybrid: "Гибрид",
+    fullTime: "Полная занятость",
+    partTime: "Частичная занятость",
+    internship: "Стажировка",
     native: "Родной",
     note: "В общей оценке навыки имеют вес 40, стаж — 20, остальные компоненты — по 10. Требуемые навыки и языки без записи дают 0 за покрытие. Компоненты без сопоставимых условий исключаются. Оплата сравнивается при совпадении валюты, периода и способа учёта налогов.",
     facts: "из требований есть в профиле или опыте",
@@ -95,6 +100,9 @@ const words = {
     remote: "Remote",
     office: "Office",
     hybrid: "Hybrid",
+    fullTime: "Full-time",
+    partTime: "Part-time",
+    internship: "Internship",
     native: "Native",
     note: "Skills carry a weight of 40, experience 20, and the other components 10 each. Required skills and languages without a profile match contribute zero coverage. Components without comparable conditions are excluded. Pay is compared when currency, period and tax basis match.",
     facts: "required skills found in profile or experience",
@@ -104,6 +112,7 @@ const words = {
 };
 const levels = ["a1", "a2", "b1", "b2", "c1", "c2", "native"];
 const grades = ["intern", "junior", "middle", "senior", "lead", "principal"];
+const employmentTypes = ["fullTime", "partTime", "internship"];
 const components = ["skills", "experience", "language", "location", "salary", "seniority"];
 
 function el(tag, text) {
@@ -134,6 +143,10 @@ function button(label, fn) {
 export function formatWorkArrangement(value, lang) {
   const t = words[lang] ?? words.ru;
   return ["remote", "office", "hybrid"].includes(value) ? t[value] : value;
+}
+export function formatEmploymentType(value, lang) {
+  const t = words[lang] ?? words.ru;
+  return employmentTypes.includes(value) ? t[value] : "";
 }
 export function formatPayBasis(salaryNet, lang) {
   const t = words[lang] ?? words.ru;
@@ -222,8 +235,14 @@ export function editVacancyDetails(fields, item, lang, descriptionLabel) {
   description.value = item.customDescription ?? "";
   if (!description.value && item.description) description.placeholder = item.description;
   const readLocation = locationFields(fields, item, t);
+  const employment = select(fields, text(lang, "vacancyEmployment"), employmentTypes, item.employmentType, t);
   const readPay = payFields(fields, item, false, t);
-  return () => ({description: description.value.trim(), ...readLocation(), ...readPay()});
+  return () => ({
+    description: description.value.trim(),
+    ...readLocation(),
+    employmentType: employment.value || null,
+    ...readPay()
+  });
 }
 
 function conditionsEditor(item, profile, t, save) {

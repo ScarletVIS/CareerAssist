@@ -13,6 +13,7 @@ pub(crate) struct Card {
     skills: Vec<String>,
     location: String,
     work_format: String,
+    employment_type: Option<String>,
     salary_min: Option<u32>,
     salary: Option<u32>,
     salary_net: bool,
@@ -128,6 +129,7 @@ pub(crate) fn list(conn: &mut Connection) -> Result<Vec<Card>> {
             let fit::VacancyInput {
                 conditions,
                 description: custom_description,
+                employment_type,
                 covered_skills,
                 required_skills,
                 ..
@@ -140,6 +142,7 @@ pub(crate) fn list(conn: &mut Connection) -> Result<Vec<Card>> {
                 skills: job.skills,
                 location: conditions.location,
                 work_format: conditions.work_format,
+                employment_type,
                 salary_min: conditions.salary_min,
                 salary: conditions.salary,
                 salary_net: conditions.salary_net,
@@ -183,6 +186,7 @@ mod tests {
                 metadata: Some(store::intake::Metadata {
                     location: "Красноярск".into(),
                     work_format: "remote".into(),
+                    employment_type: Some("fullTime".into()),
                     salary_min: Some(150_000),
                     salary: Some(200_000),
                     currency: "RUB".into(),
@@ -244,10 +248,12 @@ mod tests {
             [unspecified, id]
         );
         assert_eq!(cards[0].score, None);
+        assert_eq!(cards[0].employment_type, None);
         assert_eq!(cards[0].source_kind, SourceKind::Intake);
         assert_eq!(cards[0].source, "jobs.example");
         let card = &cards[1];
         assert_eq!(card.score, Some(60));
+        assert_eq!(card.employment_type.as_deref(), Some("fullTime"));
         let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
         assert_eq!(
             serde_json::to_value(card.score).unwrap(),
@@ -293,48 +299,67 @@ mod tests {
     }
 
     #[test]
-    fn edits_and_backups_keep_manual_description_and_existing_fit_requirements() {
+    fn migration_edits_and_backups_keep_employment_separate_from_work_format() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("careerassist.sqlite3");
         let mut conn = store::open(&path).unwrap();
-        let mut job = store::Job {
+        let job = store::Job {
             id: None,
             title: "Инженер".into(),
             company: String::new(),
             skills: vec!["Rust".into()],
         };
-        let id = store::save_job(&mut conn, job).unwrap();
+        let id = store::save_job_with_details(
+            &mut conn,
+            job,
+            Some(&fit::VacancyDetails {
+                description: "Сохранённое описание".into(),
+                work_format: "hybrid".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        store::save_story(
+            &mut conn,
+            store::Story {
+                id: None,
+                title: "Демонстрационный кейс".into(),
+                action: "Разработал инструмент".into(),
+                result: "Упростил сборку".into(),
+                skills: vec!["Rust".into()],
+            },
+        )
+        .unwrap();
         fit::save(
             &conn,
             Some(id),
             &fit::Conditions {
                 months: Some(36),
+                work_format: "hybrid".into(),
                 ..Default::default()
             },
         )
         .unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&store::backup::export(&mut conn).unwrap()).unwrap();
+        legacy["version"] = serde_json::json!(6);
         conn.execute_batch(
-            "ALTER TABLE fit_vacancy DROP COLUMN description; PRAGMA user_version = 6",
+            "ALTER TABLE fit_vacancy DROP COLUMN employment_type; PRAGMA user_version = 7",
         )
         .unwrap();
-        let legacy = serde_json::json!({
-            "version": 5,
-            "skills": [{"id": 1, "name": "Rust"}],
-            "vacancies": [{"id": id, "title": "Инженер", "company": "", "skillIds": [1]}],
-            "cases": [], "profile": workspace::Profile::default(), "applications": [],
-            "documents": [], "tracker": workspace::TrackerDetails::default(),
-            "fit": {"profile": {}, "vacancies": [{"vacancyId": id, "conditions": {"months": 36}}]},
-            "experience": store::experience::Snapshot::default(),
-            "catalogSources": [], "pendingPublications": [], "chatTurns": [], "intakeSources": []
-        });
         drop(conn);
 
         let mut conn = store::open(&path).unwrap();
-        assert_eq!(list(&mut conn).unwrap()[0].custom_description, "");
+        let migrated = list(&mut conn).unwrap().remove(0);
+        assert_eq!(migrated.custom_description, "Сохранённое описание");
+        assert_eq!(migrated.employment_type, None);
+        assert_eq!(migrated.work_format, "hybrid");
+        assert_eq!(migrated.covered_skills, 1);
         let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
         assert_eq!(report["vacancy"]["months"], 36);
         store::backup::restore(&mut conn, &legacy.to_string()).unwrap();
-        job = store::Job {
+        assert_eq!(list(&mut conn).unwrap()[0].employment_type, None);
+        let job = store::Job {
             id: Some(id),
             title: "Инженер платформы".into(),
             company: "Пример".into(),
@@ -344,6 +369,7 @@ mod tests {
             description: "Разрабатывать инструменты".into(),
             location: "Томск".into(),
             work_format: "office".into(),
+            employment_type: Some("partTime".into()),
             salary_min: Some(120_000),
             salary: Some(160_000),
             salary_net: true,
@@ -352,6 +378,8 @@ mod tests {
         store::save_job_with_details(&mut conn, job, Some(&detail)).unwrap();
         let card = list(&mut conn).unwrap().remove(0);
         assert_eq!(card.description, detail.description);
+        assert_eq!(card.employment_type.as_deref(), Some("partTime"));
+        assert_eq!(card.work_format, "office");
         assert_eq!(card.source_kind, SourceKind::Manual);
         assert!(card.salary_net);
         let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
@@ -365,12 +393,23 @@ mod tests {
             skills: vec!["SQL".into()],
         };
         let invalid = fit::VacancyDetails {
-            description: "x".repeat(2001),
-            ..detail
+            employment_type: Some("unknown".into()),
+            ..detail.clone()
         };
         assert!(store::save_job_with_details(&mut conn, broken, Some(&invalid)).is_err());
         assert_eq!(store::backup::export(&mut conn).unwrap(), previous);
         store::backup::restore(&mut conn, &previous).unwrap();
         assert_eq!(store::backup::export(&mut conn).unwrap(), previous);
+        let job = read_jobs(&conn.transaction().unwrap()).unwrap().remove(0);
+        let clear = fit::VacancyDetails {
+            employment_type: None,
+            ..detail
+        };
+        store::save_job_with_details(&mut conn, job, Some(&clear)).unwrap();
+        drop(conn);
+        let mut conn = store::open(&path).unwrap();
+        let reopened = list(&mut conn).unwrap().remove(0);
+        assert_eq!(reopened.employment_type, None);
+        assert_eq!(reopened.work_format, "office");
     }
 }

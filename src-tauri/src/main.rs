@@ -177,6 +177,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             ai::ai_rewrite,
+            ai::ai_test_connection,
             ai::ai_login_codex,
             ai::ai_logout_codex,
             catalog_commands::catalog_list,

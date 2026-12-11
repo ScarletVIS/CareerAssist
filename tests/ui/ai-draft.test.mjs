@@ -1,22 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {bindRewrite} from "../../desktop/components/ai-draft.mjs";
+import {bindProvider, bindRewrite} from "../../desktop/components/ai-draft.mjs";
 
 class Control extends EventTarget {
   value = "";
   focus() { this.focused = true; }
 }
 
-function editor(respond, lang = "en") {
-  const nodes = Object.fromEntries(
-    "draft provider key model request apply proposal result status help modelField keyField login logout".split(" ")
+function controls() {
+  return Object.fromEntries(
+    "draft provider key model request apply proposal result status help modelField keyField account login logout".split(" ")
       .map(name => [name, new Control()])
   );
+}
+
+function editor(respond, lang = "en", aiPreferences) {
+  const nodes = controls();
   nodes.provider.value = "ollama";
   nodes.draft.value = "  Example project\nCompleted in 3 days.";
   const calls = [];
   const view = {open: true};
-  bindRewrite(nodes, {lang, isCurrent: () => view.open, invoke(name, args) {
+  bindRewrite(nodes, {lang, aiPreferences, isCurrent: () => view.open, invoke(name, args) {
     calls.push([name, args]);
     return respond(name, args);
   }});
@@ -48,6 +52,46 @@ test("cloud rewrite sends only visible draft and chosen settings, then waits for
   await nodes.request.onclick();
   assert.equal(calls[1][1].apiKey, null);
   assert.equal(calls[1][1].provider, "ollama");
+});
+
+test("rewrite starts with shared defaults and applies provider overrides to the current editor", async () => {
+  const aiPreferences = {provider: "claude", models: {claude: "cloud-model", ollama: "local-model"}, apiKey: "synthetic-key"};
+  const {nodes, calls, select} = editor(() => "Example result", "en", aiPreferences);
+  assert.equal(nodes.provider.value, "claude");
+  assert.deepEqual(calls, []);
+  await nodes.request.onclick();
+  assert.equal(calls[0][1].apiKey, "synthetic-key");
+  assert.equal(calls[0][1].model, "cloud-model");
+  select("ollama");
+  assert.equal(nodes.key.value, "");
+  nodes.model.value = "override";
+  await nodes.request.onclick();
+  assert.equal(calls[1][1].model, "override");
+  assert.equal(calls[1][1].apiKey, null);
+  assert.equal(aiPreferences.models.ollama, "local-model");
+});
+
+test("managing providers retains both model names and the session key when switching", () => {
+  const nodes = controls();
+  nodes.request.textContent = "Check connection";
+  const updates = [];
+  const aiPreferences = {provider: "ollama", models: {claude: "cloud-model", ollama: "local-model"}, apiKey: ""};
+  const settings = bindProvider(nodes, {lang: "en", aiPreferences, managePreferences: true},
+    () => updates.push(settings.preferences()));
+  assert.deepEqual(updates, []);
+  nodes.provider.value = "claude";
+  nodes.provider.onchange();
+  nodes.key.value = " synthetic-key ";
+  nodes.key.oninput();
+  assert.equal(updates.at(-1).apiKey, "synthetic-key");
+  nodes.provider.value = "ollama";
+  nodes.provider.onchange();
+  assert.deepEqual(settings.options(), {provider: "ollama", model: "local-model", apiKey: null});
+  assert.deepEqual(updates.at(-1), {...aiPreferences, apiKey: "synthetic-key"});
+  assert.equal(nodes.request.textContent, "Check connection");
+  nodes.provider.value = "claude";
+  nodes.provider.onchange();
+  assert.equal(nodes.key.value.trim(), "synthetic-key");
 });
 
 test("changed or closed editors ignore late responses and preserve user input", async () => {

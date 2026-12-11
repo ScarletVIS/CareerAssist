@@ -11,6 +11,7 @@ import {bindUpdateDialog} from "./components/updates.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
 import {renderExperience} from "./components/experience.mjs";
 import {editCaseDetails} from "./components/case-details.mjs";
+import {openSettings, renderSettings} from "./components/settings.mjs";
 const byId = id => document.getElementById(id);
 async function invoke(command, args) {
   try {
@@ -20,8 +21,9 @@ async function invoke(command, args) {
   }
 }
 let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
+const settings = openSettings(localStorage, document.documentElement);
 const t = key => text(lang, key);
-const pages = {jobs: "vacancies", experience: "experience", profile: "profile", applications: "applications"};
+const pages = {jobs: "vacancies", experience: "experience", profile: "profile", applications: "applications", settings: "settings"};
 const editor = byId("editor");
 const form = byId("form");
 let library = {vacancies: [], cases: [], skills: []};
@@ -107,7 +109,8 @@ function navigate(next, id = null, versionId = null) {
   }
   window.scrollTo(0, 0);
   const isCurrent = () => generation === current;
-  const context = {invoke, lang, library, content: byId("content"), toolbar: byId("toolbar"), isCurrent, back: () => navigate("vacancies")};
+  const context = {invoke, lang, library, content: byId("content"), toolbar: byId("toolbar"),
+    isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
   const showError = error => { if (isCurrent()) message("error", String(error)); };
   if (page === "intake") {
     renderIntake({...context, refresh});
@@ -116,13 +119,12 @@ function navigate(next, id = null, versionId = null) {
       await refresh();
       if (isCurrent()) { navigate("report",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
     }}).catch(showError);
-  } else if (page === "chat") renderChat({...context,id}).catch(showError);
+  } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage});
+  else if (page === "chat") renderChat({...context,id}).catch(showError);
   else if (page === "report") showReport(id, current);
   else if (page === "documents") {
-    const isCurrent = () => generation === current;
-    renderDocuments(id, {invoke, library, lang, toolbar: byId("toolbar"), content: byId("content"),
-      isCurrent, openVersionId: versionId, back: () => navigate(id == null ? "profile" : "vacancies")})
-      .catch(error => { if (isCurrent()) message("error", String(error)); });
+    renderDocuments(id, {...context, openVersionId: versionId, back: () => navigate(id == null ? "profile" : "vacancies")})
+      .catch(showError);
   } else if (page === "profile" || page === "applications") {
     const isCurrent = () => generation === current;
     renderWorkspace(page, {invoke, content: byId("content"), toolbar: byId("toolbar"), library, lang, notice, isCurrent, refresh, onTrackerChange: refreshReminders, openDocuments: (id, version) => navigate("documents", id, version)})
@@ -247,19 +249,21 @@ form.onsubmit = async e => {
 for (const [tab, target] of Object.entries(pages)) {
   byId(tab).onclick = () => navigate(target);
 }
-const language = byId("language");
 const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang});
-language.value = lang;
 localizePage(lang);
-language.onchange = () => {
-  lang = language.value;
+function changeLanguage(value) {
+  lang = value;
   localStorage.setItem("careerassist.language", lang);
   localizePage(lang);
   updates.render();
   showReminders();
   navigate(page, activeId, activeVersion);
-};
-refresh().then(() => { navigate("vacancies"); return refreshReminders(); }).catch(e => message("error", String(e)));
+  byId("settings-language")?.focus();
+}
+refresh().then(() => {
+  if (page === "vacancies") navigate("vacancies");
+  return refreshReminders();
+}).catch(e => message("error", String(e)));
 updates.checkInBackground();
 setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
 

@@ -61,6 +61,24 @@ pub(crate) async fn ai_rewrite(
     generate(&app, provider, prompt, model, api_key).await
 }
 
+#[tauri::command]
+pub(crate) async fn ai_test_connection(
+    app: AppHandle,
+    provider: Provider,
+    model: Option<String>,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    generate(
+        &app,
+        provider,
+        "This is a connection test. Reply with OK.".into(),
+        model,
+        api_key,
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn generate(
     app: &AppHandle,
     provider: Provider,

@@ -13,7 +13,7 @@ function button(text, handler) {
   return node;
 }
 
-export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back}) {
+export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, aiPreferences}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const job = library.vacancies.find(row => row.id === id);
   if (!job || !isCurrent()) return;
@@ -49,7 +49,7 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
   const remove = button(tr("Удалить историю", "Delete history"), deleteHistory);
   confirm.append(el("p", tr("Удалить всю историю этого чата на устройстве?", "Delete this vacancy’s entire chat history from this device?")), cancel, remove);
   confirm.hidden = clear.hidden = true;
-  const settings = bindProvider(provider, {lang, invoke, isCurrent}, () => { provider.status.textContent = ""; });
+  const settings = bindProvider(provider, {lang, invoke, isCurrent, aiPreferences}, () => { provider.status.textContent = ""; });
   form.append(...provider.fields, label, privacy, provider.request, provider.status, clear, confirm);
   content.replaceChildren(context, history, form);
 

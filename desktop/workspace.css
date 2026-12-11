@@ -1,21 +1,19 @@
 .workspace-form{max-width:44rem;display:grid;gap:1rem}
 .workspace-form label{display:grid;gap:.3rem;font-weight:580;align-content:start}
 .workspace-form input,.workspace-form select,.workspace-form textarea{font-weight:400}
-.workspace-form select{width:100%;padding:.48rem .65rem;color:var(--ink);border:1px solid #a6b7aa;border-radius:6px;background:white;font-family:inherit;font-size:inherit}
-.workspace-form select:focus-visible{outline:3px solid #328774;outline-offset:2px}
 .workspace-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
 .workspace-form fieldset{margin:0}
 .workspace-chips,.workspace-suggestions{display:flex;flex-wrap:wrap;gap:.4rem}
 .workspace-chips button{padding:.18rem .6rem;border-radius:1rem;background:var(--pale)}
 .workspace-suggestions button{padding:.15rem .5rem;font-size:.85rem}
-.workspace-error:not(:empty){color:#882b23}
+.workspace-error:not(:empty){color:var(--error)}
 .workspace-error:empty{display:none}
 .workspace-card .tag{display:inline-block;margin:.45rem 0}
 .workspace-card button{display:block;margin-top:.5rem}
 @media(max-width:800px){.workspace-fields{grid-template-columns:1fr}}
 
 #applications{flex-direction:column}
-#due-count:not(:empty){margin-top:.25rem;color:#8b4223;font-size:.78rem}
+#due-count:not(:empty){margin-top:.25rem;color:var(--warning);font-size:.78rem}
 
 .intake-config,.intake-review,.intake-card details[open]{display:grid;gap:.75rem}
 .intake-card label.intake-choice{display:flex;align-items:center;gap:.6rem;font-size:1.1rem}
@@ -33,3 +31,9 @@
 .profile-rows,.profile-row{display:grid;gap:.65rem}
 .profile-row{padding:.85rem;border:1px solid var(--line);border-radius:7px}
 .profile-form .profile-check{display:flex;align-items:center;gap:.45rem;font-weight:400}
+
+.settings-page{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr));gap:1rem;align-items:start;max-width:52rem}
+.settings-section.card{padding:clamp(1rem,2vw,1.5rem);border:1px solid var(--line);border-radius:12px;background:var(--nav);min-width:0}
+.settings-section h2{font-size:1.65rem;margin-bottom:1rem}
+.settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
+.settings-section .workspace-form [role=status]:empty{display:none}

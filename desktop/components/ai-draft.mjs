@@ -40,30 +40,40 @@ export function providerError(cause, lang) {
   return message;
 }
 
-export function bindProvider(controls, {invoke, lang, isCurrent}, onChange = () => {}) {
-  const {provider, model, key, request, status, help, modelField, keyField, login, logout} = controls;
+export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, managePreferences = false, onBusy}, onChange = () => {}) {
+  const {provider, model, key, request, status, help, modelField, keyField, account, login, logout} = controls;
   const t = labels[lang] ?? labels.ru;
-  const names = {claude:"", ollama:""};
-  let selected = provider.value;
+  const names = {
+    ollama: aiPreferences?.models?.ollama ?? "",
+    claude: aiPreferences?.models?.claude ?? "",
+  };
+  let claudeKey = aiPreferences?.apiKey ?? "";
+  let selected = aiPreferences?.provider ?? provider.value;
+  provider.value = selected;
 
   function configure() {
-    names[selected] = model.value;
-    selected = provider.value;
     model.value = names[selected] ?? "";
-    key.value = "";
+    key.value = selected === "claude" ? claudeKey : "";
     modelField.hidden = selected === "codex";
     keyField.hidden = selected !== "claude";
-    login.hidden = logout.hidden = selected !== "codex";
+    account.hidden = selected !== "codex";
     help.textContent = t[selected];
-    request.textContent = t.send[selected];
-    onChange();
+    if (!managePreferences) request.textContent = t.send[selected];
   }
   configure();
-  provider.onchange = configure;
+  provider.onchange = () => {
+    if (selected !== "codex") names[selected] = model.value;
+    if (managePreferences && selected === "claude") claudeKey = key.value;
+    selected = provider.value;
+    configure();
+    onChange();
+  };
   model.oninput = () => onChange();
+  if (managePreferences) key.oninput = () => onChange();
 
   function setBusy(busy) {
     for (const control of [request, provider, model, key, login, logout]) control.disabled = busy;
+    onBusy?.(busy);
   }
   async function authenticate(command, waiting, complete) {
     if (request.disabled || selected !== "codex" || !isCurrent()) return;
@@ -92,7 +102,17 @@ export function bindProvider(controls, {invoke, lang, isCurrent}, onChange = () 
     return {provider:selected, model:selected === "codex" ? null : model.value.trim(),
       apiKey:selected === "claude" ? key.value.trim() : null};
   }
-  return {setBusy, options};
+  function preferences() {
+    return {
+      provider: selected,
+      models: {
+        ollama: (selected === "ollama" ? model.value : names.ollama).trim(),
+        claude: (selected === "claude" ? model.value : names.claude).trim(),
+      },
+      apiKey: (selected === "claude" ? key.value : claudeKey).trim(),
+    };
+  }
+  return {setBusy, options, preferences};
 }
 
 export function bindRewrite(controls, ctx) {
@@ -106,6 +126,7 @@ export function bindRewrite(controls, ctx) {
     result.hidden = true;
     status.textContent = message;
   }
+  clearResult();
   const settings = bindProvider(controls, ctx, clearResult);
   draft.addEventListener("input", () => {
     if (original !== undefined) clearResult(t.changed);
@@ -190,7 +211,7 @@ export function createProviderFields(lang) {
   request.type = "button";
   const status = el("p");
   status.setAttribute("role", "status");
-  return {provider, model, key, login, logout, modelField, keyField, help, request, status,
+  return {provider, model, key, account, login, logout, modelField, keyField, help, request, status,
     fields:[field(t.provider, provider), help, account, modelField, keyField]};
 }
 
@@ -210,6 +231,6 @@ export function createAiDraft(draft, ctx) {
   body.append(...controls.fields, el("p", t.source), controls.request, controls.status, result);
   details.append(el("summary", t.title), body);
   bindRewrite({...controls, draft, apply, proposal, result},
-    {invoke: ctx.invoke, lang: ctx.lang, isCurrent: () => details.isConnected && ctx.isCurrent()});
+    {...ctx, isCurrent: () => details.isConnected && ctx.isCurrent()});
   return details;
 }

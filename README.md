@@ -27,7 +27,7 @@ To upgrade from 0.6.0 or earlier, install a release package with a configured up
 3. Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Review the suggested cases, keep at least one, and select **Compose text**. Drafts are assembled locally from your own material. After you send an application, mark the version you sent.
 4. In **Applications**, set a status, a next action, and a due date. The app keeps the application history and sent versions, and the navigation shows actions due today or overdue while the app is open.
 
-Use the **Interface language** menu to choose **Русский** or **English** for the app and desktop report. CareerAssist remembers the choice on this device.
+In **Settings → Appearance**, choose the interface language and a light, dark, or system theme. CareerAssist remembers these choices on this device.
 
 ### Profile, job fit, and backups
 
@@ -62,15 +62,15 @@ Review the title, company, description, and skills in the preview. Deselect unwa
 
 ## Optional AI assistance
 
-Open a vacancy and select **Documents → Write application message**. Select a case, click **Compose text**, then expand **Suggest an edit with AI** beneath the editor.
+Open **Settings → AI connection** to choose a provider for vacancy chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
 
 | Provider | Setup | Where the text is processed |
 |---|---|---|
 | Codex | Install the official Codex CLI (tested with 0.170.0), choose **Sign in with ChatGPT**, and complete sign-in in your browser. To disconnect or switch accounts, select **Sign out of Codex**. If the app cannot find the CLI, set the process environment variable `CAREERASSIST_CODEX_BIN` to the absolute path of the executable (`codex.exe` on Windows). [Codex authentication](https://developers.openai.com/codex/auth/) | OpenAI, under your account. Codex uses a separate profile in the CareerAssist data directory. |
-| Claude | Enter an Anthropic Console workspace API key and a model ID available to that workspace. Enter the key in the open editor or chat. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
+| Claude | Enter an Anthropic Console workspace API key and a model ID available to that workspace. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
 | Ollama | Start Ollama on this computer, download a model with a command such as `ollama pull llama3.2:3b`, and enter its name from `ollama list`. Use a server version that supports the `:local` source selector. [Ollama setup](https://docs.ollama.com/quickstart) | The local server at `127.0.0.1:11434`. Once the model is downloaded, you can work offline. |
 
-When you request an edit, the app sends the text visible in the editor and a short editing instruction. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. You can edit documents manually from the first launch. Collection backups omit provider credentials.
+Open **Documents** on a vacancy and compose a draft. Expand **Suggest an edit with AI** beneath the editor. When you request an edit, the app sends the text visible in the editor and a short editing instruction. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. Collection backups omit provider credentials.
 
 To ask about a role, open **Vacancy chat** on the vacancy and choose a provider. You can preview the description before sending. Each request includes the title, company, skills, up to 12,000 characters of the job description, your question, and up to 32 recent messages within a 48,000-character history limit. The chat is stored locally per vacancy. **Clear history** removes it from the current database after confirmation.
 

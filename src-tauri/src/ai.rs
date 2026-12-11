@@ -1,6 +1,7 @@
 //! Text editing and vacancy analysis. No database handle or collection is passed to providers.
 mod codex;
 pub(crate) mod cv;
+pub(crate) mod experience;
 mod http;
 pub(crate) mod vacancy;
 
@@ -12,14 +13,28 @@ use tokio::sync::Mutex;
 const MAX_DRAFT: usize = 32_000;
 const MAX_RESULT: usize = 64_000;
 const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
+const IMPORT_OUTPUT_TOKENS: u32 = 8192;
 static REQUEST: Mutex<()> = Mutex::const_new(());
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
     Codex,
     Claude,
     Ollama,
+}
+
+fn unwrapped_json(answer: &str) -> Option<&str> {
+    let answer = answer.trim();
+    let Some(block) = answer
+        .strip_prefix("```")
+        .and_then(|text| text.strip_suffix("```"))
+    else {
+        return Some(answer);
+    };
+    let (label, body) = block.split_once('\n')?;
+    let label = label.trim();
+    (label.is_empty() || label.eq_ignore_ascii_case("json")).then(|| body.trim())
 }
 
 fn rewrite_prompt(text: &str, language: &str) -> Result<String, String> {

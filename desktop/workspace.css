@@ -28,6 +28,7 @@
 .telegram-channel-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,23rem),1fr));gap:.75rem;align-items:start}
 .telegram-channel-list .telegram-channel{display:grid;gap:.35rem;min-width:0;margin:0}
 .telegram-channel .actions{margin-top:.35rem}
+.telegram-import-progress{width:100%;height:.75rem;accent-color:var(--accent)}
 
 .profile-form{max-width:52rem}
 .profile-section{min-width:0;display:grid;gap:.8rem;border-top:1px solid var(--line);padding:.65rem 0 .5rem}

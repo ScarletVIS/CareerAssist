@@ -2,6 +2,14 @@ import {text} from "../i18n.mjs";
 import {formatEmploymentType, formatPayBasis, formatVacancyPay, formatWorkArrangement, vacancyRequirementFacts} from "./fit.mjs";
 
 const skillLimit = 10;
+const sources = [
+  {key:"telegram", label:"Telegram", icon:"telegram", domains:["t.me", "telegram.me", "telegram.org"]},
+  {key:"hh", label:"hh.ru", icon:"hh", domains:["hh.ru"]},
+  {key:"linkedin", label:"LinkedIn", icon:"linkedin", domains:["linkedin.com"]},
+  {key:"geekjob", label:"GeekJob", icon:"geekjob", domains:["geekjob.ru"]},
+  {key:"getmatch", label:"getmatch", icon:"getmatch", domains:["getmatch.ru"]},
+];
+const sourceMarks = {hh:"hh", linkedin:"in", geekjob:"GJ", getmatch:"‹/›", catalog:"JA", manual:"✎", intake:"▤", web:"↗"};
 
 function node(tag, content, className) {
   const element = document.createElement(tag);
@@ -26,9 +34,34 @@ function sourceName(item, t) {
   return "";
 }
 
-function skillsSection(item, t, full) {
+export function vacancySource(item, lang) {
+  const domain = item.source?.trim().toLowerCase().replace(/^www\./, "") ?? "";
+  const known = sources.find(({domains}) => domains.some(host => domain === host || domain.endsWith(`.${host}`)));
+  if (known) return {key:known.key, label:known.label, icon:known.icon};
+  if (item.sourceKind === "catalog") return {key:"catalog", label:text(lang, "catalog"), icon:"catalog"};
+  if (domain) return {key:`web:${domain}`, label:domain, icon:"web"};
+  if (item.sourceKind === "intake") return {key:"intake", label:text(lang, "vacancyIntake"), icon:"intake"};
+  return {key:"manual", label:text(lang, "vacancyManual"), icon:"manual"};
+}
+
+export function vacancySkillKey(name) {
+  return name.trim().replace(/\s+/gu, " ").normalize("NFKC").toLowerCase();
+}
+
+function sourceBadge(item, lang) {
+  const {label, icon} = vacancySource(item, lang);
+  const badge = node("span", null, "vacancy-source-badge");
+  const mark = node("span", sourceMarks[icon], "vacancy-source-mark");
+  mark.setAttribute("aria-hidden", "true");
+  mark.setAttribute("data-source-icon", icon);
+  badge.title = label;
+  badge.append(mark, node("span", label));
+  return badge;
+}
+
+function skillsSection(item, t) {
   const section = node("div", null, "vacancy-skills");
-  const label = node(full ? "h2" : "h3", t("requiredSkills"));
+  const label = node("h2", t("requiredSkills"));
   const heading = node("div", null, "vacancy-skills-heading");
   heading.append(label);
   if (item.requiredSkills) {
@@ -41,38 +74,40 @@ function skillsSection(item, t, full) {
     return section;
   }
   const skills = node("ul", null, "vacancy-skill-list");
-  for (const name of full ? item.skills : item.skills.slice(0, skillLimit)) {
+  for (const name of item.skills) {
     const skill = node("li", name, "tag");
     skill.title = name;
     skills.append(skill);
-  }
-  const extra = item.skills.length - skillLimit;
-  if (!full && extra > 0) {
-    const remaining = node("li", `+${extra}`, "vacancy-extra-skills");
-    remaining.title = `${t("vacancyMoreSkills")} ${extra}`;
-    remaining.setAttribute("aria-label", remaining.title);
-    skills.append(remaining);
   }
   section.append(skills);
   return section;
 }
 
-function cardHeader(item, t, open) {
+function vacancyIdentity(item, t, open) {
   const title = node(open ? "h2" : "h1", open ? null : item.title);
   title.id = `vacancy-title-${item.id}`;
   if (open) {
     const button = node("button", item.title, "vacancy-open");
+    button.id = `vacancy-open-${item.id}`;
     button.type = "button";
     button.onclick = () => open(item.id);
     button.title = item.title;
     title.append(button);
   } else title.tabIndex = -1;
 
-  const top = node("div", null, "vacancy-card-top");
   const identity = node("div", null, "vacancy-identity");
-  const company = node("p", item.company || t("vacancyNoCompany"));
-  if (item.company) company.title = item.company;
-  identity.append(title, company);
+  identity.append(title);
+  if (item.company || !open) {
+    const company = node("p", item.company || t("vacancyNoCompany"));
+    if (item.company) company.title = item.company;
+    identity.append(company);
+  }
+  return {identity, title};
+}
+
+function cardHeader(item, t) {
+  const {identity, title} = vacancyIdentity(item, t);
+  const top = node("div", null, "vacancy-card-top");
   const score = node("div", null, "vacancy-score");
   score.append(node("span", t("vacancyFit")), node("strong", item.score == null ? "—" : `${item.score}/100`));
   if (item.score == null) {
@@ -103,19 +138,148 @@ function vacancyFacts(item, t, lang) {
   return facts;
 }
 
-export function vacancyCards(items, {lang, open}) {
+function previewSkills(item, {lang, onSkill, selectedSkill}) {
+  const skills = node("ul", null, "vacancy-preview-skills");
+  skills.setAttribute("aria-label", text(lang, "requiredSkills"));
+  const matchedSkills = new Set(item.matchedSkills);
+  const visible = item.skills.slice(0, skillLimit);
+  const selected = selectedSkill && item.skills.find(name => vacancySkillKey(name) === selectedSkill);
+  if (selected && !visible.includes(selected)) visible[skillLimit - 1] = selected;
+  for (const name of visible) {
+    const skill = node("li");
+    const chip = node(onSkill ? "button" : "span", null, "vacancy-skill-chip");
+    const matched = matchedSkills.has(name);
+    chip.title = name;
+    if (matched) {
+      chip.setAttribute("data-matched", "");
+      chip.setAttribute("aria-label", `${name}, ${lang === "en" ? "in profile or experience" : "есть в профиле или опыте"}`);
+      const check = node("span", "✓");
+      check.setAttribute("aria-hidden", "true");
+      chip.append(check);
+    }
+    chip.append(node("span", name));
+    if (onSkill) {
+      chip.id = `vacancy-skill-${item.id}-${encodeURIComponent(name)}`;
+      chip.type = "button";
+      chip.onclick = () => onSkill(name);
+      chip.setAttribute("data-skill", name);
+      chip.setAttribute("aria-pressed", String(selectedSkill === vacancySkillKey(name)));
+    }
+    skill.append(chip);
+    skills.append(skill);
+  }
+  const extra = item.skills.length - skillLimit;
+  if (extra > 0) {
+    const remaining = node("li", `+${extra}`, "vacancy-extra-skills");
+    remaining.title = `${text(lang, "vacancyMoreSkills")} ${extra}`;
+    remaining.setAttribute("aria-label", remaining.title);
+    skills.append(remaining);
+  }
+  return skills;
+}
+
+function previewScore(item, t, includeLabel) {
+  if (item.score == null) {
+    const missing = node("span", "—", "vacancy-muted");
+    missing.setAttribute("aria-label", t("vacancyNoFit"));
+    return missing;
+  }
+  const score = node("span", null, "vacancy-preview-score");
+  if (includeLabel) score.append(node("small", t("vacancyFit")));
+  const progress = node("meter", null, "vacancy-score-meter");
+  progress.min = 0;
+  progress.max = 100;
+  progress.value = item.score;
+  progress.setAttribute("aria-hidden", "true");
+  score.append(progress, node("strong", `${item.score}/100`));
+  return score;
+}
+
+function previewPay(item, lang) {
+  const [amount, period] = formatVacancyPay(item, lang).split(" / ");
+  const pay = node("span", amount || "—", amount ? "vacancy-preview-pay" : "vacancy-muted");
+  if (period) pay.append(node("small", ` / ${period}`));
+  if (amount) pay.title = formatPayBasis(item.salaryNet, lang, item.salaryBasisUnknown);
+  else pay.setAttribute("aria-label", text(lang, "vacancyUnspecified"));
+  return pay;
+}
+
+export function vacancyCards(items, options) {
+  const {lang, open} = options;
   const t = key => text(lang, key);
   const grid = node("div", null, "vacancy-grid");
   for (const item of items) {
     const card = node("article", null, "vacancy-card vacancy-card-preview");
-    const {top, title} = cardHeader(item, t, open);
+    const {identity, title} = vacancyIdentity(item, t, open);
     card.setAttribute("aria-labelledby", title.id);
-    const description = node("p", item.description || t("vacancyNoDescription"), "vacancy-description");
-    if (!item.description) description.classList.add("vacancy-muted");
-    card.append(top, vacancyFacts(item, t, lang), description, skillsSection(item, t, false));
+    card.append(identity);
+    if (item.salaryMin != null || item.salary != null) card.append(previewPay(item, lang));
+    const terms = [formatWorkArrangement(item.workFormat, lang), item.location,
+      formatEmploymentType(item.employmentType, lang)].filter(Boolean);
+    if (terms.length) {
+      const detail = node("div", null, "vacancy-preview-terms");
+      detail.append(...terms.map(value => node("span", value)));
+      card.append(detail);
+    }
+    if (item.skills.length) card.append(previewSkills(item, options));
+    if (item.description) card.append(node("p", item.description, "vacancy-description"));
+    const footer = node("div", null, "vacancy-preview-footer");
+    footer.append(sourceBadge(item, lang));
+    if (item.score != null) footer.append(previewScore(item, t, true));
+    card.append(footer);
     grid.append(card);
   }
   return grid;
+}
+
+export function vacancyList(items, options) {
+  const {lang, open} = options;
+  const t = key => text(lang, key);
+  const titleLabel = lang === "en" ? "Role and skills" : "Должность и навыки";
+  const columns = [titleLabel, t("vacancySource"), t("vacancyFormat"), t("vacancyPay"), t("vacancyFit")];
+  const wrapper = node("div", null, "vacancy-list-wrapper");
+  const table = node("table", null, "vacancy-list");
+  table.setAttribute("role", "table");
+  table.setAttribute("aria-label", t("vacancies"));
+  const head = node("thead");
+  const headers = node("tr");
+  for (const label of columns) {
+    const column = node("th", label);
+    column.scope = "col";
+    headers.append(column);
+  }
+  head.append(headers);
+  const body = node("tbody");
+  body.setAttribute("role", "rowgroup");
+  for (const item of items) {
+    const row = node("tr");
+    row.setAttribute("role", "row");
+    const {identity} = vacancyIdentity(item, t, open);
+    const summary = node("td");
+    summary.setAttribute("role", "cell");
+    summary.append(identity);
+    if (item.skills.length) summary.append(previewSkills(item, options));
+    row.append(summary);
+    const terms = node("div", null, "vacancy-list-terms");
+    const arrangement = formatWorkArrangement(item.workFormat, lang);
+    const employment = formatEmploymentType(item.employmentType, lang);
+    if (arrangement) terms.append(node("span", arrangement));
+    if (item.location) terms.append(node("small", item.location));
+    if (employment) terms.append(node("small", employment));
+    if (!terms.children.length) terms.append(node("span", "—", "vacancy-muted"));
+    const values = [sourceBadge(item, lang), terms, previewPay(item, lang), previewScore(item, t, false)];
+    for (const [index, value] of values.entries()) {
+      const cell = node("td");
+      cell.setAttribute("role", "cell");
+      if (index !== 0) cell.append(node("small", columns[index + 1], "vacancy-list-mobile-label"));
+      cell.append(value);
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  table.append(head, body);
+  wrapper.append(table);
+  return wrapper;
 }
 
 export function vacancyDetail(item, sources, lang, analysisPanel) {
@@ -123,7 +287,7 @@ export function vacancyDetail(item, sources, lang, analysisPanel) {
   const card = node("article", null, "vacancy-card vacancy-card-full");
   const {top, title} = cardHeader(item, t);
   card.setAttribute("aria-labelledby", title.id);
-  card.append(top, vacancyFacts(item, t, lang), skillsSection(item, t, true));
+  card.append(top, vacancyFacts(item, t, lang), skillsSection(item, t));
   if (!item.customDescription && !sources.some(source => source.description)) {
     card.append(node("p", t("vacancyNoDescription"), "vacancy-muted"));
   }

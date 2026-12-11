@@ -15,6 +15,7 @@ pub(crate) mod telegram_channels;
 mod tests;
 pub(crate) mod vacancy_analysis;
 pub(crate) mod vacancy_cards;
+pub(crate) mod vacancy_searches;
 pub(crate) mod workspace;
 
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=11).contains(&version) {
+    if !(0..=12).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -85,12 +86,24 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 11 {
         tx.execute_batch(include_str!("schema-v11.sql"))?;
     }
+    if version < 12 {
+        tx.execute_batch(include_str!("schema-v12.sql"))?;
+    }
     tx.commit()?;
     Ok(())
 }
 
 #[cfg(test)]
+fn drop_v12_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TABLE vacancy_search_post; DROP TABLE vacancy_search; DROP TABLE vacancy_source_cooldown;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v11_tables(conn: &Connection) {
+    drop_v12_tables(conn);
     conn.execute_batch(
         "DROP TABLE linkedin_search_post; DROP TABLE linkedin_search; DROP TABLE linkedin_cooldown;",
     )

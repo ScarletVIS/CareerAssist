@@ -89,6 +89,7 @@ pub(super) struct VacancyInput {
     pub conditions: Conditions,
     pub description: String,
     pub employment_type: Option<String>,
+    pub matched_skills: Vec<String>,
     pub covered_skills: u32,
     pub required_skills: u32,
 }
@@ -96,24 +97,28 @@ pub(super) struct VacancyInput {
 pub(super) fn vacancy_inputs(conn: &Connection, id: Option<i64>) -> Result<Vec<VacancyInput>> {
     let mut stmt = conn.prepare(
         "SELECT v.id, f.conditions, COALESCE(f.description, ''), f.employment_type,
-         COUNT(CASE WHEN EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id)
+         json_group_array(skill.name ORDER BY skill.normalized) FILTER (WHERE
+         EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id)
          OR EXISTS (SELECT 1 FROM story_skill s WHERE s.skill_id=vs.skill_id)
          OR EXISTS (SELECT 1 FROM experience_skill es JOIN experience_entry e ON e.id=es.entry_id
-                    WHERE es.skill_id=vs.skill_id AND e.kind IN ('workplace','project')) THEN 1 END), COUNT(vs.skill_id)
+                    WHERE es.skill_id=vs.skill_id AND e.kind IN ('workplace','project'))), COUNT(vs.skill_id)
          FROM vacancy v
          LEFT JOIN vacancy_skill vs ON v.id=vs.vacancy_id
+         LEFT JOIN skill ON skill.id=vs.skill_id
          LEFT JOIN fit_vacancy f ON v.id=f.vacancy_id
          WHERE v.id BETWEEN ?1 AND ?2 GROUP BY v.id"
     )?;
     let mut rows = stmt.query(params![id.unwrap_or(i64::MIN), id.unwrap_or(i64::MAX)])?;
     let mut inputs = Vec::new();
     while let Some(row) = rows.next()? {
+        let matched_skills: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
         inputs.push(VacancyInput {
             id: row.get(0)?,
             conditions: decode(row.get(1)?)?,
             description: row.get(2)?,
             employment_type: row.get(3)?,
-            covered_skills: row.get(4)?,
+            covered_skills: u32::try_from(matched_skills.len())?,
+            matched_skills,
             required_skills: row.get(5)?,
         });
     }

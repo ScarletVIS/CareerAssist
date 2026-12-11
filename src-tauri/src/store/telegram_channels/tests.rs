@@ -57,7 +57,10 @@ fn channels_reopen_with_their_filter_status_and_pending_items() {
         pending(&conn, &channel.channel).unwrap(),
         std::slice::from_ref(&post)
     );
-    dismiss(&mut conn, &channel.channel, std::slice::from_ref(&post.url)).unwrap();
+    assert!(matches!(
+        finish_post(&mut conn, &check, &post, None).unwrap(),
+        PostResult::Skipped
+    ));
     let check = begin(&conn, &channel.channel, 351, false).unwrap().unwrap();
     let repeated = complete(&mut conn, &check, 352, Ok(&[post])).unwrap();
     assert_eq!(
@@ -158,7 +161,7 @@ fn pause_error_and_stale_checks_do_not_lose_data_or_submit_old_results() {
 }
 
 #[test]
-fn malformed_batch_and_dismissals_are_rolled_back_together() {
+fn malformed_fetched_batch_is_rolled_back_together() {
     let mut conn = open();
     let channel = "engineering_jobs";
     save(&conn, channel, 5, "", true).unwrap();
@@ -169,7 +172,6 @@ fn malformed_batch_and_dismissals_are_rolled_back_together() {
     assert_eq!(list(&conn).unwrap()[0].last_checked, None);
     assert!(pending(&conn, channel).unwrap().is_empty());
     complete(&mut conn, &check, 25, Ok(std::slice::from_ref(&first))).unwrap();
-    assert!(dismiss(&mut conn, channel, &[first.url.clone(), wrong.url]).is_err());
     assert_eq!(pending(&conn, channel).unwrap(), [first]);
 }
 
@@ -184,7 +186,10 @@ fn backup_preserves_pending_and_dismissed_url_markers() {
     let copy = listing(channel, 14, LONG);
     let drafts = [kept.clone(), dismissed.clone(), copy];
     complete(&mut conn, &check, 25, Ok(&drafts)).unwrap();
-    dismiss(&mut conn, channel, std::slice::from_ref(&dismissed.url)).unwrap();
+    assert!(matches!(
+        finish_post(&mut conn, &check, &dismissed, None).unwrap(),
+        PostResult::Skipped
+    ));
     let json = store::backup::export(&mut conn).unwrap();
     remove(&conn, channel).unwrap();
     assert!(snapshot(&conn).unwrap().is_empty());
@@ -198,4 +203,80 @@ fn backup_preserves_pending_and_dismissed_url_markers() {
             existing: 3
         },
     );
+}
+
+#[test]
+fn automatic_post_outcomes_persist_and_only_unfinished_posts_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("channels.sqlite3");
+    let mut conn = store::open(&path).unwrap();
+    let channel = "engineering_jobs";
+    save(&conn, channel, 5, "", true).unwrap();
+    let check = begin(&conn, channel, 25, true).unwrap().unwrap();
+    let posting = listing(channel, 21, LONG);
+    let unrelated = listing(channel, 22, "Join Friday's discussion about code reviews.");
+    let unfinished = listing(channel, 20, "Developer for a desktop application.");
+    let posts = [posting.clone(), unrelated.clone(), unfinished.clone()];
+    complete(&mut conn, &check, 26, Ok(&posts)).unwrap();
+    let reviewed = Draft {
+        title: "Infrastructure engineer".into(),
+        company: "Example Studio".into(),
+        skills: vec!["Rust".into()],
+        ..posting.clone()
+    };
+    let analysis = "Build observable services with Rust.";
+    assert!(matches!(
+        finish_post(
+            &mut conn,
+            &check,
+            &posting,
+            Some((
+                &reviewed,
+                Review {
+                    analysis: Some(analysis),
+                    ..Review::default()
+                }
+            ))
+        )
+        .unwrap(),
+        PostResult::Imported
+    ));
+    assert!(matches!(
+        finish_post(&mut conn, &check, &unrelated, None).unwrap(),
+        PostResult::Skipped
+    ));
+    assert!(matches!(
+        finish_post(&mut conn, &check, &posting, None).unwrap(),
+        PostResult::Existing
+    ));
+    record_check(&conn, &check, 27, Some("Model unavailable")).unwrap();
+    drop(conn);
+
+    let mut conn = store::open(&path).unwrap();
+    let saved = &store::library(&mut conn).unwrap().vacancies[0];
+    assert_eq!(saved.title, "Infrastructure engineer");
+    assert_eq!(saved.company, "Example Studio");
+    assert_eq!(saved.skills, ["Rust"]);
+    let source = intake::source(&conn, saved.id.unwrap()).unwrap().unwrap();
+    assert_eq!(source.description, posting.description);
+    assert_eq!(source.url, posting.url);
+    assert_eq!(source.analysis.as_deref(), Some(analysis));
+    assert_eq!(
+        list(&conn).unwrap()[0].last_error.as_deref(),
+        Some("Model unavailable")
+    );
+    let retry = begin(&conn, channel, 28, true).unwrap().unwrap();
+    assert_eq!(
+        complete(&mut conn, &retry, 29, Ok(&posts))
+            .unwrap()
+            .existing,
+        3
+    );
+    assert_eq!(
+        pending(&conn, channel).unwrap(),
+        std::slice::from_ref(&unfinished)
+    );
+    save(&conn, channel, 15, "", true).unwrap();
+    assert!(finish_post(&mut conn, &retry, &unfinished, None).is_err());
+    assert_eq!(pending(&conn, channel).unwrap(), [unfinished]);
 }

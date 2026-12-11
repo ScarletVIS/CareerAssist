@@ -1,4 +1,5 @@
 import {localizeError} from "../i18n.mjs";
+import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -24,8 +25,10 @@ function button(container, label, action, className) {
   return control;
 }
 
-export async function renderTelegramChannels({content, toolbar, lang, invoke, isCurrent, back, openInbox}) {
+export async function renderTelegramChannels({content, toolbar, lang, invoke, isCurrent, back, openSettings, settings,
+  aiPreferences, refresh}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
+  const options = vacancyAnalysisOptions(aiPreferences);
   const heading = tr("Telegram-каналы", "Telegram channels");
   toolbar.replaceChildren(node("h1", heading));
   button(toolbar, tr("К вакансиям", "Back to vacancies"), back);
@@ -50,17 +53,24 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
   enabled.type = "checkbox";
   checkLabel.append(enabled, node("span", tr("Проверять автоматически", "Check automatically")));
   const help = node("small", tr(
-    "Пока CareerAssist открыт, новые посты попадают в очередь на просмотр.",
-    "New posts go to the review queue while CareerAssist is open."
+    "CareerAssist проверяет расписание, пока приложение открыто.",
+    "CareerAssist checks on schedule while the app is open."
   ));
+  const providerName = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"};
+  const aiHelp = node("small", options
+    ? tr(`При авторазборе текст постов обрабатывает ${providerName[options.provider]}. Найденные вакансии сохраняются автоматически.`,
+      `With automatic analysis, ${providerName[options.provider]} analyzes posts and vacancies are saved automatically.`)
+    : tr("Подключите ИИ в настройках и запустите проверку ещё раз, чтобы разобрать ожидающие посты.",
+      "Set up AI in Settings, then run another check to analyze waiting posts."));
   const formActions = node("div", null, "actions");
   const save = node("button", null, "primary");
   save.type = "submit";
   formActions.append(save);
   const cancel = button(formActions, tr("Отмена", "Cancel"), () => edit());
+  if (!options) button(formActions, tr("Настроить ИИ", "Set up AI"), openSettings);
   const status = node("p");
   status.setAttribute("role", "status");
-  form.append(checkLabel, help, formActions, status);
+  form.append(checkLabel, help, aiHelp, formActions, status);
 
   const list = node("section", null, "telegram-channel-list");
   const listError = node("p", null, "workspace-error");
@@ -69,8 +79,10 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
   const formatDate = new Intl.DateTimeFormat(lang, {dateStyle: "short", timeStyle: "short"});
   let editChannel;
   let busy = false;
+  let manuallyChecking;
   let listRequest = 0;
   let lastRows;
+  const updates = new Map();
 
   function edit(channel) {
     editChannel = channel;
@@ -87,6 +99,7 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
   edit();
 
   function renderRows(rows) {
+    updates.clear();
     if (!rows.length) {
       list.replaceChildren(node("p", tr("Добавленных каналов пока нет.", "No channels yet.")));
       return;
@@ -98,19 +111,19 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
         ? tr(`Каждые ${channel.intervalMinutes} мин.`, `Every ${channel.intervalMinutes} min`)
         : tr("Автопроверка приостановлена", "Automatic checks paused");
       card.append(title, node("p", intervalText, "vacancy-muted"));
-      const checked = new Date((channel.lastChecked ?? NaN) * 1000);
-      if (Number.isFinite(checked.getTime())) {
-        card.append(node("p", tr("Последняя проверка", "Last checked") + " · " + formatDate.format(checked)));
-      }
-      if (channel.lastError) card.append(node("p", localizeError(lang, channel.lastError), "workspace-error"));
+      const lastCheck = node("p");
+      const error = node("p", null, "workspace-error");
+      const waiting = node("p", null, "vacancy-muted");
+      const progress = node("progress", null, "telegram-import-progress");
+      const progressText = node("p", null, "vacancy-muted");
+      progressText.id = `telegram-progress-${channel.channel}`;
+      progress.setAttribute("aria-labelledby", progressText.id);
+      progressText.setAttribute("role", "status");
+      card.append(lastCheck, error, waiting, progressText, progress);
       const actions = node("div", null, "actions");
-      const inbox = button(actions, tr("К просмотру", "Review posts") + ` · ${channel.pending}`, () => openInbox(channel.channel));
-      inbox.disabled = channel.pending === 0;
-      button(actions, tr("Проверить сейчас", "Check now"), () => mutate(async () => {
-        status.textContent = tr(`Проверяем @${channel.channel}…`, `Checking @${channel.channel}…`);
-        const result = await invoke("scan_telegram_channel", {channel: channel.channel});
-        if (isCurrent()) status.textContent = tr("Новых постов", "New posts") + ` · ${result.added}, ` +
-          tr("уже обработано", "already known") + ` · ${result.existing}`;
+      const check = button(actions, null, () => mutate(async () => {
+        if (options) settings.setTelegramAnalysis(channel.id, true);
+        await scan(channel.channel);
       }));
       button(actions, tr("Настроить", "Edit settings"), () => {
         edit(channel);
@@ -119,11 +132,36 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
       });
       button(actions, tr("Убрать канал", "Remove channel"), () => mutate(async () => {
         await invoke("remove_telegram_channel", {channel: channel.channel});
+        settings.setTelegramAnalysis(channel.id, false);
         if (!isCurrent()) return;
         if (editChannel?.channel === channel.channel) edit();
         status.textContent = tr(`Канал @${channel.channel} убран.`, `Removed @${channel.channel}.`);
       }));
       card.append(actions);
+      updates.set(channel.channel, row => {
+        const checked = new Date((row.lastChecked ?? NaN) * 1000);
+        lastCheck.hidden = !Number.isFinite(checked.getTime());
+        if (!lastCheck.hidden) lastCheck.textContent = tr("Последняя проверка", "Last checked") + ` · ${formatDate.format(checked)}`;
+        error.textContent = row.lastError ? localizeError(lang, row.lastError) : "";
+        const active = row.progress ?? (manuallyChecking === row.channel ? {total: null} : null);
+        waiting.hidden = Boolean(active) || !row.pending;
+        if (!waiting.hidden) waiting.textContent = tr(`Постов ждут разбора · ${row.pending}`, `Posts awaiting analysis · ${row.pending}`);
+        progressText.hidden = progress.hidden = !active;
+        check.disabled = Boolean(active);
+        check.textContent = options && !settings.telegramAnalysisEnabled(row.id)
+          ? tr("Проверить и включить авторазбор", "Check and enable AI analysis")
+          : tr("Проверить сейчас", "Check now");
+        if (!active) return;
+        const label = active.total == null ? tr("Загружаем посты…", "Loading posts…")
+          : tr(`Обработано постов · ${active.processed}/${active.total}`, `Posts processed · ${active.processed}/${active.total}`);
+        if (progressText.textContent !== label) progressText.textContent = label;
+        if (active.total == null || active.total === 0) {
+          progress.removeAttribute("value");
+        } else {
+          progress.max = active.total;
+          progress.value = active.processed;
+        }
+      });
       return card;
     });
     list.replaceChildren(...cards);
@@ -135,10 +173,13 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
       const rows = await invoke("telegram_channels");
       if (!isCurrent() || request !== listRequest) return;
       listError.textContent = "";
-      const snapshot = JSON.stringify(rows);
-      if (snapshot === lastRows) return;
-      lastRows = snapshot;
-      renderRows(rows);
+      const snapshot = JSON.stringify(rows.map(({id, channel, intervalMinutes, filter, enabled}) =>
+        [id, channel, intervalMinutes, filter, enabled]));
+      if (snapshot !== lastRows) {
+        lastRows = snapshot;
+        renderRows(rows);
+      }
+      for (const row of rows) updates.get(row.channel)(row);
     } catch (cause) {
       if (isCurrent() && request === listRequest) listError.textContent = localizeError(lang, cause);
     }
@@ -162,21 +203,46 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
       list.inert = false;
     }
   }
+
+  async function scan(channel) {
+    if (isCurrent()) status.textContent = tr(`Проверяем @${channel}…`, `Checking @${channel}…`);
+    manuallyChecking = channel;
+    let result;
+    try {
+      const request = invoke("scan_telegram_channel", {channel, options, language: lang});
+      if (isCurrent()) void load();
+      result = await request;
+    } finally {
+      manuallyChecking = undefined;
+    }
+    if (result.imported) await refresh();
+    if (!isCurrent()) return;
+    const summary = options
+      ? tr(`Добавлено вакансий · ${result.imported}. Пропущено постов · ${result.skipped}.`,
+        `Vacancies added · ${result.imported}. Posts skipped · ${result.skipped}.`)
+      : tr(`Новых постов · ${result.added}. Для разбора подключите ИИ.`,
+        `New posts · ${result.added}. Connect AI to analyze them.`);
+    status.textContent = result.error ? `${summary} ${localizeError(lang, result.error)}` : summary;
+  }
+
   form.onsubmit = event => {
     event.preventDefault();
     return mutate(async () => {
+      const creating = !editChannel;
       const saved = await invoke("save_telegram_channel", {input: address.value, intervalMinutes: Number(interval.value),
         filter: filter.value, enabled: enabled.checked});
-      if (!isCurrent()) return;
-      edit();
-      status.textContent = tr(`Канал @${saved.channel} сохранён.`, `Saved @${saved.channel}.`);
+      if (isCurrent()) edit();
+      if (creating) {
+        settings.setTelegramAnalysis(saved.id, true);
+        await scan(saved.channel);
+      } else if (isCurrent()) status.textContent = tr(`Канал @${saved.channel} сохранён.`, `Saved @${saved.channel}.`);
     });
   };
 
   async function update() {
     if (!isCurrent()) return;
-    if (!busy) await load();
-    if (isCurrent()) setTimeout(update, 30_000);
+    await load();
+    if (isCurrent()) setTimeout(update, 1_000);
   }
   await update();
 }

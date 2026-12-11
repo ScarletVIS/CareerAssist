@@ -3,7 +3,9 @@ import {text} from "../i18n.mjs";
 
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
 const themeKey = "careerassist.theme";
+const vacancyLayoutKey = "careerassist.vacancyLayout";
 const aiPreferencesKey = "careerassist.aiPreferences";
+const telegramAnalysisKey = "careerassist.telegramAnalysisChannels";
 
 function publicAiPreferences(data) {
   return {
@@ -22,8 +24,14 @@ export function openSettings(storage, root) {
   const savedAi = publicAiPreferences(storedAi);
   let lastSavedAi = JSON.stringify(savedAi);
   let aiPreferences = {...savedAi, apiKey: ""};
+  let storedChannels;
+  try { storedChannels = JSON.parse(storage.getItem(telegramAnalysisKey)); }
+  catch { storedChannels = null; }
+  const analysisChannels = new Set(Array.isArray(storedChannels)
+    ? storedChannels.filter(id => Number.isSafeInteger(id) && id > 0) : []);
   const storedTheme = storage.getItem(themeKey);
   let theme = Object.hasOwn(themes, storedTheme) ? storedTheme : "system";
+  let vacancyLayout = storage.getItem(vacancyLayoutKey) === "cards" ? "cards" : "list";
   root.dataset.theme = theme;
 
   return {
@@ -34,6 +42,22 @@ export function openSettings(storage, root) {
       storage.setItem(themeKey, value);
     },
     get aiPreferences() { return aiPreferences; },
+    get vacancyLayout() { return vacancyLayout; },
+    setVacancyLayout(value) {
+      if (!["list", "cards"].includes(value) || value === vacancyLayout) return;
+      vacancyLayout = value;
+      try { storage.setItem(vacancyLayoutKey, value); }
+      catch (cause) { console.error(cause); }
+    },
+    get telegramAnalysisChannels() { return [...analysisChannels]; },
+    telegramAnalysisEnabled(id) { return analysisChannels.has(id); },
+    setTelegramAnalysis(id, enabled) {
+      if (!Number.isSafeInteger(id) || id <= 0 || analysisChannels.has(id) === enabled) return;
+      if (enabled) analysisChannels.add(id);
+      else analysisChannels.delete(id);
+      try { storage.setItem(telegramAnalysisKey, JSON.stringify([...analysisChannels])); }
+      catch (cause) { console.error(cause); }
+    },
     setAiPreferences(data) {
       const preferences = publicAiPreferences(data);
       aiPreferences = {...preferences, apiKey: data.apiKey ?? ""};

@@ -40,7 +40,7 @@ fn migrates_version_ten_and_keeps_the_report_and_cooldown_after_restart() {
     )
     .unwrap();
     let report = store::report(&mut conn, id).unwrap();
-    // Remove the three v11-only tables to reconstruct a previously installed v10 profile.
+    // Remove later tables to reconstruct a previously installed v10 profile.
     store::drop_v11_tables(&conn);
     conn.execute_batch("PRAGMA user_version=10").unwrap();
     drop(conn);
@@ -49,7 +49,7 @@ fn migrates_version_ten_and_keeps_the_report_and_cooldown_after_restart() {
     let schema: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 11);
+    assert_eq!(schema, 12);
     assert_eq!(store::report(&mut conn, id).unwrap(), report);
     let saved = save(&conn, None, "Rust", 30, 100, true, 10).unwrap();
     assert_eq!(saved.next_at, 1810);

@@ -1,6 +1,7 @@
 import {createSkillPicker} from "./skill-picker.mjs";
+import {text} from "../i18n.mjs";
 
-const tabs = ["workplaces", "projects", "cases", "achievements", "skills"];
+const tabs = ["cases", "workplaces", "projects", "achievements", "skills"];
 const kinds = {workplaces: "workplace", projects: "project", achievements: "achievement"};
 const copy = {
   ru: {
@@ -15,12 +16,16 @@ const copy = {
     partTime: "Частичная занятость", contract: "Контракт", freelance: "Фриланс", internship: "Стажировка",
     remote: "Удалённо", office: "Офис", hybrid: "Гибрид", teamSize: "Размер команды", role: "Роль в проекте",
     workplace: "Место работы", project: "Проект", unspecified: "Не указано", current: "сейчас",
-    team: "Человек в команде", caseCount: "Кейсов", details: "Подробнее", save: "Сохранить", cancel: "Отмена",
+    team: "Человек в команде", caseCount: "Кейсов", save: "Сохранить", cancel: "Отмена",
     remove: "Удалить", confirm: "Удалить запись", deleteLinks: "Связанные записи сохранятся.",
     empty: "Пока нет записей", noSkills: "Добавьте навыки в профиль, кейс или карточку опыта.",
     skillInput: "Введите навык", saved: "Изменения сохранены", deleted: "Запись удалена",
-    feature: "Фича", refactoring: "Рефакторинг", incident: "Инцидент", other: "Другое",
+    feature: "Новая функция", refactoring: "Рефакторинг", incident: "Инцидент", other: "Другое",
     problem: "Задача", action: "Что вы сделали", result: "Результат", mistake: "Ошибка", lesson: "Вывод",
+    caseSearch: "Поиск кейсов", caseHint: "Название, результат, навык или проект", caseSkill: "Навык", allCaseSkills: "Все навыки",
+    clearCaseFilters: "Сбросить фильтры", noCases: "Добавьте кейс с конкретным результатом и навыками, которые помогли его получить.",
+    noMatchingCases: "Кейсы не найдены. Измените запрос или сбросьте фильтры.",
+    caseMatches: (count, total) => `Найдено ${count} из ${total}`,
     profile: "Профиль", importance: "Значимость", deleteQuestion: title => 'Удалить «' + title + '»?',
   },
   en: {
@@ -35,12 +40,16 @@ const copy = {
     partTime: "Part-time", contract: "Contract", freelance: "Freelance", internship: "Internship",
     remote: "Remote", office: "On-site", hybrid: "Hybrid", teamSize: "Team size", role: "Project role",
     workplace: "Workplace", project: "Project", unspecified: "Unspecified", current: "present",
-    team: "Team size", caseCount: "Cases", details: "Details", save: "Save", cancel: "Cancel",
+    team: "Team size", caseCount: "Cases", save: "Save", cancel: "Cancel",
     remove: "Delete", confirm: "Delete entry", deleteLinks: "Linked entries will be kept.",
     empty: "No entries yet", noSkills: "Add skills to your profile, a case or an experience entry.",
     skillInput: "Enter a skill", saved: "Changes saved", deleted: "Entry deleted",
     feature: "Feature", refactoring: "Refactoring", incident: "Incident", other: "Other",
     problem: "Problem", action: "What you did", result: "Result", mistake: "Mistake", lesson: "Lesson",
+    caseSearch: "Search cases", caseHint: "Title, result, skill, or project", caseSkill: "Skill", allCaseSkills: "All skills",
+    clearCaseFilters: "Clear filters", noCases: "Add a case with a concrete result and the skills you used to achieve it.",
+    noMatchingCases: "No matching cases. Change your search or clear the filters.",
+    caseMatches: (count, total) => `${count} of ${total} cases`,
     profile: "Profile", importance: "Importance", deleteQuestion: title => 'Delete “' + title + '”?',
   },
 };
@@ -222,25 +231,149 @@ function editor(ctx, snapshot, entry, t, close) {
   return form;
 }
 
-function caseCard(item, details, entries, t) {
-  const card = el("article", null, "card experience-card");
-  card.append(el("h3", item.title));
-  const parent = entries.get(details.projectId) ?? entries.get(details.workplaceId);
-  const metadata = [t[details.kind], parent && entryName(parent),
-    details.importance && t.importance + " " + "★".repeat(details.importance)].filter(Boolean);
-  if (metadata.length) card.append(el("p", metadata.join(" · "), "company"));
+const caseKey = value => value.trim().normalize("NFKC").toLowerCase().replace(/\s+/gu, " ");
+const caseWords = query => caseKey(query).split(" ").filter(Boolean);
+
+function caseRecord(item, details, entries) {
+  const project = entries.get(details.projectId);
+  const workplace = entries.get(project ? project.workplaceId : details.workplaceId);
+  const context = [project && entryName(project), workplace && entryName(workplace)].filter(Boolean);
+  return {
+    item, details, context,
+    skills: new Set(item.skills.map(caseKey)),
+    searchable: caseKey([item.title, item.result, ...context, ...item.skills].join(" ")),
+  };
+}
+
+function caseNotes(item, details, t) {
+  const notes = el("dl", null, "experience-case-notes");
   const sections = {...details, action: item.action, result: item.result};
-  const lines = ["problem", "action", "result", "mistake", "lesson"].filter(key => sections[key]);
-  if (lines.length) {
-    const disclosure = el("details");
-    disclosure.append(el("summary", t.details));
-    const terms = el("dl");
-    for (const key of lines) terms.append(el("dt", t[key]), el("dd", sections[key]));
-    disclosure.append(terms);
-    card.append(disclosure);
+  for (const key of ["result", "problem", "action", "mistake", "lesson"]) {
+    if (!sections[key]?.trim()) continue;
+    const block = el("div", null, key === "result" ? "experience-case-outcome" : null);
+    block.append(el("dt", t[key]), el("dd", sections[key]));
+    notes.append(block);
   }
-  card.append(tags(item.skills));
-  return card;
+  return notes;
+}
+
+function caseLibrary(ctx, snapshot, entries, t) {
+  const records = ctx.library.cases.map(item => caseRecord(item, snapshot.caseDetails[item.id] ?? {}, entries));
+  const state = ctx.caseView ?? {query: "", skill: "", id: null};
+  const revealed = records.find(({item}) => item.id === state.reveal);
+  delete state.reveal;
+  if (revealed) {
+    state.id = revealed.item.id;
+    if (caseWords(state.query).some(word => !revealed.searchable.includes(word))) state.query = "";
+    if (state.skill && !revealed.skills.has(state.skill)) state.skill = "";
+  }
+  if (!records.length) return el("p", t.noCases, "empty");
+
+  const library = el("div", null, "experience-case-library");
+  const controls = el("div", null, "experience-case-filters");
+  const searchLabel = el("label", t.caseSearch);
+  const search = el("input");
+  search.type = "search";
+  search.placeholder = t.caseHint;
+  search.value = state.query;
+  searchLabel.append(search);
+
+  const skillLabel = el("label", t.caseSkill);
+  const skill = el("select");
+  skill.setAttribute("aria-label", t.caseSkill);
+  const skills = new Map(records.flatMap(({item}) => item.skills.map(name => [caseKey(name), name])));
+  skill.add(new Option(t.allCaseSkills, ""));
+  for (const [key, name] of [...skills].sort(([, a], [, b]) => a.localeCompare(b, ctx.lang))) {
+    skill.add(new Option(name, key));
+  }
+  if (!skills.has(state.skill)) state.skill = "";
+  skill.value = state.skill;
+  skillLabel.append(skill);
+  const reset = button(t.clearCaseFilters, () => {
+    state.query = search.value = "";
+    state.skill = skill.value = "";
+    render();
+    search.focus();
+  }, "experience-case-reset");
+  controls.append(searchLabel, skillLabel, reset);
+
+  const count = el("span", null, "experience-case-count");
+  count.setAttribute("role", "status");
+  const rows = el("ul", null, "experience-case-rows");
+  rows.setAttribute("aria-label", t.cases);
+  const catalog = el("div", null, "experience-case-catalog");
+  catalog.append(count, rows);
+
+  const inspector = el("article", null, "card experience-case-inspector");
+  inspector.id = "experience-case-inspector";
+  inspector.setAttribute("aria-labelledby", "experience-case-title");
+  const inspectorHeading = el("div", null, "experience-case-inspector-heading");
+  const title = el("h3");
+  title.id = "experience-case-title";
+  title.tabIndex = -1;
+  title.setAttribute("aria-live", "polite");
+  const edit = button(t.edit);
+  inspectorHeading.append(title, edit);
+  const detailsPanel = el("div", null, "experience-case-detail");
+  inspector.append(inspectorHeading, detailsPanel);
+  const columns = el("div", null, "experience-case-columns");
+  columns.append(catalog, inspector);
+  library.append(controls, columns);
+
+  search.oninput = () => { state.query = search.value; render(); };
+  skill.onchange = () => { state.skill = skill.value; render(); };
+
+  function showCase({item, details, context}) {
+    if (title.textContent !== item.title) title.textContent = item.title;
+    edit.onclick = () => ctx.editCase(item, snapshot);
+    detailsPanel.replaceChildren();
+    const metadata = [...context, t[details.kind], details.importance && `${t.importance} ${details.importance}/5`].filter(Boolean);
+    if (metadata.length) detailsPanel.append(el("p", metadata.join(" · "), "experience-case-meta"));
+    const notes = caseNotes(item, details, t);
+    if (notes.children.length) detailsPanel.append(notes);
+    if (item.skills.length) detailsPanel.append(tags(item.skills));
+  }
+
+  function focusSelection(choice) {
+    const target = inspector.offsetTop > catalog.offsetTop ? title : choice;
+    target.focus();
+  }
+
+  function render(focusId) {
+    const tokens = caseWords(state.query);
+    const matching = records.filter(row => (!state.skill || row.skills.has(state.skill)) &&
+      tokens.every(token => row.searchable.includes(token)));
+    const selected = matching.find(({item}) => item.id === state.id) ?? matching[0];
+    const summary = t.caseMatches(matching.length, records.length);
+    if (count.textContent !== summary) count.textContent = summary;
+    reset.disabled = !state.query && !state.skill;
+    rows.replaceChildren();
+    let focus;
+    for (const record of matching) {
+      const {item, context} = record;
+      const choice = button(null, () => {
+        state.id = item.id;
+        if (record !== selected) render(item.id);
+        else focusSelection(choice);
+      }, "experience-case-choice");
+      choice.setAttribute("aria-pressed", String(record === selected));
+      choice.setAttribute("aria-controls", inspector.id);
+      choice.append(el("strong", item.title));
+      if (item.result?.trim()) choice.append(el("span", item.result, "experience-case-preview"));
+      if (context.length) choice.append(el("small", context.join(" · "), "experience-case-meta"));
+      const row = el("li");
+      row.append(choice);
+      rows.append(row);
+      if (item.id === focusId) focus = choice;
+    }
+    inspector.hidden = !selected;
+    columns.classList.toggle("experience-case-no-selection", !selected);
+    if (selected) showCase(selected);
+    else rows.append(el("li", t.noMatchingCases, "experience-case-no-matches"));
+    if (focus) focusSelection(focus);
+  }
+  render();
+  return library;
 }
 
 function entryCard(item, entries, cases, t, lang) {
@@ -301,7 +434,7 @@ export function collectSkills(profile, entries, cases, t, lang) {
 }
 
 export async function renderExperience(ctx) {
-  const tab = tabs.includes(ctx.tab) ? ctx.tab : "workplaces";
+  const tab = tabs.includes(ctx.tab) ? ctx.tab : "cases";
   ctx = {...ctx, tab};
   const t = copy[ctx.lang];
   const [snapshot, profile] = await Promise.all([
@@ -336,15 +469,12 @@ export async function renderExperience(ctx) {
     form.querySelector("input").focus();
   }
   showList();
+  actions.append(button(text(ctx.lang, "addExperienceAi"), ctx.openAiExperience));
   if (tab === "cases") {
     actions.append(button(t.importCases, async () => {
       try { await ctx.importCases(); } catch (error) { localError.textContent = String(error); }
     }), button(t.addCase, () => ctx.editCase({}, snapshot), "primary"));
-    for (const item of ctx.library.cases) {
-      const card = caseCard(item, snapshot.caseDetails[item.id] ?? {}, entries, t);
-      card.append(button(t.edit, () => ctx.editCase(item, snapshot)));
-      list.append(card);
-    }
+    list.append(caseLibrary(ctx, snapshot, entries, t));
   } else if (tab === "skills") {
     actions.append(button(t.manageSkills, ctx.openProfile));
     for (const {name, sources} of collectSkills(profile, snapshot.entries, ctx.library.cases, t, ctx.lang)) {

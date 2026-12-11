@@ -2,13 +2,15 @@ import {parseVacancies} from "./vacancy-parser.mjs";
 import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
-import {renderLinkedinSearches} from "./linkedin-searches.mjs";
+import {renderVacancySearches} from "./vacancy-searches.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
   hh: ["hh.ru", "hh.ru"],
   telegram: ["Telegram", "Telegram"],
   linkedin: ["LinkedIn", "LinkedIn"],
+  geekjob: ["GeekJob", "GeekJob"],
+  getmatch: ["getmatch", "getmatch"],
   greenhouse: ["Greenhouse", "Greenhouse"],
   lever: ["Lever", "Lever"],
   ashby: ["Ashby", "Ashby"],
@@ -77,12 +79,11 @@ function revertSuggestions(current, before, suggested) {
     [key, JSON.stringify(value) === JSON.stringify(suggested[key]) ? before[key] : value]));
 }
 
-function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle, inboxChannel, linkedinInbox}, notify) {
+function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle, dismissScheduled}, notify) {
   const summary = node("h2", tr("Предпросмотр", "Preview") + " · " + rows.length);
   panel.replaceChildren(summary);
   if (!rows.length) {
-    panel.append(node("p", inboxChannel ? tr("Новых постов для просмотра нет.", "No new posts to review.")
-      : linkedinInbox != null ? tr("Новых вакансий для просмотра нет.", "No new vacancies to review.")
+    panel.append(node("p", dismissScheduled ? tr("Новых вакансий для просмотра нет.", "No new vacancies to review.")
         : tr("Вакансий по этому запросу нет.", "No vacancies matched this request.")));
     return;
   }
@@ -170,7 +171,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         reviewed.url !== item.url || reviewed.description !== item.description ||
         reviewed.skills.join(", ") !== item.skills.join(", ");
       return {item: {...reviewed, ...(Object.keys(metadata).length && {metadata})},
-      ...((inboxChannel || linkedinInbox != null || sourceEdited || entry.analyzed) && {original:item}),
+      ...((dismissScheduled || sourceEdited || entry.analyzed) && {original:item}),
       ...(analysis.value.trim() && {analysis:analysis.value.trim()}),
       ...(conditions.months != null || conditions.seniority || conditions.languages.length ? {conditions} : {})};
     };
@@ -316,7 +317,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
           const result = await invoke("save_intake", payload);
           if (result.existing) existing++; else added++;
           markDone(entry, result.existing ? tr("Уже в коллекции", "Already in collection") : tr("Сохранено", "Saved"));
-          if (linkedinInbox != null) acknowledged.push(entry.originalUrl);
+          if (dismissScheduled) acknowledged.push(entry.originalUrl);
         } catch (cause) {
           entry.state.textContent = errorText(cause,lang);
           failed++;
@@ -324,7 +325,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       }
       if (added || existing) {
         try {
-          if (acknowledged.length) await invoke("dismiss_linkedin_posts", {id: linkedinInbox, urls: acknowledged});
+          if (acknowledged.length) await dismissScheduled(acknowledged);
         } finally {
           await refresh();
         }
@@ -335,13 +336,12 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
     finally { saving = false; setBusy(false); panel.inert = false; updateAnalysisControls(); }
   }, "primary");
-  if (inboxChannel || linkedinInbox != null) {
+  if (dismissScheduled) {
     button(panel, tr("Пропустить выбранные", "Dismiss selected"), async () => {
       if (saving || analyzing || !isCurrent()) return;
       const selected = entries.filter(entry => entry.checked.checked && !entry.done);
       if (!selected.length) {
-        notify(inboxChannel ? tr("Выберите посты, которые хотите пропустить.", "Select the posts you want to dismiss.")
-          : tr("Выберите вакансии, которые хотите пропустить.", "Select the vacancies you want to dismiss."));
+        notify(tr("Выберите вакансии, которые хотите пропустить.", "Select the vacancies you want to dismiss."));
         return;
       }
       saving = true;
@@ -349,11 +349,10 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       panel.inert = true;
       try {
         const urls = selected.map(entry => entry.originalUrl);
-        if (inboxChannel) await invoke("dismiss_telegram_posts", {channel: inboxChannel, urls});
-        else await invoke("dismiss_linkedin_posts", {id: linkedinInbox, urls});
+        await dismissScheduled(urls);
         if (!isCurrent()) return;
         for (const entry of selected) markDone(entry, tr("Пропущено", "Dismissed"));
-        if (linkedinInbox != null) await refresh();
+        await refresh();
         notify(tr("Пропущено", "Dismissed") + ` · ${selected.length}`);
         save.disabled = entries.every(entry => entry.done);
       } catch (cause) {
@@ -378,15 +377,14 @@ function readFeeds() {
   } catch { return []; }
 }
 
-export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,inboxChannel}) {
+export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
-  const heading = inboxChannel ? tr("Новые посты", "New posts") + ` · @${inboxChannel}`
-    : tr("Вставка и поиск вакансий","Paste and find vacancies");
+  const heading = tr("Вставка и поиск вакансий","Paste and find vacancies");
   toolbar.replaceChildren(node("h1",heading));
-  button(toolbar,inboxChannel ? tr("К каналам", "Back to channels") : tr("К вакансиям","Back to vacancies"),back);
+  button(toolbar,tr("К вакансиям","Back to vacancies"),back);
   const form = node("form",null,"workspace-form");
-  const provider = inboxChannel ? null : field(form,tr("Источник","Source"),"select");
-  if (provider) for (const [id,labels] of Object.entries(providers)) provider.add(new Option(tr(...labels),id));
+  const provider = field(form,tr("Источник","Source"),"select");
+  for (const [id,labels] of Object.entries(providers)) provider.add(new Option(tr(...labels),id));
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";
@@ -410,20 +408,16 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const schedules = node("div");
   content.replaceChildren(form,status,schedules,panel);
   const notify = message => { status.textContent = message; };
-  let generation = 0, busy = false, load, reloadLinkedinSearches;
+  let generation = 0, busy = false, load, reloadSchedules;
   function setBusy(value) { busy = form.inert = schedules.inert = value; }
   function resetPreview() { ++generation; panel.replaceChildren(); notify(""); }
   function configure() {
     resetPreview();
     config.replaceChildren();
     schedules.replaceChildren();
-    reloadLinkedinSearches = undefined;
+    reloadSchedules = undefined;
     action.textContent = tr("Загрузить предпросмотр","Load preview");
     const run = (cmd,args) => invoke(cmd,args);
-    if (inboxChannel) {
-      load = () => run("telegram_inbox", {channel: inboxChannel});
-      return;
-    }
     const id = provider.value;
     if (id === "paste") {
       const input = field(config,tr("Текст вакансий или CSV JobSpy","Vacancy text or JobSpy CSV"),"textarea");
@@ -454,6 +448,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       hh: ["Rust",tr("Поиск по словам или ссылка hh.ru на вакансию","Search terms or an hh.ru vacancy URL")],
       telegram: ["https://t.me/s/channel",tr("Публичный канал или ссылка на пост","Public channel or post URL")],
       linkedin: ["https://www.linkedin.com/jobs/search/?keywords=Rust",tr("Запрос или ссылка на поиск вакансий LinkedIn","Keywords or LinkedIn jobs search URL")],
+      geekjob: ["https://geekjob.ru/vacancies",tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
+      getmatch: ["https://getmatch.ru/vacancies",tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
       greenhouse: ["https://job-boards.greenhouse.io/company",tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
       lever: ["https://jobs.lever.co/company",tr("Страница компании или вакансии Lever","Lever board or posting URL")],
       ashby: ["https://jobs.ashbyhq.com/company",tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
@@ -462,7 +458,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       custom: ["https://example.org/jobs.xml",tr("Публичная HTTPS-ссылка на RSS, Atom или страницу JobPosting","Public HTTPS URL of an RSS feed, Atom feed or JobPosting page")],
     };
     const input = field(config,hints[id][1],id === "custom" ? "textarea" : "input");
-    input.placeholder = hints[id][0]; input.required = true;
+    const catalog = id === "geekjob" || id === "getmatch";
+    input.placeholder = hints[id][0]; input.required = !catalog;
     const presetFeed = id === "wwr" || id === "himalayas";
     if (presetFeed) {
       input.value = hints[id][0];
@@ -518,17 +515,32 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     }
     const limit = field(config,tr("Максимум результатов","Maximum results"));
     limit.type="number"; limit.min=1; limit.max=100; limit.value=20; limit.required=true;
+    function showSchedules(readCredentials) {
+      const linkedIn = id === "linkedin";
+      reloadSchedules = renderVacancySearches({
+        host: schedules, lang, invoke, errorMessage: cause => errorText(cause, lang),
+        provider: id, sourceName: tr(...providers[id]), isCurrent: () => isCurrent() && provider.value === id,
+        readSearch: () => ({input: input.value, limit: Number(limit.value), ...readCredentials?.()}),
+        openInbox: searchId => preview(
+          () => invoke(linkedIn ? "linkedin_search_inbox" : "vacancy_search_inbox", {id: searchId}),
+          urls => invoke(linkedIn ? "dismiss_linkedin_posts" : "dismiss_vacancy_search_posts", {id: searchId, urls}),
+        ),
+      });
+    }
     if (id === "linkedin") {
       config.append(node("small",tr("Поиск использует общедоступную выдачу LinkedIn. Результатов может быть меньше указанного максимума.",
         "Search uses public LinkedIn results and may return fewer vacancies than the maximum you set.")));
       action.textContent=tr("Найти вакансии","Search for jobs");
       load = () => run("linkedin_vacancies",{input:input.value,limit:Number(limit.value)});
-      reloadLinkedinSearches = renderLinkedinSearches({
-        host: schedules, lang, invoke, errorMessage: cause => errorText(cause, lang),
-        isCurrent: () => isCurrent() && provider.value === "linkedin",
-        readSearch: () => ({input: input.value, limit: Number(limit.value)}),
-        openInbox: id => preview(() => invoke("linkedin_search_inbox", {id}), id),
-      });
+      showSchedules();
+      return;
+    }
+    if (catalog) {
+      config.append(node("small",tr("Вставьте ссылку на поиск или отдельную вакансию. Оставьте поле пустым, чтобы увидеть последние вакансии.",
+        "Paste a search or posting URL. Leave the field empty to see the latest vacancies.")));
+      action.textContent=tr("Найти вакансии","Search for jobs");
+      load = () => run("job_board_vacancies",{provider:id,input:input.value,limit:Number(limit.value)});
+      showSchedules();
       return;
     }
     if (id === "hh") {
@@ -539,6 +551,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       config.append(node("small",tr("Поиск возвращает выдержки из объявлений. Для полного описания вставьте ссылку на вакансию. При отказе API укажите действующий токен.",
         "Search returns posting snippets. Paste a vacancy URL for its full description. Supply a valid token if the API denies access.")));
       load = () => run("headhunter_vacancies",{input:input.value,token:token.value,contact:contact.value,limit:Number(limit.value)});
+      showSchedules(() => ({contact: contact.value, token: token.value}));
       return;
     }
     const filter = field(config,tr("Слова в названии (необязательно)","Words in the title (optional)"));
@@ -570,13 +583,13 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       return rows;
     };
   }
-  if (provider) provider.onchange = () => { action.disabled = false; configure(); };
+  provider.onchange = () => { action.disabled = false; configure(); };
   config.oninput = () => { resetPreview(); action.disabled = false; };
   form.onsubmit = event => {
     event.preventDefault();
     return preview(load);
   };
-  async function preview(request, linkedinInbox) {
+  async function preview(request, dismissScheduled) {
     if (busy) return;
     resetPreview();
     const serial = generation;
@@ -587,12 +600,12 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       notify(result.message ? errorText(result.message,lang) : "");
       const refreshPreview = async () => {
         await refresh();
-        await reloadLinkedinSearches?.();
+        await reloadSchedules?.();
       };
       const rendered = review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh:refreshPreview,setBusy, options,
-        autoAnalyze:enabled.checked && linkedinInbox == null, refineTitle: Boolean(inboxChannel) || ["paste", "telegram"].includes(provider?.value),
-        inboxChannel,linkedinInbox},notify);
-      if (linkedinInbox != null) panel.scrollIntoView?.({block: "nearest"});
+        autoAnalyze:enabled.checked && !dismissScheduled, refineTitle: ["paste", "telegram"].includes(provider.value),
+        dismissScheduled},notify);
+      if (dismissScheduled) panel.scrollIntoView?.({block: "nearest"});
       await rendered;
     } catch (cause) { if (isCurrent() && generation===serial) notify(errorText(cause,lang)); }
     finally { setBusy(false); }

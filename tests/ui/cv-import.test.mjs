@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {openCvImport} from "../../desktop/components/cv-import.mjs";
+import {openExperienceAi} from "../../desktop/components/experience-ai.mjs";
 
 class Element {
   children = [];
@@ -23,13 +24,13 @@ class Element {
   }
 }
 
-function screen(t, respond) {
+function screen(t, respond, open = openCvImport, inputLabel = "CV text") {
   const documentBefore = globalThis.document;
   const body = new Element("body");
   globalThis.document = {body, createElement: tag => new Element(tag)};
   t.after(() => { globalThis.document = documentBefore; });
   const calls = [], saves = [];
-  openCvImport({
+  open({
     lang:"en",
     aiPreferences:{provider:"ollama", models:{ollama:"test-model"}},
     invoke(command, args) {
@@ -37,12 +38,17 @@ function screen(t, respond) {
       return respond(command, args);
     },
     afterImport: result => saves.push(result),
+    afterSave: draft => saves.push(draft),
   });
   const [dialog] = body.children;
   const find = text => [...dialog.walk()].find(node => node.textContent === text);
-  const input = find("CV text").children[0];
+  const input = find(inputLabel).children[0];
   const edit = value => { input.value = value; input.oninput(); };
   return {dialog, find, input, edit, calls, saves};
+}
+
+function experienceScreen(t, respond) {
+  return screen(t, respond, openExperienceAi, "What experience would you like to add?");
 }
 
 test("loads a file locally and imports only explicitly reviewed data with usable links", async t => {
@@ -142,4 +148,88 @@ test("provider failure clears the progress message and allows a retry", async t 
   assert.equal(analyze.disabled, false);
   await analyze.onclick();
   assert.ok(view.find("Review the fields and select what to import."));
+});
+
+test("asks for missing details, preserves the answer on failure, and saves only reviewed experience", async t => {
+  const question = "How did you measure the outcome?";
+  let attempts = 0;
+  const view = experienceScreen(t, (command, args) => {
+    if (command === "apply_cv_import") return {added:args.draft.cases.length};
+    if (args.clarifications.length === 0) return {draft:{}, questions:[question]};
+    if (++attempts === 1) throw Error("Provider unavailable");
+    return {draft:{profile:{name:"Ignored"}, cases:[{title:"Search latency", result:"20% faster"}]}, questions:[]};
+  });
+  const generate = view.find("Prepare draft");
+  const save = view.find("Save selected");
+  await generate.onclick();
+  assert.equal(view.calls.length, 0);
+  view.edit("I improved search latency");
+  await generate.onclick();
+  assert.equal(save.hidden, true);
+  assert.equal(view.find("Review draft"), undefined);
+  const answer = view.find(question).children[0];
+  const refine = view.find("Send answers");
+  assert.equal(refine.disabled, true);
+  answer.value = "  p95 fell by 20%.  ";
+  answer.oninput();
+  await refine.onclick();
+  assert.ok(view.find("Provider unavailable"));
+  assert.equal(view.input.value, "I improved search latency");
+  assert.equal(answer.value, "  p95 fell by 20%.  ");
+  await refine.onclick();
+  assert.deepEqual(view.calls.slice(1, 3), Array(2).fill(["ai_draft_experience", {
+    provider:"ollama", model:"test-model", text:"I improved search latency", language:"en",
+    clarifications:[{question, answer:"p95 fell by 20%."}],
+  }]));
+  assert.equal(save.hidden, false);
+  view.find("Outcome").children[0].value = "p95 latency fell by 20%.";
+  await save.onclick();
+  assert.equal(view.calls[3][0], "apply_cv_import");
+  const [{cases, profile}] = view.saves;
+  assert.deepEqual(profile, {});
+  assert.equal(cases[0].result, "p95 latency fell by 20%.");
+  assert.equal(view.dialog.open, false);
+});
+
+test("can skip optional questions and retains selected edits if saving fails", async t => {
+  const view = experienceScreen(t, command => {
+    if (command === "apply_cv_import") throw Error("Could not save");
+    return {draft:{projects:[{key:"p1", title:"Search"}]}, questions:["How large was the team?"]};
+  });
+  view.edit("I worked on Search");
+  await view.find("Prepare draft").onclick();
+  const save = view.find("Save selected");
+  assert.equal(save.hidden, true);
+  view.find("Review draft").onclick();
+  const title = view.find("Title").children[0];
+  title.value = "Search project";
+  await save.onclick();
+  assert.equal(view.calls.length, 2);
+  assert.equal(view.dialog.open, true);
+  assert.equal(title.value, "Search project");
+  assert.equal(save.disabled, false);
+  assert.ok(view.find("Could not save"));
+});
+
+test("a case inherits the workplace of the project selected in the review", async t => {
+  const view = experienceScreen(t, command => {
+    if (command === "apply_cv_import") return {added:5};
+    return {draft:{
+      workplaces:[{key:"w1", title:"Engineer", company:"Studio"}, {key:"w2", title:"Lead", company:"Lab"}],
+      projects:[{key:"p1", title:"Old project", workplaceKey:"w1"}, {key:"p2", title:"New project", workplaceKey:"w2"}],
+      cases:[{title:"Migration", projectKey:"p1", workplaceKey:"w1"}],
+    }, questions:[]};
+  });
+  view.edit("My migration project");
+  await view.find("Prepare draft").onclick();
+  const project = view.find("Project").children[0];
+  const workplaces = [...view.dialog.walk()].filter(node => node.textContent === "Workplace");
+  const workplace = workplaces.at(-1).children[0];
+  assert.equal(workplace.disabled, true);
+  project.value = "p2";
+  project.onchange();
+  await view.find("Save selected").onclick();
+  const [{cases}] = view.saves;
+  assert.equal(cases[0].projectKey, "p2");
+  assert.equal(cases[0].workplaceKey, undefined);
 });

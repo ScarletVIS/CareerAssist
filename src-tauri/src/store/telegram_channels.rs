@@ -1,7 +1,7 @@
 use super::{
     Result,
     intake::{
-        Draft, canonical_telegram_post, description_identity, find_duplicate,
+        self, Draft, Review, canonical_telegram_post, description_identity, find_duplicate,
         remember_duplicate_link,
     },
 };
@@ -15,12 +15,12 @@ const INVALID_POST: &str = "Проверьте ссылку на сообщен�
 const STALE_SCAN: &str = "Настройки канала изменились во время проверки. Запустите её снова. / Channel settings changed during the check. Run it again.";
 const INVALID_BACKUP: &str =
     "Некорректный список Telegram-каналов в копии. / Invalid Telegram channel list in backup.";
-const DISPLAY_LIMIT: usize = 100;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Channel {
-    channel: String,
+    id: i64,
+    pub(crate) channel: String,
     interval_minutes: i64,
     filter: String,
     enabled: bool,
@@ -31,7 +31,7 @@ pub(crate) struct Channel {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Check {
-    id: i64,
+    pub(crate) id: i64,
     revision: i64,
     filter: String,
     pub(crate) channel: String,
@@ -45,19 +45,20 @@ pub(crate) struct ScanResult {
 }
 
 const CHANNEL_QUERY: &str =
-    "SELECT c.channel,c.interval_minutes,c.filter,c.enabled,c.last_checked,c.last_error,
+    "SELECT c.id,c.channel,c.interval_minutes,c.filter,c.enabled,c.last_checked,c.last_error,
             (SELECT COUNT(*) FROM telegram_channel_post p WHERE p.channel_id=c.id AND p.dismissed=0)
      FROM telegram_channel c";
 
 fn read_channel(row: &rusqlite::Row<'_>) -> rusqlite::Result<Channel> {
     Ok(Channel {
-        channel: row.get(0)?,
-        interval_minutes: row.get(1)?,
-        filter: row.get(2)?,
-        enabled: row.get(3)?,
-        last_checked: row.get(4)?,
-        last_error: row.get(5)?,
-        pending: row.get(6)?,
+        id: row.get(0)?,
+        channel: row.get(1)?,
+        interval_minutes: row.get(2)?,
+        filter: row.get(3)?,
+        enabled: row.get(4)?,
+        last_checked: row.get(5)?,
+        last_error: row.get(6)?,
+        pending: row.get(7)?,
     })
 }
 
@@ -174,17 +175,7 @@ pub(crate) fn complete(
     outcome: std::result::Result<&[Draft], &str>,
 ) -> Result<ScanResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let error = outcome
-        .as_ref()
-        .err()
-        .map(|text| text.chars().take(1000).collect::<String>());
-    if tx.execute(
-        "UPDATE telegram_channel SET last_checked=?1,last_error=?2 WHERE id=?3 AND revision=?4",
-        params![now, error, check.id, check.revision],
-    )? == 0
-    {
-        return Err(STALE_SCAN.into());
-    }
+    record_check(&tx, check, now, outcome.as_ref().err().copied())?;
     let filter = check.filter.to_lowercase();
     let mut counts = ScanResult::default();
     if let Ok(drafts) = outcome {
@@ -234,6 +225,23 @@ pub(crate) fn complete(
     Ok(counts)
 }
 
+pub(crate) fn record_check(
+    conn: &Connection,
+    check: &Check,
+    now: i64,
+    error: Option<&str>,
+) -> Result<()> {
+    let error = error.map(|text| text.chars().take(1000).collect::<String>());
+    if conn.execute(
+        "UPDATE telegram_channel SET last_checked=?1,last_error=?2 WHERE id=?3 AND revision=?4",
+        params![now, error, check.id, check.revision],
+    )? == 0
+    {
+        return Err(STALE_SCAN.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
     let channel = channel_name(input)?;
     let mut stmt = conn.prepare(
@@ -243,8 +251,7 @@ pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
     )?;
     let mut rows = stmt.query([channel])?;
     let mut pending = Vec::new();
-    while pending.len() < DISPLAY_LIMIT {
-        let Some(row) = rows.next()? else { break };
+    while let Some(row) = rows.next()? {
         let draft = Draft {
             title: row.get(0)?,
             company: String::new(),
@@ -260,19 +267,57 @@ pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
     Ok(pending)
 }
 
-pub(crate) fn dismiss(conn: &mut Connection, input: &str, urls: &[String]) -> Result<()> {
-    let channel = channel_name(input)?;
+pub(crate) fn is_pending(conn: &Connection, check: &Check, url: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM telegram_channel_post p
+                       WHERE p.channel_id=c.id AND p.url=?3 AND p.dismissed=0)
+         FROM telegram_channel c WHERE c.id=?1 AND c.revision=?2",
+        params![check.id, check.revision, url],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| STALE_SCAN.into())
+}
+
+pub(crate) enum PostResult {
+    Imported,
+    Skipped,
+    Existing,
+}
+
+pub(crate) fn finish_post(
+    conn: &mut Connection,
+    check: &Check,
+    original: &Draft,
+    reviewed: Option<(&Draft, Review<'_>)>,
+) -> Result<PostResult> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for url in urls {
-        let (url, _) = post_number(&channel, url)?;
-        tx.execute(
-            "UPDATE telegram_channel_post SET dismissed=1 WHERE url=?1
-             AND channel_id=(SELECT id FROM telegram_channel WHERE channel=?2)",
-            params![url, channel],
-        )?;
+    if !is_pending(&tx, check, &original.url)? {
+        return Ok(PostResult::Existing);
     }
+    let result = if let Some((draft, review)) = reviewed {
+        let saved = intake::save_review_in_transaction(
+            &tx,
+            draft,
+            Review {
+                original: Some(original),
+                ..review
+            },
+        )?;
+        if saved.existing {
+            PostResult::Existing
+        } else {
+            PostResult::Imported
+        }
+    } else {
+        tx.execute(
+            "UPDATE telegram_channel_post SET dismissed=1 WHERE channel_id=?1 AND url=?2",
+            params![check.id, original.url],
+        )?;
+        PostResult::Skipped
+    };
     tx.commit()?;
-    Ok(())
+    Ok(result)
 }
 
 // Called in the same transaction as the vacancy write (including an existing match).

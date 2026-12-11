@@ -5,6 +5,7 @@ use crate::store::intake::Metadata;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect, retry};
 use serde::Deserialize;
 use std::time::Duration;
+use tauri::AppHandle;
 
 const API: &str = "https://api.hh.ru/vacancies";
 const INPUT: &str = "Введите запрос или HTTPS-ссылку hh.ru на вакансию или поиск. / Enter search terms or an HTTPS hh.ru vacancy or search URL.";
@@ -84,7 +85,27 @@ fn endpoint(input: &str, limit: u32) -> Result<Query, String> {
     })
 }
 
-fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, String> {
+fn scheduled_query(input: &str, limit: u32) -> Result<Query, String> {
+    let mut query = endpoint(input, limit)?;
+    if query.vacancy.is_some() {
+        return Err("Для расписания введите запрос или ссылку на выдачу hh.ru. / Enter search terms or an hh.ru search URL for a schedule.".into());
+    }
+    let filters: Vec<_> = query
+        .endpoint
+        .query_pairs()
+        .into_owned()
+        .filter(|(name, _)| !matches!(name.as_str(), "page" | "order_by"))
+        .collect();
+    query
+        .endpoint
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(filters)
+        .append_pair("order_by", "publication_time");
+    Ok(query)
+}
+
+fn validate_credentials(contact: &str, token: &str) -> Result<(), String> {
     let contact = contact.trim();
     let (local, domain) = contact.split_once('@').ok_or(CONTACT)?;
     if local.is_empty()
@@ -97,6 +118,28 @@ fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, 
     {
         return Err(CONTACT.into());
     }
+    let token = token.trim();
+    if token.len() > 4096 || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
+        return Err(
+            "Проверьте токен приложения hh.ru. / Check the hh.ru application token.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_scheduled_search(
+    input: &str,
+    contact: &str,
+    token: &str,
+    limit: u32,
+) -> Result<(), String> {
+    scheduled_query(input, limit)?;
+    validate_credentials(contact, token)
+}
+
+fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, String> {
+    validate_credentials(contact, token)?;
+    let contact = contact.trim();
     let client = Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
@@ -113,15 +156,11 @@ fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, 
         )
         .header("Accept", "application/json");
     let token = token.trim();
-    if token.is_empty() {
-        return Ok(request);
-    }
-    if token.len() > 4096 || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
-        return Err(
-            "Проверьте токен приложения hh.ru. / Check the hh.ru application token.".into(),
-        );
-    }
-    Ok(request.bearer_auth(token))
+    Ok(if token.is_empty() {
+        request
+    } else {
+        request.bearer_auth(token)
+    })
 }
 
 fn response_error(status: StatusCode) -> String {
@@ -317,22 +356,42 @@ fn listings(query: &Query, bytes: &[u8], limit: usize) -> Result<Vec<Listing>, S
         .collect()
 }
 
+async fn fetch(
+    app: &AppHandle,
+    query: Query,
+    contact: &str,
+    token: &str,
+    limit: u32,
+) -> Result<Vec<Listing>, String> {
+    let request = request(&query, contact, token)?;
+    let permit = crate::source_requests::HH.acquire().await?;
+    let response = request.send().await.map_err(|_| NETWORK)?;
+    permit.check(&response, app)?;
+    if !response.status().is_success() {
+        return Err(response_error(response.status()));
+    }
+    listings(&query, &response_bytes(response).await?, limit as usize)
+}
+
+pub(crate) async fn scheduled_vacancies(
+    app: &AppHandle,
+    input: &str,
+    contact: &str,
+    token: &str,
+    limit: u32,
+) -> Result<Vec<Listing>, String> {
+    fetch(app, scheduled_query(input, limit)?, contact, token, limit).await
+}
+
 #[tauri::command]
 pub(crate) async fn headhunter_vacancies(
+    app: AppHandle,
     input: String,
     token: String,
     contact: String,
     limit: u32,
 ) -> Result<Vec<Listing>, String> {
-    let query = endpoint(&input, limit)?;
-    let response = request(&query, &contact, &token)?
-        .send()
-        .await
-        .map_err(|_| NETWORK)?;
-    if !response.status().is_success() {
-        return Err(response_error(response.status()));
-    }
-    listings(&query, &response_bytes(response).await?, limit as usize)
+    fetch(&app, endpoint(&input, limit)?, &contact, &token, limit).await
 }
 
 #[cfg(test)]

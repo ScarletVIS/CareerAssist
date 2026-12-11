@@ -96,6 +96,10 @@ fn validate_skills(skills: &[String]) -> Result<()> {
 }
 
 impl Draft {
+    pub(crate) fn clear_profile(&mut self) {
+        self.profile = CvProfile::default();
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         let profile = &self.profile;
         [

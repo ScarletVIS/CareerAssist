@@ -12,7 +12,10 @@ const labels = {
     cancel: "Отмена", vacancy: "Вакансия", status: "Статус", nextAction: "Следующее действие",
     empty: "Пока нет откликов", first: "Добавьте отклик и укажите, что нужно сделать дальше.",
     dueDate: "Срок следующего действия", overdue: "Просрочено", today: "Сегодня",
+    upcoming: "Предстоит", closedApplications: "Закрытые отклики", agenda: "Задачи по откликам",
+    applicationDetails: "Детали отклика", editApplication: "Изменить отклик", openVacancy: "Открыть вакансию",
     history: "История отклика", documents: "Документы", noHistory: "Изменений пока нет.",
+    sentDocuments: "Отправленные документы",
     resume: "Резюме", letter: "Сопроводительное письмо", sent: "Отправлена версия",
     noDeadline: "Без срока", noAction: "Без следующего действия",
     noJobs: "Чтобы начать отслеживать отклики, добавьте вакансию в раздел «Вакансии».",
@@ -29,7 +32,10 @@ const labels = {
     cancel: "Cancel", vacancy: "Vacancy", status: "Status", nextAction: "Next action",
     empty: "No applications yet", first: "Add an application and record what you plan to do next.",
     dueDate: "Next action due", overdue: "Overdue", today: "Today",
+    upcoming: "Upcoming", closedApplications: "Closed applications", agenda: "Application tasks",
+    applicationDetails: "Application details", editApplication: "Edit application", openVacancy: "Open vacancy",
     history: "Application history", documents: "Documents", noHistory: "No changes recorded yet.",
+    sentDocuments: "Sent documents",
     resume: "Résumé", letter: "Cover letter", sent: "Sent version",
     noDeadline: "No due date", noAction: "No next action",
     noJobs: "Add a vacancy in Vacancies to start tracking your applications.",
@@ -127,7 +133,7 @@ async function showProfile(ctx, text) {
 
 function localDay(now) {
   const pad = n => String(n).padStart(2, "0");
-  return [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join("-");
+  return [String(now.getFullYear()).padStart(4, "0"), pad(now.getMonth() + 1), pad(now.getDate())].join("-");
 }
 
 export function deadlineStatus(date, status, now = new Date()) {
@@ -135,6 +141,22 @@ export function deadlineStatus(date, status, now = new Date()) {
   const day = localDay(now);
   if (date < day) return "overdue";
   return date === day ? "today" : null;
+}
+
+export function groupApplications(applications, deadlines, now = new Date()) {
+  const groups = new Map(["overdue", "today", "upcoming", "noDeadline", "closedApplications"]
+    .map(key => [key, []]));
+  const dateOf = item => deadlines.get(item.vacancyId);
+  for (const item of applications) {
+    const due = dateOf(item);
+    const key = item.status === "closed" ? "closedApplications"
+      : deadlineStatus(due, item.status, now) ?? (due ? "upcoming" : "noDeadline");
+    groups.get(key).push(item);
+  }
+  for (const key of ["overdue", "today", "upcoming"]) {
+    groups.get(key).sort((a, b) => dateOf(a).localeCompare(dateOf(b)));
+  }
+  return [...groups].filter(([, items]) => items.length);
 }
 
 export function applicationHistory(events, sentVersions) {
@@ -152,6 +174,56 @@ export function applicationHistory(events, sentVersions) {
 }
 
 let deadlineTimer;
+let updateAgenda;
+
+export function stopApplicationAgenda() {
+  clearTimeout(deadlineTimer);
+  deadlineTimer = undefined;
+  updateAgenda = undefined;
+}
+
+export function refreshApplicationAgenda() {
+  updateAgenda?.();
+}
+
+function agendaDate(date, status, now, formatters, text) {
+  const isCurrentYear = date.startsWith(localDay(now).slice(0, 4) + "-");
+  const formatter = isCurrentYear ? formatters.short : formatters.full;
+  const time = element("time", formatter.format(new Date(date + "T12:00:00Z")), "application-date");
+  time.dateTime = date;
+  const marker = deadlineStatus(date, status, now);
+  if (marker) {
+    time.dataset.deadlineStatus = marker;
+    time.setAttribute("aria-label", `${text[marker]}, ${time.textContent}`);
+  }
+  return time;
+}
+
+function historyList(entries, item, ctx, text) {
+  const log = element("details", null, "application-history");
+  log.append(element("summary", text.history));
+  if (!entries.length) {
+    log.append(element("p", text.noHistory));
+    return log;
+  }
+  const list = element("ol");
+  for (const {time, event, version} of entries) {
+    const when = new Date(time * 1000).toLocaleString(ctx.lang);
+    if (version) {
+      const entry = element("li", when + " · ");
+      const label = text.sent + " #" + version.id + " · " + text[version.kind];
+      entry.append(ctx.openDocuments
+        ? action(label, () => ctx.openDocuments(item.vacancyId, version.id))
+        : element("span", label));
+      list.append(entry);
+    } else {
+      list.append(element("li", [when, text[event.status], event.nextAction || text.noAction,
+        event.dueDate ? text.dueDate + " " + event.dueDate : text.noDeadline].join(" · ")));
+    }
+  }
+  log.append(list);
+  return log;
+}
 
 async function showApplications(ctx, text) {
   const [applications, details, sentVersions] = await Promise.all([
@@ -161,24 +233,45 @@ async function showApplications(ctx, text) {
   const jobs = new Map(ctx.library.vacancies.map(job => [job.id, job]));
   const deadlines = new Map(details.deadlines.map(d => [d.vacancyId, d.dueDate]));
   const history = applicationHistory(details.events, sentVersions);
-  const badges = [];
   const tracked = new Set(applications.map(item => item.vacancyId));
   const available = ctx.library.vacancies.filter(job => !tracked.has(job.id));
-  const editor = element("section");
-  const list = element("section");
-  ctx.content.append(editor, list);
+  const records = applications.filter(item => jobs.has(item.vacancyId));
+  const view = ctx.applicationView ?? {id: null};
+  const editor = element("section", null, "application-editor");
+  editor.hidden = true;
+  const agenda = element("div", null, "application-agenda");
+  const list = element("section", null, "card application-schedule");
+  list.setAttribute("aria-label", text.agenda);
+  const inspector = element("section", null, "card application-inspector");
+  inspector.id = "application-inspector";
+  inspector.setAttribute("aria-label", text.applicationDetails);
+  agenda.append(list, inspector);
+  ctx.content.append(editor, agenda);
   let addButton;
+  let lastDay;
+  let inspectorDate;
+  let inspectorHeading;
+  const rows = new Map();
+  const formatOptions = {day: "numeric", month: "long", timeZone: "UTC"};
+  const formatters = {
+    short: new Intl.DateTimeFormat(ctx.lang, formatOptions),
+    full: new Intl.DateTimeFormat(ctx.lang, {...formatOptions, year: "numeric"}),
+  };
 
-  function openForm(existing) {
+  function openForm(existing, trigger) {
     editor.replaceChildren();
-    list.hidden = true;
+    editor.hidden = false;
+    agenda.hidden = true;
     if (addButton) addButton.hidden = true;
     function close() {
       editor.replaceChildren();
-      list.hidden = false;
+      editor.hidden = true;
+      agenda.hidden = false;
       if (addButton) addButton.hidden = false;
+      (trigger?.isConnected ? trigger : rows.get(view.id) ?? addButton)?.focus();
     }
     const form = element("form", null, "workspace-form");
+    editor.append(element("h2", existing ? text.editApplication : text.newApplication), form);
     const vacancy = field(form, text.vacancy, element("select"));
     for (const job of existing ? [jobs.get(existing.vacancyId)] : available) {
       vacancy.add(new Option(job.company ? job.title + " · " + job.company : job.title, String(job.id)));
@@ -196,84 +289,145 @@ async function showApplications(ctx, text) {
     due.max = "9999-12-31";
     due.value = deadlines.get(existing?.vacancyId) ?? "";
     submitControls(form, text, async () => {
+      const vacancyId = Number(vacancy.value);
       await ctx.invoke("save_tracked_application", {
         dueDate: due.value || null,
-        item: {vacancyId: Number(vacancy.value), status: status.value, nextAction: next.value},
+        item: {vacancyId, status: status.value, nextAction: next.value},
       });
       ctx.onTrackerChange?.();
       if (!ctx.isCurrent()) return;
+      view.id = vacancyId;
       ctx.notice(text.applicationSaved);
-      await renderWorkspace("applications", ctx);
+      await renderWorkspace("applications", {...ctx, applicationView: view, focusApplication: true});
     }, close);
-    editor.append(form);
     (existing ? status : vacancy).focus();
   }
 
   if (available.length) {
-    addButton = action(text.newApplication, () => openForm(null), "primary");
+    addButton = action(text.newApplication, () => openForm(null, addButton), "primary");
     ctx.toolbar.append(addButton);
   }
-  if (!applications.length) {
+  if (!records.length) {
     const empty = element("section", null, "empty");
     empty.append(element("h2", text.empty), element("p", available.length ? text.first : text.noJobs));
-    list.append(empty);
+    agenda.className = "";
+    agenda.replaceChildren(empty);
+    return;
   }
-  for (const item of applications) {
+
+  function renderInspector(item, now) {
     const job = jobs.get(item.vacancyId);
-    if (!job) continue;
-    const card = element("article", null, "card workspace-card");
-    if (job.company) card.append(element("p", job.company, "company"));
-    card.append(element("h3", job.title), element("span", text[item.status], "tag"));
-    if (item.nextAction) card.append(element("p", text.nextAction + " — " + item.nextAction));
-    const due = deadlines.get(item.vacancyId);
-    if (due) {
-      const when = element("p");
-      card.append(when);
-      badges.push({when, due, status: item.status});
-    }
-    const log = element("details");
-    log.append(element("summary", text.history));
-    const events = history.get(item.vacancyId) ?? [];
-    if (events.length) {
-      const entries = element("ol");
-      for (const {time, event, version} of events) {
-        const when = new Date(time * 1000).toLocaleString(ctx.lang);
-        if (version) {
-          const entry = element("li", when + " · ");
-          entry.append(action(text.sent + " #" + version.id + " · " + text[version.kind],
+    const heading = element("div", null, "application-inspector-heading");
+    const identity = element("div", null, "application-identity");
+    inspectorHeading = element("h2", job.title);
+    inspectorHeading.tabIndex = -1;
+    identity.append(inspectorHeading);
+    if (job.company) identity.append(element("p", job.company, "company"));
+    heading.append(identity, element("span", text[item.status], "application-status"));
+
+    const facts = element("dl", null, "application-facts");
+    const next = element("div", null, "application-next-action");
+    next.append(element("dt", text.nextAction), element("dd", item.nextAction || text.noAction));
+    const deadline = element("div");
+    inspectorDate = element("dd");
+    deadline.append(element("dt", text.dueDate), inspectorDate);
+    facts.append(next, deadline);
+
+    const entries = history.get(item.vacancyId) ?? [];
+    inspector.replaceChildren(heading, facts);
+    if (ctx.openDocuments) {
+      const recent = ["resume", "letter"].map(kind => entries.find(entry => entry.version?.kind === kind)?.version)
+        .filter(Boolean);
+      if (recent.length) {
+        const documents = element("section", null, "application-document-links");
+        documents.append(element("h3", text.sentDocuments));
+        for (const version of recent) {
+          documents.append(action(`${text[version.kind]} · #${version.id}`,
             () => ctx.openDocuments(item.vacancyId, version.id)));
-          entries.append(entry);
-        } else {
-          entries.append(element("li", [when, text[event.status], event.nextAction || text.noAction,
-            event.dueDate ? text.dueDate + " " + event.dueDate : text.noDeadline].join(" · ")));
         }
+        inspector.append(documents);
       }
-      log.append(entries);
-    } else {
-      log.append(element("p", text.noHistory));
     }
     const actions = element("div", null, "actions");
-    actions.append(action(text.edit, () => openForm(item)));
+    const edit = action(text.edit, () => openForm(item, edit), "primary");
+    actions.append(edit);
+    if (ctx.openVacancy) actions.append(action(text.openVacancy, () => ctx.openVacancy(item.vacancyId)));
     if (ctx.openDocuments) actions.append(action(text.documents, () => ctx.openDocuments(item.vacancyId)));
-    card.append(log, actions);
-    list.append(card);
+    inspector.append(actions, historyList(entries, item, ctx, text));
+    updateInspectorDate(item, now);
   }
-  function updateBadges() {
-    if (!ctx.isCurrent() || !list.isConnected || !badges.length) return;
-    const now = new Date();
-    for (const {when, due, status} of badges) {
-      const marker = deadlineStatus(due, status, now);
-      when.textContent = [text.dueDate, due, marker && text[marker]].filter(Boolean).join(" · ");
+
+  function updateInspectorDate(item, now) {
+    const due = deadlines.get(item.vacancyId);
+    inspectorDate.replaceChildren(due
+      ? agendaDate(due, item.status, now, formatters, text)
+      : element("span", text.noDeadline, "application-date"));
+  }
+
+  function renderSchedule(now) {
+    const focused = [...rows].find(([, button]) => button === document.activeElement)?.[0];
+    const groups = groupApplications(records, deadlines, now);
+    const selected = records.find(item => item.vacancyId === view.id) ?? groups[0][1][0];
+    view.id = selected.vacancyId;
+    rows.clear();
+    const sections = groups.map(([key, items]) => {
+      const section = element("section", null, "application-bucket");
+      section.dataset.bucket = key;
+      const choices = element("ul", null, "application-choices");
+      section.append(element("h2", text[key], "application-bucket-heading"), choices);
+      for (const item of items) {
+        const job = jobs.get(item.vacancyId);
+        const choice = action(null, () => {
+          if (view.id !== item.vacancyId) {
+            rows.get(view.id)?.setAttribute("aria-pressed", "false");
+            view.id = item.vacancyId;
+            choice.setAttribute("aria-pressed", "true");
+            renderInspector(item, new Date());
+          }
+          if (inspector.offsetLeft === list.offsetLeft) inspectorHeading.focus();
+        }, "application-choice");
+        choice.setAttribute("aria-controls", inspector.id);
+        choice.setAttribute("aria-pressed", String(item.vacancyId === view.id));
+        const summary = element("span", null, "application-choice-summary");
+        summary.append(element("strong", item.nextAction || text.noAction),
+          element("small", job.company ? `${job.title} · ${job.company}` : job.title));
+        choice.append(summary);
+        const due = deadlines.get(item.vacancyId);
+        if (due && item.status !== "closed") choice.append(agendaDate(due, item.status, now, formatters, text));
+        const entry = element("li");
+        entry.append(choice);
+        choices.append(entry);
+        rows.set(item.vacancyId, choice);
+      }
+      return section;
+    });
+    list.replaceChildren(...sections);
+    if (inspectorDate) updateInspectorDate(selected, now);
+    else renderInspector(selected, now);
+    if (focused != null || ctx.focusApplication && lastDay == null) {
+      rows.get(focused ?? view.id)?.focus({preventScroll: focused != null});
     }
-    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    deadlineTimer = setTimeout(updateBadges, tomorrow - now);
   }
-  updateBadges();
+
+  updateAgenda = () => {
+    if (!ctx.isCurrent() || !agenda.isConnected) return;
+    const now = new Date();
+    const day = localDay(now);
+    if (day !== lastDay) {
+      renderSchedule(now);
+      lastDay = day;
+    }
+    const tomorrow = new Date(now);
+    tomorrow.setHours(24, 0, 0, 0);
+    clearTimeout(deadlineTimer);
+    deadlineTimer = setTimeout(updateAgenda, tomorrow - now);
+  };
+  refreshApplicationAgenda();
 }
 
 export async function renderWorkspace(page, ctx) {
   if (!ctx.isCurrent()) return;
-  clearTimeout(deadlineTimer);
+  stopApplicationAgenda();
   const text = labels[ctx.lang] ?? labels.ru;
   ctx.toolbar.replaceChildren(element("h1", text[page]));
   ctx.content.replaceChildren();

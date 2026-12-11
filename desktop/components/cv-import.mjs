@@ -155,17 +155,22 @@ function field(parent, key, value, tr, links = [], compact = false) {
   return {name, input, read};
 }
 
-function record(parent, item, keys, title, required, tr, allLinks = {}) {
+function record(parent, item, keys, title, required, tr, {links = {}, expanded = false, projectSelected} = {}) {
   const container = node("article", null, "cv-import-record");
   const {control, checkbox} = choice(title);
   const details = node("details");
+  details.open = expanded;
   details.append(node("summary", tr("Просмотреть и исправить", "Review and edit")));
-  const inputs = keys.map(key => field(details, key, item[key === "languageLevel" ? "level" : key], tr, allLinks[key]));
+  const inputs = keys.map(key => field(details, key, item[key === "languageLevel" ? "level" : key], tr, links[key]));
   for (const binding of inputs) binding.input.required = required.includes(binding.name);
+  const project = inputs.find(({name}) => name === "projectKey")?.input;
+  const workplace = inputs.find(({name}) => name === "workplaceKey")?.input;
+  const syncLink = project && workplace ? () => { workplace.disabled = projectSelected(project.value); } : undefined;
+  if (syncLink) project.onchange = syncLink;
   container.append(control, details);
   parent.append(container);
   return {
-    checkbox, read() {
+    checkbox, syncLink, read() {
       if (!checkbox.checked) return null;
       const itemValues = {};
       for (const {name, input, read} of inputs) {
@@ -184,14 +189,18 @@ function record(parent, item, keys, title, required, tr, allLinks = {}) {
   };
 }
 
-function preview(parent, draft, tr, onSelectionChange) {
+export function buildImportReview(parent, draft, tr, onSelectionChange, expandSingle = false) {
   const profile = draft.profile ?? {};
   const settings = Object.keys(profile).some(key => Array.isArray(profile[key]) ? profile[key].length : profile[key] != null && profile[key] !== "");
   const links = {workplaceKey:draft.workplaces ?? [], projectKey:draft.projects ?? []};
   const checks = [];
+  const linkedRecords = [];
+  const projects = new Map();
+  const syncLinks = () => { for (const syncLink of linkedRecords) syncLink(); };
   const bind = reader => {
     checks.push(reader.checkbox);
-    reader.checkbox.onchange = onSelectionChange;
+    if (reader.syncLink) linkedRecords.push(reader.syncLink);
+    reader.checkbox.onchange = () => { syncLinks(); onSelectionChange(); };
     return reader;
   };
   const basic = [];
@@ -222,13 +231,22 @@ function preview(parent, draft, tr, onSelectionChange) {
     }
   }
   const entries = [];
+  const expand = expandSingle && sections.reduce((count, [key]) => count + (draft[key]?.length ?? 0), 0) === 1;
   for (const [key, ru, en, keys] of sections) {
     const items = draft[key] ?? [];
     if (!items.length) continue;
     const section = group(parent, tr(ru, en));
     const required = key === "workplaces" ? ["title", "company"] : ["title"];
-    entries.push([key, items.map(item => bind(record(section, item, keys, recordName(item), required, tr, links)))]);
+    const records = items.map(item => {
+      const entry = bind(record(section, item, keys, recordName(item), required, tr, {
+        links, expanded:expand, projectSelected: key => Boolean(projects.get(key)?.checked),
+      }));
+      if (key === "projects") projects.set(item.key, entry.checkbox);
+      return entry;
+    });
+    entries.push([key, records]);
   }
+  syncLinks();
 
   return {
     hasSelection: () => checks.some(check => check.checked),
@@ -248,10 +266,9 @@ function preview(parent, draft, tr, onSelectionChange) {
         }
       }
       const workplaces = new Set(result.workplaces.map(({key}) => String(key)));
-      const projects = new Set(result.projects.map(({key}) => String(key)));
       for (const item of [...result.projects, ...result.achievements, ...result.cases]) {
-        if (!workplaces.has(item.workplaceKey)) delete item.workplaceKey;
-        if (!projects.has(item.projectKey)) delete item.projectKey;
+        if (!projects.get(item.projectKey)?.checked) delete item.projectKey;
+        if (item.projectKey || !workplaces.has(item.workplaceKey)) delete item.workplaceKey;
       }
       return result;
     },
@@ -282,6 +299,7 @@ export function openCvImport({lang, invoke, aiPreferences, afterImport, notice})
   };
   const dialog = node("dialog");
   dialog.id = "cv-import-dialog";
+  dialog.className = "import-review-dialog";
   dialog.setAttribute("aria-labelledby", "cv-import-heading");
   const heading = node("h2", t.heading);
   heading.id = "cv-import-heading";
@@ -394,7 +412,7 @@ export function openCvImport({lang, invoke, aiPreferences, afterImport, notice})
     try {
       const draft = await invoke("ai_parse_cv", {...provider, text});
       if (!dialog.open || current !== revision) return;
-      proposal = preview(review, draft, tr, sync);
+      proposal = buildImportReview(review, draft, tr, sync);
       if (!proposal.hasSelection()) {
         clearReview();
         errors.textContent = t.empty;

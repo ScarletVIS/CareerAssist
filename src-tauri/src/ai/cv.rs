@@ -1,4 +1,7 @@
-use super::{MAX_DRAFT, Provider, generate_with_output_limit};
+use super::{
+    IMPORT_OUTPUT_TOKENS, MAX_DRAFT, Provider, experience::DRAFT_FIELDS,
+    generate_with_output_limit, unwrapped_json,
+};
 use crate::store::cv_import::Draft;
 use tauri::AppHandle;
 
@@ -6,7 +9,6 @@ const INVALID_RESULT: &str =
     "Модель вернула некорректный черновик CV. / The model returned an invalid CV draft.";
 const EMPTY_RESULT: &str =
     "В тексте не найдено данных для импорта. / No importable facts were found in the text.";
-const CV_OUTPUT_TOKENS: u32 = 8192;
 
 fn extraction_prompt(text: &str) -> Result<String, String> {
     let text = text.trim();
@@ -28,12 +30,7 @@ Return exactly one valid JSON object with only these top-level fields. Omit empt
   - education: objects with institution (required), degree, specialty, startDate and endDate (YYYY-MM-DD only when the full date is known). Retain an explicitly stated partial study period in specialty if it would otherwise be lost.
   - languages: objects with code (lowercase ISO 639-1, one entry per language), level (a1, a2, b1, b2, c1, c2, native or an empty string if unknown), and certificate (as stated).
   - positions: explicitly desired roles, as objects with title (required) and level (intern, junior, middle, senior, lead or principal, or omit).
-- workplaces: objects with key (a unique short string such as w1), title (the role), company (the named employer), description (responsibilities and relevant context), startMonth, endMonth, ongoing, employment (fullTime, partTime, contract, freelance or internship), workFormat (remote, office or hybrid) and skills (array of names). key, title and company are required. Where a role has no named employer, omit the workplace and keep any explicitly named projects, achievements or cases.
-- projects: objects with key (a unique short string such as p1), title, description, role, workplaceKey, startMonth, endMonth, ongoing, teamSize (positive integer), and skills (array of names). key and title are required.
-- achievements: objects with title (required), description, workplaceKey, projectKey and skills (array of names). Use this for distinct stated achievements, awards and professional certifications outside formal education.
-- cases: objects with title (required), problem, action, result, mistake, lesson, workplaceKey, projectKey and skills (array of names). Use this for explicit examples of work with a concrete action or outcome. Keep the stated numbers and outcomes. Do not manufacture a case from a general responsibility, or a second entry for a standalone achievement.
-
-Use YYYY-MM for startMonth and endMonth only when both the year and month are known. Preserve year-only dates as text in the description. Set ongoing to true only for explicitly ongoing roles or projects, and omit endMonth in that case. Link entries only when the CV supports the relationship, and only via keys present in the matching arrays. When both link keys are present for an entry, its project must belong to that workplace. IDs are local to this output; do not emit numeric IDs or database fields.
+{DRAFT_FIELDS}
 
 CV JSON string:
 {source}"#
@@ -41,19 +38,7 @@ CV JSON string:
 }
 
 fn parse_draft(answer: &str) -> Result<Draft, String> {
-    let answer = answer.trim();
-    let json = if let Some(block) = answer
-        .strip_prefix("```")
-        .and_then(|text| text.strip_suffix("```"))
-    {
-        let (label, body) = block.split_once('\n').ok_or(INVALID_RESULT)?;
-        if !label.trim().is_empty() && !label.trim().eq_ignore_ascii_case("json") {
-            return Err(INVALID_RESULT.into());
-        }
-        body.trim()
-    } else {
-        answer
-    };
+    let json = unwrapped_json(answer).ok_or(INVALID_RESULT)?;
     let draft: Draft = serde_json::from_str(json).map_err(|_| INVALID_RESULT)?;
     if draft.is_empty() {
         return Err(EMPTY_RESULT.into());
@@ -72,7 +57,7 @@ pub(crate) async fn ai_parse_cv(
 ) -> Result<Draft, String> {
     let prompt = extraction_prompt(&text)?;
     let answer =
-        generate_with_output_limit(&app, provider, prompt, model, api_key, CV_OUTPUT_TOKENS)
+        generate_with_output_limit(&app, provider, prompt, model, api_key, IMPORT_OUTPUT_TOKENS)
             .await?;
     parse_draft(&answer)
 }

@@ -81,7 +81,7 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        11
+        12
     );
 }
 

@@ -2,6 +2,7 @@ mod feed;
 mod network;
 
 pub(crate) use crate::store::intake::Draft as Listing;
+pub(crate) use feed::job_postings;
 pub(crate) use network::{get, response_bytes};
 use reqwest::Url;
 use serde::Deserialize;

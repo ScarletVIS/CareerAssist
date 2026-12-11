@@ -42,6 +42,28 @@ fn public_link_search_filters_and_text_are_bound_to_api() {
 }
 
 #[test]
+fn scheduled_search_always_checks_the_newest_page_and_requires_valid_contact() {
+    let input =
+        "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=1&area=2&page=4&order_by=salary_desc";
+    let saved = scheduled_query(input, 5).unwrap();
+    assert_eq!(
+        saved.endpoint.query(),
+        Some("text=C%2B%2B&area=1&area=2&per_page=5&order_by=publication_time")
+    );
+    assert_eq!(
+        endpoint(input, 5).unwrap().endpoint.query(),
+        Some("text=C%2B%2B&area=1&area=2&page=4&order_by=salary_desc&per_page=5")
+    );
+    assert!(validate_scheduled_search(input, "dev@example.test", "", 5).is_ok());
+    assert!(validate_scheduled_search(input, "", "", 5).is_err());
+    assert!(validate_scheduled_search(input, "dev@example.test", "bad token", 5).is_err());
+    assert!(
+        validate_scheduled_search("https://hh.ru/vacancy/56", "dev@example.test", "sample", 5)
+            .is_err()
+    );
+}
+
+#[test]
 fn request_identifies_app_and_keeps_optional_token_in_authorization_header() {
     let query = endpoint("Rust", 1).unwrap();
     let req = request(&query, "dev@example.com", "sample")

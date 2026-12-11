@@ -1,0 +1,173 @@
+import {text} from "../i18n.mjs";
+import {formatWorkArrangement} from "./fit.mjs";
+import {vacancyCards, vacancyList, vacancySkillKey, vacancySource} from "./vacancy-cards.mjs";
+
+function node(tag, copy, className) {
+  const element = document.createElement(tag);
+  if (copy != null) element.textContent = copy;
+  if (className) element.className = className;
+  return element;
+}
+
+function field(label, input) {
+  const wrapper = node("label", label);
+  wrapper.append(input);
+  return wrapper;
+}
+
+function button(label, action, className) {
+  const control = node("button", label, className);
+  control.type = "button";
+  control.onclick = action;
+  return control;
+}
+
+function indexedVacancy(item, lang) {
+  const source = vacancySource(item, lang);
+  return {
+    item, source,
+    format: formatWorkArrangement(item.workFormat, lang) ? item.workFormat : "",
+    skills: new Set(item.skills.map(vacancySkillKey)),
+    searchable: vacancySkillKey([item.title, item.company, item.location, ...item.skills].join(" ")),
+  };
+}
+
+export function createVacancyCollection({lang, layout, filters, open, onLayoutChange}) {
+  const t = key => text(lang, key);
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const collator = new Intl.Collator(lang);
+  const plural = new Intl.PluralRules(lang);
+  const element = node("div", null, "vacancy-browser");
+  const fields = node("div", null, "vacancy-filters");
+  fields.setAttribute("role", "group");
+  fields.setAttribute("aria-label", tr("Фильтры вакансий", "Vacancy filters"));
+  const search = node("input");
+  search.type = "search";
+  search.placeholder = tr("Должность, компания, навык", "Title, company, or skill");
+  search.value = filters.query;
+  search.oninput = () => {
+    filters.query = search.value;
+    render();
+  };
+  fields.append(field(tr("Поиск", "Search"), search));
+
+  const selects = [
+    ["source", t("vacancySource"), tr("Все источники", "All sources")],
+    ["format", tr("Формат работы", "Work format"), tr("Любой формат", "Any format")],
+    ["skill", tr("Навык", "Skill"), tr("Любой навык", "Any skill")],
+  ].map(([key, label, defaultLabel]) => {
+    const input = node("select");
+    input.onchange = () => {
+      filters[key] = input.value;
+      render();
+    };
+    fields.append(field(label, input));
+    return {key, defaultLabel, input};
+  });
+  const skillFilter = selects.find(({key}) => key === "skill").input;
+  const reset = button(tr("Сбросить фильтры", "Clear filters"), () => {
+    filters.query = search.value = "";
+    for (const {key, input} of selects) filters[key] = input.value = "";
+    search.focus();
+    render();
+  }, "vacancy-reset");
+  fields.append(reset);
+
+  const controls = node("div", null, "vacancy-view-controls");
+  const count = node("p", null, "vacancy-result-count");
+  count.setAttribute("role", "status");
+  const legend = node("span", null, "vacancy-match-legend");
+  const check = node("span", "✓");
+  check.setAttribute("aria-hidden", "true");
+  legend.append(check, node("span", tr("Есть в профиле или опыте", "In profile or experience")));
+  const switcher = node("div", null, "vacancy-view-switch");
+  switcher.setAttribute("role", "group");
+  switcher.setAttribute("aria-label", tr("Вид вакансий", "Vacancy view"));
+  const modes = [
+    ["list", tr("Список", "List"), vacancyList],
+    ["cards", tr("Карточки", "Cards"), vacancyCards],
+  ].map(([name, label, build]) => {
+    const control = button(label, () => {
+      if (layout === name) return;
+      layout = name;
+      onLayoutChange(name);
+      render();
+    });
+    switcher.append(control);
+    return {name, build, control};
+  });
+  controls.append(count, legend, switcher);
+  const results = node("div");
+  const tools = node("div", null, "vacancy-browser-tools");
+  tools.hidden = true;
+  tools.append(fields, controls);
+  element.append(tools, results);
+  let vacancies = [];
+
+  function onSkill(name) {
+    const value = vacancySkillKey(name);
+    filters.skill = filters.skill === value ? "" : value;
+    skillFilter.value = filters.skill;
+    render();
+    skillFilter.focus();
+  }
+
+  function formatCount(amount) {
+    const word = lang === "en" ? (amount === 1 ? "vacancy" : "vacancies")
+      : {one: "вакансия", few: "вакансии", many: "вакансий", other: "вакансии"}[plural.select(amount)];
+    return `${amount} ${word}`;
+  }
+
+  function render(focusId) {
+    const query = vacancySkillKey(filters.query).split(" ").filter(Boolean);
+    const filtered = vacancies.filter(row =>
+      (!filters.source || row.source.key === filters.source) &&
+      (!filters.format || row.format === filters.format) &&
+      (!filters.skill || row.skills.has(filters.skill)) &&
+      query.every(term => row.searchable.includes(term)));
+    const total = vacancies.length;
+    const countText = filtered.length === total ? formatCount(total)
+      : tr(`${filtered.length} из ${total} ${plural.select(total) === "one" ? "вакансии" : "вакансий"}`,
+        `${filtered.length} of ${formatCount(total)}`);
+    if (count.textContent !== countText) count.textContent = countText;
+    legend.hidden = !filtered.some(({item}) => item.matchedSkills?.length);
+    reset.disabled = !Object.values(filters).some(Boolean);
+    for (const mode of modes) mode.control.setAttribute("aria-pressed", String(mode.name === layout));
+    tools.hidden = !vacancies.length;
+
+    if (!filtered.length) {
+      const empty = node("section", null, "empty");
+      empty.append(node("h2", vacancies.length ? tr("Вакансии не найдены", "No matching vacancies") : t("firstJob")),
+        node("p", vacancies.length ? tr("Измените запрос или сбросьте фильтры.", "Change your search or clear the filters.") : t("firstJobHelp")));
+      results.replaceChildren(empty);
+      return;
+    }
+    const mode = modes.find(mode => mode.name === layout);
+    results.replaceChildren(mode.build(filtered.map(row => row.item), {lang, open, onSkill, selectedSkill: filters.skill}));
+    if (focusId) document.getElementById(focusId)?.focus();
+  }
+
+  function update(items, returnFocusId) {
+    const focusId = returnFocusId == null ? document.activeElement?.id : `vacancy-open-${returnFocusId}`;
+    vacancies = items.map(item => indexedVacancy(item, lang));
+    const sources = new Map();
+    const formats = new Map();
+    const skills = new Map();
+    for (const {item, source, format} of vacancies) {
+      sources.set(source.key, source.label);
+      if (format) formats.set(format, formatWorkArrangement(format, lang));
+      for (const name of item.skills) skills.set(vacancySkillKey(name), name);
+    }
+    const choices = {source: sources, format: formats, skill: skills};
+    for (const {key, defaultLabel, input} of selects) {
+      const list = choices[key];
+      if (vacancies.length && !list.has(filters[key])) filters[key] = "";
+      const options = [...list].sort(([, left], [, right]) => collator.compare(left, right));
+      input.replaceChildren(new Option(defaultLabel, ""), ...options.map(([value, label]) => new Option(label, value)));
+      input.value = filters[key];
+    }
+    render(/^vacancy-(open|skill)-/.test(focusId) ? focusId : null);
+  }
+
+  return {element, update};
+}

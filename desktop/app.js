@@ -5,11 +5,13 @@ import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
-import {vacancyCards, vacancyDetail} from "./components/vacancy-cards.mjs";
-import {createVacancyAnalysis} from "./components/vacancy-analysis.mjs";
-import {renderWorkspace} from "./components/workspace.mjs";
+import {vacancyDetail} from "./components/vacancy-cards.mjs";
+import {createVacancyCollection} from "./components/vacancy-collection.mjs";
+import {createVacancyAnalysis, vacancyAnalysisOptions} from "./components/vacancy-analysis.mjs";
+import {refreshApplicationAgenda, renderWorkspace, stopApplicationAgenda} from "./components/workspace.mjs";
 import {openImport} from "./components/import.mjs";
 import {openCvImport} from "./components/cv-import.mjs";
+import {openExperienceAi} from "./components/experience-ai.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
 import {bindUpdateDialog} from "./components/updates.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
@@ -32,8 +34,12 @@ const editor = byId("editor");
 const form = byId("form");
 const vacancyFields = byId("vacancy-fields");
 let library = {vacancies: [], cases: [], skills: []};
+const vacancyFilters = {query: "", source: "", format: "", skill: ""};
+const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
+const applicationView = {id: null};
+let reloadVacancyCollection;
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
-let documentsFromVacancy = false;
+let documentsOrigin = "vacancies", vacancyOrigin = "vacancies";
 let editKind, editId, readDetails, saving = false;
 const picker = createSkillPicker({
   input: byId("skill"),
@@ -95,15 +101,25 @@ async function refreshReminders() {
   }
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refreshReminders();
+  if (!document.hidden) {
+    refreshReminders();
+    refreshApplicationAgenda();
+  }
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
 function navigate(next, id = null, versionId = null) {
   const returnFocusId = next === "vacancies" && page === "vacancy" ? activeId : null;
-  if (next === "documents" && page !== "documents") documentsFromVacancy = page === "vacancy";
+  if (next === "documents" && page !== "documents") {
+    documentsOrigin = ["applications", "vacancy"].includes(page) ? page : "vacancies";
+  }
+  if (next === "vacancy" && !["vacancy", "report", "chat", "documents"].includes(page)) {
+    vacancyOrigin = page === "applications" ? "applications" : "vacancies";
+  }
   page = next;
   activeId = id;
   activeVersion = versionId;
+  reloadVacancyCollection = undefined;
+  stopApplicationAgenda();
   const current = ++generation;
   message("error", "");
   const content = byId("content");
@@ -111,8 +127,11 @@ function navigate(next, id = null, versionId = null) {
   content.className = "";
   content.replaceChildren();
   byId("toolbar").replaceChildren();
+  let owner = page;
+  if (["vacancy", "report", "chat"].includes(page)) owner = vacancyOrigin;
+  if (["catalog", "intake", "telegram-channels"].includes(page)) owner = "vacancies";
+  if (page === "documents") owner = id == null ? "profile" : documentsOrigin === "vacancy" ? vacancyOrigin : documentsOrigin;
   for (const [tab, target] of Object.entries(pages)) {
-    const owner = page === "documents" && id == null ? "profile" : (["vacancy","report","documents","chat","catalog","intake","telegram-channels","telegram-inbox"].includes(page) ? "vacancies" : page);
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
     else byId(tab).removeAttribute("aria-current");
@@ -121,6 +140,10 @@ function navigate(next, id = null, versionId = null) {
   const isCurrent = () => generation === current;
   const context = {invoke, lang, library, content, toolbar: byId("toolbar"),
     isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
+  const withLibrary = async render => {
+    await initialLibrary.catch(() => {});
+    if (isCurrent()) return render({...context, library});
+  };
   const backToVacancy = () => navigate("vacancy", id);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
   const openCv = () => openCvImport({
@@ -132,42 +155,58 @@ function navigate(next, id = null, versionId = null) {
       } catch (error) { showError(error); }
     },
   });
+  const openAiExperience = () => openExperienceAi({
+    lang, invoke, notice, aiPreferences: settings.aiPreferences,
+    async afterSave(draft) {
+      try {
+        await refresh();
+        if (isCurrent()) {
+          const tab = ["workplaces", "projects", "cases", "achievements"].find(key => draft[key].length);
+          const currentTab = id ?? "cases";
+          navigate("experience", next === "experience" && draft[currentTab]?.length ? currentTab : tab);
+        }
+      } catch (error) { showError(error); }
+    },
+  });
   if (page === "intake") {
     renderIntake({...context, refresh});
   } else if (page === "telegram-channels") {
-    renderTelegramChannels({...context, openInbox: channel => navigate("telegram-inbox", channel)}).catch(showError);
-  } else if (page === "telegram-inbox") {
-    renderIntake({...context, inboxChannel: id, refresh, back: () => navigate("telegram-channels")});
+    renderTelegramChannels({...context, settings, refresh: refreshTelegramVacancies,
+      openSettings: () => navigate("settings")}).catch(showError);
   } else if (page === "catalog") {
     renderCatalog({...context, afterBatchImport: refresh, afterImport: async result => {
       await refresh();
       if (isCurrent()) { navigate("vacancy",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
     }}).catch(showError);
   } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage});
-  else if (page === "vacancy") showVacancy(context, id).catch(showError);
+  else if (page === "vacancy") showVacancy({...context, back: () => navigate(vacancyOrigin),
+    backLabel: t(vacancyOrigin === "applications" ? "backToApplications" : "backToJobs")}, id).catch(showError);
   else if (page === "chat") renderChat({...context, id, back: backToVacancy, backLabel: t("backToVacancy")}).catch(showError);
   else if (page === "report") showReport(id, current);
   else if (page === "documents") {
-    const fromVacancy = id != null && documentsFromVacancy;
+    const origin = id == null ? "profile" : documentsOrigin;
     renderDocuments(id, {...context, openVersionId: versionId,
-      backLabel: fromVacancy ? t("backToVacancy") : null,
-      back: fromVacancy ? backToVacancy : () => navigate(id == null ? "profile" : "vacancies")})
+      backLabel: origin === "vacancy" ? t("backToVacancy") : origin === "applications" ? t("backToApplications") : null,
+      back: origin === "vacancy" ? backToVacancy : () => navigate(origin)})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
-    const isCurrent = () => generation === current;
-    renderWorkspace(page, {invoke, content: byId("content"), toolbar: byId("toolbar"), library, lang, notice, isCurrent, refresh, onTrackerChange: refreshReminders, openDocuments: (id, version) => navigate("documents", id, version)})
+    withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, onTrackerChange: refreshReminders,
+      openVacancy: id => navigate("vacancy", id), openDocuments: (id, version) => navigate("documents", id, version)}))
       .then(canImport => {
         if (!isCurrent() || next !== "profile") return;
         const actions = node("div", null, "actions");
-        if (canImport) actions.append(button(t("importCv"), () => { if (canImport()) openCv(); }));
+        if (canImport) actions.append(
+          button(t("addExperienceAi"), () => { if (canImport()) openAiExperience(); }),
+          button(t("importCv"), () => { if (canImport()) openCv(); }),
+        );
         actions.append(button(t("generalResume"), () => navigate("documents")));
         context.toolbar.append(actions);
       })
       .catch(showError);
   } else if (page === "experience") {
-    renderExperience({...context, tab: id ?? "workplaces", openTab: tab => navigate("experience", tab),
+    withLibrary(view => renderExperience({...view, tab: id ?? "cases", openTab: tab => navigate("experience", tab), caseView: experienceCaseView,
       editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
-      openProfile: () => navigate("profile"), refresh, notice})
+      openProfile: () => navigate("profile"), openAiExperience, refresh, notice}))
       .then(() => { if (isCurrent()) context.toolbar.append(button(t("importCv"), openCv)); })
       .catch(showError);
   } else showCollection({...context, returnFocusId}).catch(showError);
@@ -181,7 +220,7 @@ async function importCollection(kind) {
   } catch (error) { message("error", String(error)); }
 }
 
-async function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
+function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
   const controls = node("div", null, "actions");
   controls.append(
     button(t("intake"), () => navigate("intake")),
@@ -191,27 +230,50 @@ async function showCollection({content, toolbar, isCurrent, lang, returnFocusId}
     button(t("addJob"), () => edit("vacancies"), "primary")
   );
   toolbar.append(node("h1", t("vacancies")), controls);
-  const actions = {lang, open: id => navigate("vacancy", id)};
-  let vacancies;
+  const collection = createVacancyCollection({lang, layout: settings.vacancyLayout, filters: vacancyFilters,
+    open: id => navigate("vacancy", id), onLayoutChange: layout => settings.setVacancyLayout(layout)});
+  content.append(collection.element);
+  let request = 0;
+  let loaded = false;
+  reloadVacancyCollection = async focusId => {
+    const serial = ++request;
+    try {
+      const vacancies = await invoke("vacancy_cards");
+      if (!isCurrent() || serial !== request) return;
+      collection.update(vacancies, focusId);
+      loaded = true;
+    } catch (error) {
+      if (!isCurrent() || serial !== request) return;
+      if (!loaded && library.vacancies.length && !vacancyFilters.source && !vacancyFilters.format) {
+        collection.update(library.vacancies, focusId);
+      }
+      throw error;
+    }
+  };
+  return reloadVacancyCollection(returnFocusId);
+}
+async function refreshTelegramVacancies() {
+  await refresh();
+  if (page === "vacancies") await reloadVacancyCollection?.();
+}
+let syncingTelegram = false;
+async function syncTelegramChannels() {
+  if (syncingTelegram) return;
+  syncingTelegram = true;
   try {
-    vacancies = await invoke("vacancy_cards");
+    const options = vacancyAnalysisOptions(settings.aiPreferences);
+    const imported = await invoke("sync_telegram_channels", {options, language: lang,
+      analysisChannelIds: settings.telegramAnalysisChannels});
+    if (imported) await refreshTelegramVacancies();
   } catch (error) {
-    if (isCurrent() && library.vacancies.length) content.append(vacancyCards(library.vacancies, actions));
-    throw error;
+    console.error(error);
+  } finally {
+    syncingTelegram = false;
   }
-  if (!isCurrent()) return;
-  if (!vacancies.length) {
-    const empty = node("section", null, "empty");
-    empty.append(node("h2", t("firstJob")), node("p", t("firstJobHelp")));
-    content.append(empty);
-    return;
-  }
-  content.append(vacancyCards(vacancies, actions));
-  if (returnFocusId !== null) byId(`vacancy-title-${returnFocusId}`)?.firstElementChild?.focus();
 }
 async function showVacancy(context, id) {
-  const {content, toolbar, lang, isCurrent, back} = context;
-  toolbar.append(button(t("backToJobs"), back));
+  const {content, toolbar, lang, isCurrent, back, backLabel} = context;
+  toolbar.append(button(backLabel, back));
   const [[item], sources, analysis] = await Promise.all([
     invoke("vacancy_cards", {id}),
     invoke("vacancy_sources", {id}),
@@ -301,7 +363,8 @@ form.onsubmit = async e => {
   saving = true;
   submit.disabled = true;
   try {
-    await invoke(job ? "save_vacancy" : "save_case", {item, details: readDetails?.()});
+    const savedId = await invoke(job ? "save_vacancy" : "save_case", {item, details: readDetails?.()});
+    if (!job && page === "experience") experienceCaseView.id = experienceCaseView.reveal = savedId;
     editor.close();
     await refresh();
     navigate(page, activeId, activeVersion);
@@ -323,18 +386,22 @@ function changeLanguage(value) {
   navigate(page, activeId, activeVersion);
   byId("settings-language")?.focus();
 }
-refresh().then(() => {
+const initialLibrary = refresh();
+initialLibrary.then(() => {
   if (page === "vacancies") navigate("vacancies");
   return refreshReminders();
 }).catch(e => message("error", String(e)));
 updates.checkInBackground();
 setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
+syncTelegramChannels();
+setInterval(syncTelegramChannels, 30_000);
 
 bindBackupDialog({
   byId, invoke, notice, t,
   async afterRestore() {
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
     library = {vacancies: [], cases: [], skills: []};
+    experienceCaseView.id = experienceCaseView.reveal = applicationView.id = null;
     updateCounts();
     navigate("vacancies");
     try {

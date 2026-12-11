@@ -443,6 +443,17 @@ pub(crate) fn save_review(
     draft: &Draft,
     review: Review<'_>,
 ) -> Result<Imported> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let imported = save_review_in_transaction(&tx, draft, review)?;
+    tx.commit()?;
+    Ok(imported)
+}
+
+pub(super) fn save_review_in_transaction(
+    tx: &Transaction<'_>,
+    draft: &Draft,
+    review: Review<'_>,
+) -> Result<Imported> {
     let normalized = draft.normalized()?;
     if normalized.title.is_empty() {
         return Err("Введите название вакансии. / Enter a vacancy title.".into());
@@ -452,14 +463,12 @@ pub(crate) fn save_review(
     if !identity.has_source() {
         return Err("Нет исходного объявления. / Missing source posting.".into());
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(id) = find_duplicate_normalized(&tx, identity, &normalized)? {
-        remember_duplicate_link(&tx, id, identity)?;
+    if let Some(id) = find_duplicate_normalized(tx, identity, &normalized)? {
+        remember_duplicate_link(tx, id, identity)?;
         if identity != &normalized {
-            remember_duplicate_link(&tx, id, &normalized)?;
+            remember_duplicate_link(tx, id, &normalized)?;
         }
-        super::telegram_channels::resolve_import(&tx, identity, &normalized)?;
-        tx.commit()?;
+        super::telegram_channels::resolve_import(tx, identity, &normalized)?;
         return Ok(Imported { id, existing: true });
     }
     let job = Job {
@@ -468,16 +477,16 @@ pub(crate) fn save_review(
         company: draft.company.clone(),
         skills: draft.skills.clone(),
     };
-    let id = write_job(&tx, &job, true)?;
+    let id = write_job(tx, &job, true)?;
     if draft.metadata.is_some() || review.requirements.is_some() {
         fit::save_vacancy_details(
-            &tx,
+            tx,
             id,
             draft.metadata.as_ref().unwrap_or(&Metadata::default()),
             review.requirements,
         )?;
     }
-    super::telegram_channels::resolve_import(&tx, identity, &normalized)?;
+    super::telegram_channels::resolve_import(tx, identity, &normalized)?;
     Entry {
         vacancy_id: id,
         reviewed_description: (identity.description != normalized.description)
@@ -487,8 +496,7 @@ pub(crate) fn save_review(
         analysis: normalized_analysis(review.analysis)?.map(str::to_owned),
         telegram_aliases: Vec::new(),
     }
-    .insert(&tx)?;
-    tx.commit()?;
+    .insert(tx)?;
     Ok(Imported {
         id,
         existing: false,

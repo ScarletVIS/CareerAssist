@@ -146,7 +146,18 @@ pub(super) fn read(
             .take(limit)
             .collect());
     }
-    let doc = dom_query::Document::from(text);
+    job_postings(base, text, filter, limit).ok_or_else(|| {
+        "На странице нет ленты RSS/Atom или разметки JobPosting. Вставьте текст объявления. / No RSS/Atom feed or JobPosting markup found. Paste the vacancy text.".into()
+    })
+}
+
+pub(crate) fn job_postings(
+    base: &Url,
+    html: &str,
+    filter: &str,
+    limit: usize,
+) -> Option<Vec<Listing>> {
+    let doc = dom_query::Document::from(html);
     let scripts = doc.select("script[type='application/ld+json']");
     let mut result = Vec::new();
     let mut count = 0;
@@ -159,7 +170,7 @@ pub(super) fn read(
         }
     }
     if count == 0 {
-        return Err("На странице нет ленты RSS/Atom или разметки JobPosting. Вставьте текст объявления. / No RSS/Atom feed or JobPosting markup found. Paste the vacancy text.".into());
+        return None;
     }
     // A shared page URL cannot identify individual postings on a collection page.
     if count == 1
@@ -168,5 +179,5 @@ pub(super) fn read(
     {
         job.url = base.as_str().to_owned();
     }
-    Ok(result)
+    Some(result)
 }

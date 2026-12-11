@@ -25,6 +25,7 @@ pub(crate) struct Card {
     source: String,
     source_kind: SourceKind,
     score: Option<u32>,
+    matched_skills: Vec<String>,
     covered_skills: u32,
     required_skills: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,6 +147,7 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
                 conditions,
                 description: custom_description,
                 employment_type,
+                matched_skills,
                 covered_skills,
                 required_skills,
                 ..
@@ -174,6 +176,7 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
                 source: preview.domain,
                 source_kind: preview.kind,
                 score,
+                matched_skills,
                 covered_skills,
                 required_skills,
                 requirements: show_requirements.then_some(Requirements {
@@ -270,6 +273,7 @@ mod tests {
             [unspecified, id]
         );
         assert_eq!(cards[0].score, None);
+        assert!(cards[0].matched_skills.is_empty());
         assert_eq!(cards[0].employment_type, None);
         assert_eq!(cards[0].source_kind, SourceKind::Intake);
         assert_eq!(cards[0].source, "jobs.example");
@@ -282,6 +286,7 @@ mod tests {
             report["assessment"]["overall"]
         );
         assert_eq!((card.covered_skills, card.required_skills), (1, 2));
+        assert_eq!(card.matched_skills, ["Rust"]);
         assert_eq!(
             (card.location.as_str(), card.work_format.as_str()),
             ("Красноярск", "remote")
@@ -323,6 +328,64 @@ mod tests {
         assert_eq!(cards[0].source_kind, SourceKind::Catalog);
         assert_eq!(cards[0].source, "catalog.example.org");
         assert_eq!(cards[0].description, "Описание из каталога");
+    }
+
+    #[test]
+    fn matched_skill_names_follow_coverage_and_use_the_vacancy_spelling() {
+        let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+        let id = store::save_job(
+            &mut conn,
+            store::Job {
+                id: None,
+                title: "Infrastructure engineer".into(),
+                company: String::new(),
+                skills: ["Rust", "SQL", "PostgreSQL", "Docker", "Git", "Python"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            },
+        )
+        .unwrap();
+        let unknown = serde_json::to_value(&list(&mut conn, None).unwrap()[0]).unwrap();
+        assert_eq!(unknown["matchedSkills"], serde_json::json!([]));
+        assert_eq!(unknown["coveredSkills"], 0);
+
+        workspace::save_profile(
+            &mut conn,
+            workspace::Profile {
+                skills: vec!["rust".into(), "postgresql".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store::save_story(
+            &mut conn,
+            store::Story {
+                id: None,
+                title: "Schema migration".into(),
+                action: "Wrote a migration".into(),
+                result: "Deployed a new schema".into(),
+                skills: vec!["sql".into()],
+            },
+        )
+        .unwrap();
+        for entry in [
+            serde_json::json!({"kind":"workplace", "title":"Platform team", "company":"Example", "skills":["docker"]}),
+            serde_json::json!({"kind":"project", "title":"Archive service", "skills":["postgresql", "git"]}),
+            serde_json::json!({"kind":"achievement", "title":"Practice exercises", "skills":["python"]}),
+        ] {
+            store::experience::save(&mut conn, serde_json::from_value(entry).unwrap()).unwrap();
+        }
+
+        let card = serde_json::to_value(&list(&mut conn, Some(id)).unwrap()[0]).unwrap();
+        assert_eq!(
+            card["matchedSkills"],
+            serde_json::json!(["Docker", "Git", "PostgreSQL", "Rust", "SQL"])
+        );
+        assert_eq!(card["coveredSkills"], 5);
+        assert_eq!(card["requiredSkills"], 6);
+        let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
+        assert_eq!(report["coveredSkills"], card["coveredSkills"]);
+        assert_eq!(report["assessment"]["overall"], card["score"]);
     }
 
     #[test]

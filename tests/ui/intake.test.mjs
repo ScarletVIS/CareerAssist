@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {renderIntake} from "../../desktop/components/intake.mjs";
 import {renderTelegramChannels} from "../../desktop/components/telegram-channels.mjs";
+import {openSettings} from "../../desktop/components/settings.mjs";
 
 class Element {
   constructor(tag, text = "") {
@@ -20,6 +21,7 @@ class Element {
   replaceChildren(...elements) { this.children = []; this.append(...elements); }
   add(option) { if (!this.children.length) this.value = option.value; this.append(option); }
   setAttribute(key, value) { this[key] = value; }
+  removeAttribute(key) { delete this[key]; }
   closest(tag) { return this.tag === tag ? this : this.parentElement?.closest(tag); }
   focus() { this.focused = true; }
 }
@@ -47,10 +49,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences, inboxChannel) {
+function setup(respond, aiPreferences) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", aiPreferences, inboxChannel, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang: "en", aiPreferences, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -219,48 +221,26 @@ test("HeadHunter conditions are retained with an edited vacancy after confirmati
   }]);
 });
 
-test("Telegram inbox saves reviewed posts and dismisses the original links of other selected posts", async t => {
+test("adding a Telegram channel starts analysis immediately and shows progress on the channel", async t => {
   installDom(t);
-  const rows = [
-    {title: "Engineer", company: "", skills: [], description: "Build tools.", url: "https://t.me/example_jobs/14"},
-    {title: "Announcement", company: "", skills: [], description: "Community news.", url: "https://t.me/example_jobs/13"},
-  ];
-  const ui = setup(command => {
-    if (command === "telegram_inbox") return rows;
-    if (command === "save_intake") return {id: 4, existing: false};
-    assert.equal(command, "dismiss_telegram_posts");
-  }, undefined, "example_jobs");
-  await ui.submit();
-  const [vacancy, announcement] = ui.cards();
-  const checkbox = root => ui.find(el => el.type === "checkbox", root);
-  await ui.click("Clear selection");
-  checkbox(vacancy).checked = true;
-  ui.field("Vacancy title", vacancy).value = "Platform engineer";
-  await ui.click("Save selected");
-  checkbox(announcement).checked = true;
-  ui.field("Source link", announcement).value = "";
-  await ui.click("Dismiss selected");
-  assert.deepEqual(ui.calls, [
-    ["telegram_inbox", {channel:"example_jobs"}],
-    ["save_intake", {item: {...rows[0], title:"Platform engineer"}, original: rows[0]}],
-    ["dismiss_telegram_posts", {channel:"example_jobs", urls:[rows[1].url]}],
-  ]);
-  assert.equal(checkbox(announcement).disabled, true);
-});
-
-test("channel settings keep the in-flight draft locked and open the persisted review queue", async t => {
-  installDom(t);
-  t.mock.method(globalThis, "setTimeout", () => {});
+  let poll;
+  t.mock.method(globalThis, "setTimeout", callback => { poll = callback; });
   const content = new Element("section"), toolbar = new Element("div");
   const calls = [];
-  let rows = [], finish, opened;
+  const storage = new Map();
+  const settings = openSettings({getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)}, {dataset:{}});
+  let rows = [], finishSave, finishScan, refreshed = 0;
+  let scanStarted;
+  const scanning = new Promise(resolve => { scanStarted = resolve; });
   await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true,
-    back() {}, openInbox: channel => { opened = channel; },
+    back() {}, settings, aiPreferences: {provider:"codex"}, refresh: () => { refreshed++; },
     invoke: async (name, args) => {
       calls.push([name, args]);
       if (name === "telegram_channels") return rows;
-      assert.equal(name, "save_telegram_channel");
-      return new Promise(resolve => { finish = resolve; });
+      if (name === "save_telegram_channel") return new Promise(resolve => { finishSave = resolve; });
+      assert.equal(name, "scan_telegram_channel");
+      scanStarted();
+      return new Promise(resolve => { finishScan = resolve; });
     }});
   const find = (tag, label) => tree(content).find(element => element.tag === tag && element.textContent === label);
   const address = find("label", "Public channel").children[0];
@@ -269,17 +249,84 @@ test("channel settings keep the in-flight draft locked and open the persisted re
   address.value = "@Example_Jobs";
   interval.value = "20";
   filter.value = "Engineer";
+  find("label", "").children[0].checked = false;
   const saving = tree(content).find(element => element.tag === "form").onsubmit({preventDefault() {}});
   assert.equal(address.disabled, true);
   assert.equal(filter.disabled, true);
   assert.deepEqual(calls[1], ["save_telegram_channel", {input:"@Example_Jobs", intervalMinutes:20,
-    filter:"Engineer", enabled:true}]);
-  rows = [{channel:"example_jobs", intervalMinutes:20, filter:"Engineer", enabled:true, pending:1}];
-  finish(rows[0]);
+    filter:"Engineer", enabled:false}]);
+  const channel = {id:12, channel:"example_jobs", intervalMinutes:20, filter:"Engineer", enabled:false, pending:2};
+  rows = [{...channel, progress:{processed:0, total:null}}];
+  finishSave(rows[0]);
+  await scanning;
+  assert.deepEqual(settings.telegramAnalysisChannels, [12]);
+  assert.deepEqual(openSettings({getItem: key => storage.get(key)}, {dataset:{}}).telegramAnalysisChannels, [12]);
+  assert.deepEqual(calls[2], ["scan_telegram_channel", {channel:"example_jobs", options:{provider:"codex"}, language:"en"}]);
+  await poll();
+  assert.equal(find("progress", "").hidden, false);
+  assert.ok(find("p", "Loading posts…"));
+  rows = [{...channel, progress:{processed:1, total:2}}];
+  await poll();
+  assert.equal(find("progress", "").value, 1);
+  assert.equal(find("progress", "").max, 2);
+  assert.ok(find("p", "Posts processed · 1/2"));
+  assert.equal(find("button", "Check now").disabled, true);
+  rows = [{...channel, pending:0}];
+  finishScan({imported:1, skipped:1});
   await saving;
+  assert.equal(refreshed, 1);
   assert.equal(address.disabled, false);
-  find("button", "Review posts · 1").onclick();
-  assert.equal(opened, "example_jobs");
+  assert.equal(find("progress", "").hidden, true);
+  assert.ok(find("p", "Vacancies added · 1. Posts skipped · 1."));
+  assert.ok(!tree(content).some(element => element.textContent.includes("Review posts")));
+});
+
+test("a saved Telegram channel keeps posts waiting for a configured provider", async t => {
+  installDom(t);
+  t.mock.method(globalThis, "setTimeout", () => {});
+  const content = new Element("section"), toolbar = new Element("div");
+  const channel = {id:2, channel:"example_jobs", intervalMinutes:60, filter:"", enabled:true, pending:3};
+  const settings = openSettings({getItem: () => null, setItem() {}}, {dataset:{}});
+  let rows = [], settingsOpened = false;
+  await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true,
+    back() {}, settings, openSettings: () => { settingsOpened = true; },
+    invoke: async (name, args) => {
+      if (name === "telegram_channels") return rows;
+      if (name === "save_telegram_channel") return channel;
+      assert.equal(name, "scan_telegram_channel");
+      assert.deepEqual(args, {channel:"example_jobs", options:null, language:"en"});
+      rows = [channel];
+      return {added:3, imported:0, skipped:0};
+    }});
+  const find = (tag, label) => tree(content).find(el => el.tag === tag && el.textContent === label);
+  find("label", "Public channel").children[0].value = "@example_jobs";
+  await find("form", "").onsubmit({preventDefault() {}});
+  assert.ok(find("p", "Posts awaiting analysis · 3"));
+  assert.ok(find("p", "New posts · 3. Connect AI to analyze them."));
+  find("button", "Set up AI").onclick();
+  assert.equal(settingsOpened, true);
+});
+
+test("a legacy Telegram channel requires an explicit action to enable AI analysis", async t => {
+  installDom(t);
+  t.mock.method(globalThis, "setTimeout", () => {});
+  const content = new Element("section"), toolbar = new Element("div");
+  const channel = {id:2, channel:"example_jobs", intervalMinutes:60, filter:"", enabled:true, pending:3};
+  const settings = openSettings({getItem: () => null, setItem() {}}, {dataset:{}});
+  let scans = 0;
+  await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true, settings,
+    back() {}, aiPreferences: {provider:"codex"}, invoke: async (name, args) => {
+      if (name === "telegram_channels") return [channel];
+      assert.equal(name, "scan_telegram_channel");
+      assert.deepEqual(args, {channel:"example_jobs", options:{provider:"codex"}, language:"en"});
+      scans++;
+      return {imported:0, skipped:3};
+    }});
+  assert.equal(scans, 0);
+  assert.deepEqual(settings.telegramAnalysisChannels, []);
+  await tree(content).find(el => el.tag === "button" && el.textContent === "Check and enable AI analysis").onclick();
+  assert.equal(scans, 1);
+  assert.deepEqual(settings.telegramAnalysisChannels, [2]);
 });
 
 test("after mixed results a retry sends only the failed row, even after repeated clicks", async t => {
@@ -445,6 +492,129 @@ test("LinkedIn schedules persist settings and review queued vacancies before sto
   assert.ok(search);
   await ui.click("Confirm removal");
   assert.equal(search, undefined);
+});
+
+test("GeekJob and getmatch load direct results for review", async t => {
+  installDom(t);
+  const cases = [
+    {provider: "geekjob", label: "GeekJob", input: "", url: "https://geekjob.ru/vacancy/123"},
+    {provider: "getmatch", label: "getmatch", input: "https://getmatch.ru/vacancies/42", url: "https://getmatch.ru/vacancies/42"},
+  ];
+  for (const {provider, label, input, url} of cases) {
+    const job = {title: "Backend engineer", company: "Example", skills: [], description: "Work with Rust", url};
+    const ui = setup(command => {
+      if (command === "job_board_vacancies") return {rows: [job]};
+      assert.equal(command, "save_intake");
+      return {id: 11, existing: false};
+    });
+    ui.provider(provider);
+    const query = ui.field(`Keywords or ${label} URL`);
+    assert.equal(query.required, false);
+    query.value = input;
+    ui.field("Maximum results").value = "5";
+    await ui.submit();
+    assert.deepEqual(ui.calls, [["job_board_vacancies", {provider, input, limit: 5}]]);
+    assert.equal(ui.field("Source link").value, url);
+    await ui.click("Save selected");
+    assert.deepEqual(ui.calls.at(-1), ["save_intake", {item: job}]);
+  }
+});
+
+test("new source schedules use a provider-specific list and acknowledge original vacancy links", async t => {
+  installDom(t);
+  const job = {title: "Platform engineer", company: "Example", description: "Build services.", skills: [],
+    url: "https://geekjob.ru/vacancy/123"};
+  const alternateLink = "https://company.example/platform";
+  const saved = {id: 20, provider: "geekjob", input: "", limit: 20, intervalMinutes: 60, enabled: true, pending: 0};
+  let search;
+  const ui = setup((command, args) => {
+    if (command === "vacancy_searches") return search?.provider === args.provider ? [search] : [];
+    if (command === "save_vacancy_search") return search = saved;
+    if (command === "scan_vacancy_search") return search = {...search, pending: 1};
+    if (command === "vacancy_search_inbox") return [job];
+    if (command === "save_intake") return {id: 12, existing: false};
+    if (command === "dismiss_vacancy_search_posts") {
+      search = {...search, pending: 0};
+      return;
+    }
+    assert.fail(`Unexpected command ${command}`);
+  });
+  ui.provider("geekjob");
+  let section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
+  section.open = true;
+  await section.ontoggle();
+  const query = ui.field("Scheduled search query");
+  assert.equal(query.required, false);
+  await query.closest("form").onsubmit({preventDefault() {}});
+  assert.deepEqual(ui.calls.slice(0, 2), [
+    ["vacancy_searches", {provider: "geekjob"}],
+    ["save_vacancy_search", {provider: "geekjob", id: null, input: "", intervalMinutes: 60, limit: 20,
+      enabled: true, contact: null, token: null}],
+  ]);
+  ui.find(el => el.tag === "h3" && el.textContent === "Latest vacancies");
+  await ui.click("Check now");
+  assert.ok(ui.calls.some(([command, args]) => command === "scan_vacancy_search" && args.id === 20));
+  await ui.click("Review vacancies · 1");
+  assert.deepEqual(ui.calls.at(-1), ["vacancy_search_inbox", {id: 20}]);
+  ui.field("Source link").value = alternateLink;
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.slice(-3), [
+    ["save_intake", {item: {...job, url: alternateLink}, original: job}],
+    ["dismiss_vacancy_search_posts", {id: 20, urls: [job.url]}],
+    ["vacancy_searches", {provider: "geekjob"}],
+  ]);
+  ui.provider("getmatch");
+  section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
+  section.open = true;
+  await section.ontoggle();
+  assert.deepEqual(ui.calls.at(-1), ["vacancy_searches", {provider: "getmatch"}]);
+  assert.equal(tree(section).some(el => el.tag === "h3"), false);
+});
+
+test("hh.ru schedules retain the contact and send the session token only when requested", async t => {
+  installDom(t);
+  let search;
+  let attempts = 0;
+  const ui = setup((command, args) => {
+    if (command === "vacancy_searches") return search ? [search] : [];
+    assert.equal(command, "save_vacancy_search");
+    if (++attempts === 1) throw new Error("Неверный контакт / Invalid contact");
+    search = {id: 40, contact: args.contact, input: args.input,
+      limit: args.limit, intervalMinutes: args.intervalMinutes, enabled: args.enabled, pending: 0};
+    return search;
+  });
+  ui.provider("hh");
+  ui.field("Search terms or an hh.ru vacancy URL").value = "Rust";
+  ui.field("hh.ru application developer email").value = "dev@example.test";
+  const section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
+  section.open = true;
+  await section.ontoggle();
+  const query = ui.field("Scheduled search query");
+  const contact = ui.field("hh.ru developer email for this schedule");
+  const token = ui.field("hh.ru token for this schedule");
+  const submit = () => query.closest("form").onsubmit({preventDefault() {}});
+  assert.equal(query.value, "Rust");
+  assert.equal(contact.value, "dev@example.test");
+  assert.equal(token.type, "password");
+  token.value = "fixture-session-token";
+  await submit();
+  ui.find(el => el.textContent === "Invalid contact");
+  assert.equal(token.value, "fixture-session-token");
+  await submit();
+  assert.deepEqual(ui.calls.at(-2), ["save_vacancy_search", {provider: "hh", id: null, input: "Rust",
+    intervalMinutes: 60, limit: 20, enabled: true, contact: "dev@example.test", token: "fixture-session-token"}]);
+  assert.equal(token.value, "");
+  ui.click("Edit settings");
+  assert.equal(contact.value, "dev@example.test");
+  await submit();
+  assert.equal(ui.calls.at(-2)[1].token, null);
+  ui.click("Edit settings");
+  const remove = ui.find(el => el.tag === "span" && el.textContent === "Remove the current session token").parentElement.children[0];
+  remove.checked = true;
+  remove.onchange();
+  assert.equal(token.disabled, true);
+  await submit();
+  assert.equal(ui.calls.at(-2)[1].token, "");
 });
 
 test("switching source discards an unfinished CSV read and permits a new preview", async t => {

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {editVacancyDetails, formatVacancyPay} from "../../desktop/components/fit.mjs";
-import {vacancyCards, vacancyDetail} from "../../desktop/components/vacancy-cards.mjs";
+import {vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
+import {createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
 class Element {
   children = [];
@@ -13,6 +14,8 @@ class Element {
     this.children.push(...nodes);
   }
   add(option) { this.append(option); }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  focus() { document.activeElement = this; }
   setAttribute(name, value) { this.attributes[name] = value; }
   descendants() { return this.children.flatMap(node => [node, ...node.descendants()]); }
 }
@@ -25,11 +28,11 @@ test("vacancy pay distinguishes a range, one bound, and an exact amount", () => 
   assert.equal(formatVacancyPay({salary: null}, "en"), "");
 });
 
-test("preview cards cap skills, show zero as a score and open through the only button", () => {
+test("card previews highlight matched skills, cap tags, show zero and omit unavailable terms", () => {
   const items = [
     {id: 1, title: "Rust engineer", company: "Example", skills: Array.from({length: 12}, (_, i) => `Skill ${i + 1}`),
       location: "Krasnoyarsk", workFormat: "remote", employmentType: "partTime", description: "Develop desktop tools", source: "example.org",
-      score: 0, coveredSkills: 0, requiredSkills: 12},
+      score: 0, matchedSkills: ["Skill 3"], coveredSkills: 1, requiredSkills: 12},
     {id: 2, title: "Engineer", skills: [], score: null}
   ];
   const visits = [];
@@ -39,14 +42,14 @@ test("preview cards cap skills, show zero as a score and open through the only b
     const [populated, empty] = grid.children;
     const nodes = populated.descendants();
     const copy = nodes.map(node => node.textContent);
-    for (const value of ["Rust engineer", "Example", "Krasnoyarsk", "Work format", "Remote",
-      "Employment type", "Part-time", "example.org", "Develop desktop tools",
-      "0/100", "Matching skills 0/12", "+2"]) assert.ok(copy.includes(value), value);
-    assert.equal(nodes.filter(node => node.className === "tag").length, 10);
+    for (const value of ["Rust engineer", "Example", "Krasnoyarsk", "Remote", "Part-time",
+      "example.org", "Develop desktop tools", "0/100", "+2"]) assert.ok(copy.includes(value), value);
+    assert.equal(nodes.filter(node => node.className === "vacancy-skill-chip").length, 10);
     assert.ok(!copy.includes("Skill 11"));
-    assert.equal(empty.descendants().find(node => node.tagName === "strong").textContent, "—");
-    const emptyEmployment = empty.descendants().find(node => node.textContent === "Employment type");
-    assert.equal(emptyEmployment.parentElement.children[1].textContent, "Unspecified");
+    const marked = nodes.filter(node => Object.hasOwn(node.attributes, "data-matched"));
+    assert.equal(marked.length, 1);
+    assert.equal(marked[0].attributes["aria-label"], "Skill 3, in profile or experience");
+    assert.ok(!empty.descendants().some(node => ["—", "Unspecified", "Company unspecified"].includes(node.textContent)));
     const buttons = nodes.filter(node => node.tagName === "button");
     assert.equal(buttons.length, 1);
     assert.equal(buttons[0].textContent, "Rust engineer");
@@ -55,6 +58,82 @@ test("preview cards cap skills, show zero as a score and open through the only b
   } finally {
     delete globalThis.document;
   }
+});
+
+test("both views share search and filters, preserve the selected skill, and open the same vacancy", () => {
+  const items = [
+    {id: 10, title: "Platform engineer", company: "Example", skills: ["Rust", "C++"], matchedSkills: ["Rust"],
+      source:"t.me", workFormat:"remote", score: 63},
+    {id: 11, title: "Data engineer", company: "Example", skills: ["SQL"], source:"hh.ru", workFormat:"hybrid", score: 0},
+    {id: 12, title: "Office engineer", company: "Local", skills: ["Rust"], sourceKind:"manual", workFormat:"office"},
+  ];
+  const filters = {query:"", source:"", format:"", skill:""};
+  const modes = [], visits = [];
+  let root;
+  globalThis.document = {createElement: tag => new Element(tag),
+    getElementById: id => root.descendants().find(node => node.id === id)};
+  globalThis.Option = class extends Element {
+    constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
+  };
+  try {
+    const view = createVacancyCollection({lang:"en", layout:"list", filters, open: id => visits.push(id),
+      onLayoutChange: mode => modes.push(mode)});
+    root = view.element;
+    const byText = (tag, label) => root.descendants().find(node => node.tagName === tag && node.textContent === label);
+    const field = label => byText("label", label).children[0];
+    const table = () => root.descendants().find(node => node.tagName === "table");
+    const change = (label, value) => { const input = field(label); input.value = value; input.onchange(); };
+    view.update(items);
+    assert.ok(table());
+    assert.deepEqual(field("Source").children.map(node => node.textContent), ["All sources", "hh.ru", "Local entry", "Telegram"]);
+    change("Source", "telegram");
+    change("Work format", "remote");
+    const search = field("Search");
+    search.value = "EXAMPLE  C＋＋";
+    search.oninput();
+    const rust = () => root.descendants().find(node => node.attributes["data-skill"] === "Rust");
+    rust().onclick();
+    assert.equal(field("Skill").value, "rust");
+    assert.deepEqual(visits, []);
+    assert.equal(rust().attributes["aria-pressed"], "true");
+    assert.ok(byText("p", "1 of 3 vacancies"));
+    byText("button", "Cards").onclick();
+    assert.equal(table(), undefined);
+    assert.deepEqual(modes, ["cards"]);
+    assert.equal(byText("button", "Cards").attributes["aria-pressed"], "true");
+    assert.equal(search.value, "EXAMPLE  C＋＋");
+    assert.equal(field("Source").value, "telegram");
+    assert.equal(field("Work format").value, "remote");
+    assert.equal(rust().attributes["aria-pressed"], "true");
+    rust().focus();
+    view.update([...items, {...items[0], id:14, title:"New platform vacancy"}]);
+    assert.equal(document.activeElement, rust());
+    byText("button", "Platform engineer").onclick();
+    assert.deepEqual(visits, [10]);
+    view.update(items, 10);
+    assert.equal(document.activeElement, byText("button", "Platform engineer"));
+
+    search.value = "DOES NOT EXIST";
+    search.oninput();
+    assert.ok(byText("h2", "No matching vacancies"));
+    byText("button", "Clear filters").onclick();
+    assert.deepEqual(filters, {query:"", source:"", format:"", skill:""});
+    assert.equal(document.activeElement, search);
+    assert.equal(root.descendants().filter(node => node.tagName === "article").length, 3);
+    byText("button", "List").onclick();
+    assert.ok(table());
+    assert.deepEqual(modes, ["cards", "list"]);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.Option;
+  }
+});
+
+test("source badges group corresponding domains and keep unrelated hosts distinct", () => {
+  assert.equal(vacancySource({source:"spb.hh.ru"}, "en").key, "hh");
+  assert.equal(vacancySource({source:"www.t.me"}, "en").icon, "telegram");
+  assert.equal(vacancySource({source:"not-t.me"}, "en").key, "web:not-t.me");
+  assert.equal(vacancySource({sourceKind:"manual"}, "en").key, "manual");
 });
 
 test("full cards show every skill, both descriptions and saved analysis", () => {

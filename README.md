@@ -1,124 +1,124 @@
 # CareerAssist
 
-Локальный помощник для подготовки к вакансии. Выберите требования работодателя и откройте связанные с ними кейсы, проекты и результаты из своего опыта. Рабочее название проекта — CareerAssist.
+English · [Русский](README.ru.md)
 
-[Посмотреть пример отчёта](examples/brief.html) · [Исследование, айдентика и план](docs/product.md)
+CareerAssist is a local desktop app for managing your job search and preparing for interviews. Match job requirements to examples from your work history, draft a tailored résumé or application message, and track each application and follow-up.
 
-## Desktop 0.8.0 для Linux, Windows и macOS
+[Sample report (in Russian)](examples/brief.html) · [Product research and roadmap (in Russian)](docs/product.md)
 
-В разделе **Опыт** можно вести места работы, проекты, кейсы и достижения. Укажите работодателя и даты работы, свяжите проект с местом работы, а кейс — с проектом. Выберите навыки, которые применяли. Чтобы подобрать примеры к требованиям, добавьте вакансию и нажмите **Открыть отчёт**.
+## Install the desktop app
 
-[Скачать актуальный выпуск CareerAssist](https://github.com/ScarletVIS/CareerAssist/releases/latest)
+CareerAssist supports Windows x64, macOS on Apple Silicon and Intel, and Ubuntu/Debian amd64. Check [GitHub Releases](https://github.com/ScarletVIS/CareerAssist/releases) for a stable installer. When a successful run is available in [CareerAssist CI](https://github.com/ScarletVIS/CareerAssist/actions/workflows/ci.yml), you can download a test build for your OS from its **Artifacts** section. Unzip it before opening the installer. You can also [build from source](#build-from-source).
 
-Для перехода с 0.6.0 установите первый пакет с настроенным каналом из **GitHub Releases** поверх прежней версии. В дальнейшем CareerAssist сам сообщит о новом выпуске. Откройте **Посмотреть**, прочтите изменения и выберите **Отложить эту версию** или **Установить…**. Перед подтверждением сохраните черновики. Для ручной проверки нажмите **Проверить обновления** вверху окна. [Установка и настройка выпуска](docs/blueprints/updates.md)
-
-Для тестовых сборок в GitHub откройте **Actions → CareerAssist CI**, выберите успешный запуск и скачайте архив для своей ОС из раздела **Artifacts**. Распакуйте архив и откройте пакет.
-
-| Система | Артефакт | Установка |
+| System | CI artifact | Installation |
 |---|---|---|
-| Windows x64 | `careerassist-windows-x64` | Запустите `*-setup.exe` и пройдите шаги установщика NSIS. |
-| macOS на Apple Silicon или Intel | `careerassist-macos-universal` | Откройте `.dmg` и перетащите CareerAssist в «Программы». Один образ содержит приложение для обеих архитектур. |
-| Ubuntu/Debian amd64 | `careerassist-linux-amd64` | Откройте `.deb` в установщике пакетов. |
+| Windows x64 | `careerassist-windows-x64` | Run `*-setup.exe` and follow the NSIS installer. |
+| macOS on Apple Silicon or Intel | `careerassist-macos-universal` | Open the `.dmg` and drag CareerAssist into Applications. The same disk image works on both architectures. |
+| Ubuntu/Debian amd64 | `careerassist-linux-amd64` | Open the `.deb` in your package installer. |
 
-Пакеты CI собираются без сертификата издателя Windows и без Apple Developer ID и нотариализации. При первом открытии Windows может показать предупреждение SmartScreen, а macOS может заблокировать запуск. [Подпись Windows](https://v2.tauri.app/distribute/sign/windows/) · [Подпись и нотариализация macOS](https://v2.tauri.app/distribute/sign/macos/).
+CI builds are unsigned on Windows and ship without an Apple Developer ID signature or notarization on macOS. Windows may show a SmartScreen warning, and macOS may block the app on first launch. [Windows signing](https://v2.tauri.app/distribute/sign/windows/) · [macOS signing and notarization](https://v2.tauri.app/distribute/sign/macos/)
 
-Приложение сохраняет SQLite-базу в каталоге данных пользователя. На Linux это `${XDG_DATA_HOME:-~/.local/share}/app.careerassist.desktop/careerassist.sqlite3`.
+To upgrade from 0.6.0 or earlier, install a release package with a configured update channel over your existing installation. Later, when CareerAssist offers an update, select **View update** to read the release notes, then choose **Defer this version** or **Install…**. Save open drafts before confirming. To check manually, select **Check for updates** at the top of the window. [Update setup and installation (in Russian)](docs/blueprints/updates.md)
 
-## Вставка и массовый поиск вакансий
+## Get started
 
-Откройте **Вакансии → Вставка и поиск вакансий**. Вставьте одно объявление или несколько текстов, разделённых строкой `---`. Первая строка задаёт название. Строки `Компания:`, `Навыки:` и `Ссылка:` заполняют соответствующие поля. Также можно вставить или открыть CSV JobSpy с колонками `title,company,description,job_url,skills`. Лимит вставки — 100 вакансий и 1 МиБ.
+1. Open **Experience** to record workplaces, projects, cases, and achievements. Describe what you did and the outcome in each case. Link projects to workplaces and cases to projects, and select the skills you used.
+2. Open **Vacancies**, add a role and its required skills, and select **Open report**. The report shows which requirements have concrete examples and which skills are listed only in your profile.
+3. Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Review the suggested cases, keep at least one, and select **Compose text**. Drafts are assembled locally from your own material. After you send an application, mark the version you sent.
+4. In **Applications**, set a status, a next action, and a due date. The app keeps the application history and sent versions, and the navigation shows actions due today or overdue while the app is open.
 
-| Источник | Что вводить |
+Use the **Interface language** menu to choose **Русский** or **English** for the app and desktop report. CareerAssist remembers the choice on this device.
+
+### Profile, job fit, and backups
+
+- **Profile** stores your name, professional headline, experience, job preferences, target roles and levels, contacts, languages and certificates, and education. Open **Profile → General résumé** and select **Compose general résumé** to draft one from your profile. You can include selected cases, edit the text, and save a version.
+- **Job fit** uses your profile and case skills, experience, languages, location and work arrangement, compensation, and seniority. Enter experience in months and use gross pay, currency, and pay period for compensation comparisons. The report takes your city and preferred work arrangement from your profile.
+- **JSON import** accepts jobAssist v2 [vacancy](examples/vacancy.json) and [experience](examples/experience.json) files. Review the records and skills before importing. Workplaces and projects are imported as cases. The desktop report uses required skills. Experience requirements, alternatives, and preferred skills appear in the preview for you to review. Exact duplicates are skipped.
+- **Backups** export your collection to a portable JSON file. Check the record counts before restoring a backup, which replaces the entire local collection, including your profile, preferences, applications, history, document versions, vacancy chats, and catalog links. To add records to your current collection, use the jobAssist import.
+
+CareerAssist stores its SQLite database in the operating system's user data directory. On Linux it is at `${XDG_DATA_HOME:-~/.local/share}/app.careerassist.desktop/careerassist.sqlite3`. Desktop 0.5 automatically migrates databases from desktop 0.1–0.4. Use a backup to move your collection to another device and keep it with your personal documents, since it includes AI chat history.
+
+## Find and import vacancies
+
+Open **Vacancies → Paste and find vacancies**. Paste one or more job postings, separated by a line containing `---`. The first line supplies the title, and `Company:`, `Skills:`, and `URL:` fill their corresponding fields. You can also paste or open JobSpy CSV with the columns `title,company,description,job_url,skills`. Paste up to 100 vacancies and 1 MiB at a time.
+
+| Source | What to enter |
 |---|---|
-| hh.ru | Ключевые слова, ссылку на поиск или на отдельную вакансию. Укажите контактную почту разработчика приложения hh.ru и при необходимости токен. Поиск возвращает выдержки, отдельная карточка — полное описание и навыки. |
-| Telegram | Публичный канал `https://t.me/s/channel` или ссылку на пост. Из последних доступных текстовых сообщений выберите вакансии. Можно отфильтровать текст перед загрузкой предпросмотра. |
-| LinkedIn через Apify | Поисковые слова или ссылку LinkedIn Jobs с параметром `keywords`, токен Apify и количество результатов. Кнопка запускает один платный сбор. У команды есть предел оплаты событий 1 USD за запуск. После тайм-аута проверьте историю запусков в Apify перед повтором. [Условия сборщика](https://apify.com/ivanvs/fast-linkedin-job-scraper/pricing) |
-| Greenhouse, Lever, Ashby | HTTPS-ссылку на страницу компании в выбранной системе или на отдельную вакансию. Для списка можно задать фильтр по названию. |
-| We Work Remotely, Himalayas | Выберите готовую ленту и число результатов. Для конкретной профессии укажите слова в названии. [We Work Remotely](https://weworkremotely.com/remote-job-rss-feed) · [Himalayas](https://himalayas.app/docs/remote-jobs-rss) |
-| Свой источник | Вставьте до 10 публичных HTTPS-ссылок по одной на строку. Поддерживаются RSS, Atom и HTML с JSON-LD `JobPosting`. Используйте конечные URL. Именованные источники сохраняются на этом устройстве. Для сайтов без такой разметки используйте вставку текста. |
+| hh.ru | Enter keywords or a link to a search or posting. Provide the contact email for the hh.ru app developer and a token if required. Search results contain excerpts. Individual postings include the full description and skills. |
+| Telegram | Enter a public channel URL such as `https://t.me/s/channel` or a post URL. Pick vacancies from recent available text posts. You can filter by text before loading the preview. |
+| LinkedIn via Apify | Enter keywords or a LinkedIn Jobs URL with a `keywords` parameter, an Apify token, and a result count. Each search starts one paid run with a USD 1 event-charge limit. After a timeout, check the Apify run history before trying again. [Actor pricing](https://apify.com/ivanvs/fast-linkedin-job-scraper/pricing) |
+| Greenhouse, Lever, and Ashby | Enter the HTTPS URL of a company job board or an individual posting. You can filter a board by job title. |
+| We Work Remotely and Himalayas | Choose a feed and result count. Use title keywords to narrow the results by role. [We Work Remotely](https://weworkremotely.com/remote-job-rss-feed) · [Himalayas](https://himalayas.app/docs/remote-jobs-rss) |
+| Custom source | Enter up to 10 public HTTPS URLs, one per line. Use direct URLs for RSS, Atom, or HTML with JSON-LD `JobPosting` markup. CareerAssist saves named sources on this device. For other sites, paste the posting text. |
 
-Предпросмотр показывает полученные строки до записи в коллекцию. Снимите выбор с лишних, проверьте название, компанию, описание и навыки. Неизвестные навыки можно заполнить позже. Нажмите **Сохранить выбранные**. Повторная загрузка по тому же URL сохраняет локальные правки. Без ссылки дубль определяется по совпадению подтверждённых полей. После перезапуска описание и ссылка доступны в отчёте вакансии. Токены действуют в открытой форме.
+Review the title, company, description, and skills in the preview. Deselect unwanted entries and click **Save selected**. You can fill in missing skills later. Reimporting the same URL preserves local edits. For entries without URLs, duplicates are detected by matching the confirmed fields. The report retains the description and source URL after restart. Import tokens are used in the open form.
 
-### Личный рабочий стол
+### jobAssist catalog
 
-- **Профиль.** Заполните имя, профессиональный заголовок, стаж и условия поиска. Можно добавить несколько желаемых должностей с грейдами, контактов, языков с сертификатами и записей об образовании. Откройте отчёт по вакансии: он отличает заявленный навык от навыка со связанным кейсом.
-- **Импорт.** В разделе вакансий или кейсов выберите JSON соответствующего ресурса jobAssist v2. Для пробы подойдут [вакансия](examples/vacancy.json) и [опыт](examples/experience.json). Проверьте список и навыки, затем подтвердите добавление. Проекты и места работы импортируются как кейсы. Отчёт desktop использует обязательные навыки: стаж, группы альтернатив и желательные навыки видны при предпросмотре и требуют решения пользователя. Повтор идентичной карточки пропускается.
-- **Общее резюме.** В разделе «Профиль» откройте «Общее резюме» и нажмите «Составить общее резюме». Достаточно заполненного профиля. Можно добавить выбранные кейсы, отредактировать текст и сохранить версию.
-- **Резюме и отклик по вакансии.** В «Документах» вакансии выберите «Резюме под вакансию» или «Текст отклика». Приложение предлагает кейсы по навыкам, заголовку и сохранённому описанию вакансии. Проверьте выбор, оставьте хотя бы один кейс и нажмите «Составить текст». Сборка черновика из ваших фактов работает без ИИ. После отправки работодателю отметьте отправленную версию.
-- **Отклики.** Укажите статус, следующее действие и дату. «Отклики» показывают историю и отправленные документы, а счётчик в навигации напоминает о сегодняшних и просроченных действиях, пока открыто приложение.
-- **Резервные копии.** Сохраните переносимый JSON через системный диалог. При восстановлении проверьте количества записей: подтверждение заменяет всю локальную коллекцию, включая профиль, условия, отклики, историю, версии документов, чаты по вакансиям и связи с каталогом. Импорт jobAssist добавляет выбранные карточки в текущую коллекцию.
-- **Соответствие вакансии.** Откройте отчёт, заполните свои данные и условия работодателя. Оценка учитывает навыки из профиля и кейсов, стаж, языки, локацию и формат работы, оплату и грейд. Стаж задаётся в месяцах. Для сравнения оплаты укажите суммы до налогов, валюту и период. Город и предпочтительный формат работы берутся из профиля.
-- Переключатель **RU / EN** меняет язык окна и отчёта. Выбор сохраняется на этом устройстве.
+1. In **Vacancies → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. The connection lasts while the catalog screen is open. Reports and documents are available without a site account.
+2. Select **View vacancy** to check the description, source, and required skills. Add any missing skill and select **Add to my vacancies**. For multiple pages, select **Import from all pages** and confirm your selection. Import vacancies with no recognized required skills individually. Previously imported vacancies retain local edits.
+3. To share a vacancy, open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
+4. If the connection drops after publishing, check the catalog. You can link an existing catalog entry to your local record by its ID. If you cannot find the entry, you can explicitly confirm a retry. [Catalog sharing (in Russian)](docs/blueprints/sharing.md)
 
-При открытии базы от desktop 0.1–0.4 версия 0.5 автоматически обновляет схему. Для переноса данных на другое устройство используйте резервную копию. В неё входит переписка с ИИ, поэтому храните файл вместе с личными документами.
+## Optional AI assistance
 
-### Как подключить свой ИИ
+Open a vacancy and select **Documents → Write application message**. Select a case, click **Compose text**, then expand **Suggest an edit with AI** beneath the editor.
 
-Откройте вакансию → **Документы** → **Текст отклика**, выберите кейс и нажмите **Составить текст**. Под полем текста раскройте **Предложить правку с ИИ**. Выберите один способ подключения.
-
-| Провайдер | Настройка | Где обрабатывается текст |
+| Provider | Setup | Where the text is processed |
 |---|---|---|
-| Codex | Установите официальный Codex CLI (проверен 0.170.0) и выберите **Войти через ChatGPT**. Завершите вход в браузере. Для отключения или смены аккаунта нажмите **Выйти из Codex**. Если приложение не находит CLI, задайте переменную процесса `CAREERASSIST_CODEX_BIN` с абсолютным путём к исполняемому файлу (на Windows — к `codex.exe`). [Установка и авторизация Codex](https://developers.openai.com/codex/auth/) | OpenAI, с вашей учётной записью. Для CareerAssist CLI ведёт отдельный профиль в каталоге данных приложения. |
-| Claude | Введите ключ своего рабочего пространства Anthropic Console и ID доступной ему модели. Ключ вводится в открытом редакторе или чате, расходы учитываются в API этого рабочего пространства. [Авторизация Anthropic](https://platform.claude.com/docs/en/api/overview) | Anthropic, прямой запрос к Messages API. Подписка на Claude.ai и биллинг API оформляются отдельно. |
-| Ollama | Запустите актуальную Ollama на этом компьютере, установите модель (например, `ollama pull llama3.2:3b`) и введите её имя из `ollama list`. Версия сервера должна поддерживать выбор источника `:local`. [Настройка Ollama](https://docs.ollama.com/quickstart) | Локальный сервер на `127.0.0.1:11434`. После загрузки модели можно работать без интернета. |
+| Codex | Install the official Codex CLI (tested with 0.170.0), choose **Sign in with ChatGPT**, and complete sign-in in your browser. To disconnect or switch accounts, select **Sign out of Codex**. If the app cannot find the CLI, set the process environment variable `CAREERASSIST_CODEX_BIN` to the absolute path of the executable (`codex.exe` on Windows). [Codex authentication](https://developers.openai.com/codex/auth/) | OpenAI, under your account. Codex uses a separate profile in the CareerAssist data directory. |
+| Claude | Enter an Anthropic Console workspace API key and a model ID available to that workspace. Enter the key in the open editor or chat. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
+| Ollama | Start Ollama on this computer, download a model with a command such as `ollama pull llama3.2:3b`, and enter its name from `ollama list`. Use a server version that supports the `:local` source selector. [Ollama setup](https://docs.ollama.com/quickstart) | The local server at `127.0.0.1:11434`. Once the model is downloaded, you can work offline. |
 
-Кнопка отправки передаёт текст, который виден в редакторе, и краткую инструкцию редактирования. Ответ появляется рядом. Нажмите **Применить к черновику**, проверьте формулировки и сохраните версию. Ручная работа с документами доступна с первого запуска. Учётные данные провайдеров не входят в резервные копии коллекции.
+When you request an edit, the app sends the text visible in the editor and a short editing instruction. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. You can edit documents manually from the first launch. Collection backups omit provider credentials.
 
-На карточке вакансии нажмите **Чат по вакансии**, выберите провайдера и задайте вопрос. Перед отправкой можно просмотреть описание для модели. В запрос входят название, компания, навыки, до 12 000 символов описания, ваш вопрос и до 32 последних сообщений этой беседы в пределах 48 000 символов истории. Переписка сохраняется локально по вакансии. Кнопка **Очистить историю** удаляет её из текущей базы после подтверждения.
+To ask about a role, open **Vacancy chat** on the vacancy and choose a provider. You can preview the description before sending. Each request includes the title, company, skills, up to 12,000 characters of the job description, your question, and up to 32 recent messages within a 48,000-character history limit. The chat is stored locally per vacancy. **Clear history** removes it from the current database after confirmation.
 
-### Каталог jobAssist
+## Command-line quickstart
 
-1. Во вкладке **Вакансии** откройте **Каталог JobAssist**. Введите адрес API своей установки и почту аккаунта. Для Homefolio адрес API — `https://api.homeassistjob.com/api/v2`. Запросите код и введите его из письма. Подключение действует в открытом экране каталога. Для подготовки отчётов и документов вход на сайт не требуется.
-2. У общей вакансии нажмите **Посмотреть вакансию**, проверьте описание, источник и обязательные навыки. Добавьте недостающий навык и нажмите **Добавить в мои вакансии**. Для нескольких страниц используйте **Импорт со всех страниц** и подтвердите список. Карточки без распознанных обязательных навыков можно добавить по одной. Ранее добавленные карточки сохранят свои локальные правки.
-3. Для публикации откройте **Поделиться вакансиями**, выберите локальные карточки, проверьте название, компанию и исходную ссылку, отредактируйте описание и нажмите **Опубликовать выбранные**. Записи станут видны пользователям общей базы этого сайта. jobAssist может запустить анализ описания. Desktop поддерживает создание общих вакансий. Изменение и снятие общей публикации через desktop, а также обмен кейсами относятся к будущим возможностям.
-4. Если связь оборвалась после отправки, проверьте каталог. Найденную запись можно связать с локальной по её ID. При отсутствии записи доступна повторная отправка с явным подтверждением. [Устройство обмена](docs/blueprints/sharing.md).
-
-### Сборка из исходников
-
-Собирайте пакет на соответствующей ОС со стабильным Rust и Cargo. На Linux потребуются системные библиотеки Tauri, включая WebKitGTK 4.1. На Windows установите Microsoft C++ Build Tools с компонентами «Разработка классических приложений на C++», Windows SDK, Rust MSVC x64 и WebView2 Runtime. На macOS установите Xcode Command Line Tools командой `xcode-select --install`. SQLite включена в приложение. [Системные требования Tauri](https://v2.tauri.app/start/prerequisites/).
-
-Из корня проекта установите версию CLI, которую использует CI. Команда `cargo tauri dev` открывает окно для разработки.
-
-```sh
-cargo install tauri-cli --version "=2.12.6" --locked
-```
-
-| ОС сборки | Команды для пакета | Где искать результат |
-|---|---|---|
-| Linux amd64 | `python3 scripts/build-deb.py` | `target/release/bundle/deb/*.deb` |
-| Windows x64 | `cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked` | `target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe` |
-| macOS | Сначала `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, затем `cargo tauri build --target universal-apple-darwin --bundles dmg -- --locked` | `target/universal-apple-darwin/release/bundle/dmg/*.dmg` |
-
-На Linux бинарник из дерева сборки можно запустить командой `./target/release/careerassist-desktop`.
-
-Инструкции для участников проекта и сведения для продолжения разработки собраны в [AGENTS.md](AGENTS.md) и [сводке выпуска](docs/handoff.md).
-
-## Консольная версия
-
-Нужен стабильный Rust с Cargo. При первой сборке Cargo загружает зависимости. Готовый бинарник работает автономно. В комплекте вымышленная вакансия Backend Engineer.
+Use stable Rust and Cargo. Cargo downloads dependencies on the first build, and the compiled CLI works offline. Text and HTML reports from the CLI are in Russian. The demo uses a fictional Backend Engineer vacancy.
 
 ```sh
 cargo run --locked -- demo
 cargo run --locked -- demo report.html
 ```
 
-Откройте `report.html` в браузере. Нажмите название кейса рядом с требованием, чтобы перейти к описанию. Для бумажной версии или PDF используйте печать браузера. Каждый отчёт записывается в новый файл.
+Open `report.html` in a browser and select the case title next to a requirement to see the supporting details. Use the browser's print dialog to print or save a PDF. Each report is written to a new file.
 
-## Свои данные
+### Generate a report from your own data
 
-1. Скопируйте оба файла из `examples/*.json` в каталог `private/` и замените данные своими. Второй вариант — сохранить два JSON-ответа действующего jobAssist из вкладки Network браузера при просмотре своего опыта и карточки вакансии. Нужны тела ответов `GET /api/v2/experience` и `GET /api/v2/vacancies/{id}`. Ответы с обёрткой `data` и сами объекты поддерживаются.
-2. В опыте укажите `skills`, `workExperiences`, `projects` и `cases`. Пустые коллекции задаются как `[]`. Поле `skillIds` у кейса, проекта или места работы содержит идентификаторы навыков из общего справочника (`skills[].skill.id`). Используйте один справочник для обоих файлов.
-3. В вакансии задайте название, `analysis.status` со значением `done` и массив `analysis.skills`. Для каждого навыка нужны `skillId` и `required`. Одинаковый номер `anyOf` объединяет альтернативы. При наличии требования к стажу отчёт показывает его рядом со стажем из профиля.
+1. Copy [experience.json](examples/experience.json) and [vacancy.json](examples/vacancy.json) into `private/` and replace the examples with your data. You can also save the jobAssist response bodies for `GET /api/v2/experience` and `GET /api/v2/vacancies/{id}` from your browser's Network tab. The CLI accepts both plain objects and responses with a `data` wrapper.
+2. Include `skills`, `workExperiences`, `projects`, and `cases` in your experience file. Use `[]` for empty collections. The `skillIds` on a case, project, or workplace reference `skills[].skill.id`. Use the same skill catalog in both files.
+3. Include a title, an `analysis.status` of `done`, and the `analysis.skills` array in the vacancy file. Each skill needs `skillId` and `required`. An identical `anyOf` number groups alternatives. If the vacancy specifies an experience requirement, the report displays it alongside experience from your profile.
 
 ```sh
 cargo run --locked -- report private/experience.json private/vacancy.json private/brief.html
 ```
 
-**Как читать результат.** «Есть пример» означает, что с навыком связан конкретный объект опыта. «Указано в профиле» означает, что навык перечислен без примера. «Нет данных» приглашает дополнить профиль. Сводка считает обязательные группы, для которых нашёлся пример. Зарплата, уровень владения, достаточность стажа и вероятность найма в этот показатель не входят.
+A requirement has an example when a related case, project, or workplace is recorded. If the skill only appears in your profile, the report marks it accordingly. The summary counts required groups with an example and excludes pay, proficiency, whether you meet the experience requirement, and hiring odds.
 
-## Разработка
+## Build from source
 
-В `src/model.rs` описана читаемая часть API v2, в `src/brief.rs` — правила сопоставления, в `src/render.rs` — текстовый и HTML-форматы. Пример можно воспроизвести командой `careerassist demo` после `cargo install --path . --locked`. Для вклада в правила сопоставления добавьте вымышленную пару «опыт + требование» и ожидаемый исход.
+Build on the target OS with stable Rust and Cargo. On Linux, install the Tauri system dependencies, including WebKitGTK 4.1. On Windows, install Microsoft C++ Build Tools with **Desktop development with C++**, the Windows SDK, Rust MSVC x64, and WebView2 Runtime. On macOS, run `xcode-select --install` for the Xcode Command Line Tools. The app bundles SQLite. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+
+From the repository root, install the same Tauri CLI version as CI and launch the development window.
+
+```sh
+cargo install tauri-cli --version "=2.12.6" --locked
+cargo tauri dev
+```
+
+| Build OS | Package command | Output |
+|---|---|---|
+| Linux amd64 | `python3 scripts/build-deb.py` | `target/release/bundle/deb/*.deb` |
+| Windows x64 | `cargo tauri build --target x86_64-pc-windows-msvc --bundles nsis -- --locked` | `target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe` |
+| macOS | Run `rustup target add aarch64-apple-darwin x86_64-apple-darwin`, then `cargo tauri build --target universal-apple-darwin --bundles dmg -- --locked` | `target/universal-apple-darwin/release/bundle/dmg/*.dmg` |
+
+On Linux, you can run the desktop binary from the build tree with `./target/release/careerassist-desktop`.
+
+## Development
+
+The jobAssist v2 input models are in `src/model.rs`, the matching rules are in `src/brief.rs`, and the text and HTML renderers are in `src/render.rs`. You can reproduce the demo with `careerassist demo` after running `cargo install --path . --locked`. When contributing matching rules, add a fictional experience and requirement pair with the expected outcome. [Project instructions (in Russian)](AGENTS.md) · [Project handoff (in Russian)](docs/handoff.md)
 
 ```sh
 cargo fmt --all --check
@@ -127,6 +127,6 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 node --test tests/ui/*.test.mjs
 ```
 
-GitHub Actions выполняет проверки при push, при открытии или обновлении pull request и при ручном запуске. [Задания CI и их локальное воспроизведение](docs/blueprints/testing.md).
+GitHub Actions runs checks on pushes, on pull request creation and updates, and on manual dispatch. [CI jobs and local equivalents (in Russian)](docs/blueprints/testing.md)
 
-Лицензия — [MIT](LICENSE).
+Licensed under the [MIT License](LICENSE).

@@ -12,8 +12,8 @@
   grid-template-rows: auto auto auto 1fr auto;
   gap: .55rem;
   border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--field);
+  border-radius: var(--radius-card);
+  background: var(--panel);
 }
 
 .vacancy-card-top, .vacancy-skills-heading {
@@ -31,7 +31,7 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.vacancy-identity h2 { font-size: 1.45rem; }
+.vacancy-identity h2 { font-size: 1.3rem; }
 .vacancy-identity p, .vacancy-facts dd, .vacancy-skill-list li {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -44,14 +44,14 @@
   min-width: 6rem;
   padding: .3rem .5rem;
   background: var(--pale);
-  color: var(--green);
-  border-radius: 8px;
+  color: var(--accent);
+  border-radius: var(--radius-inset);
   text-align: center;
   line-height: 1.2;
 }
 .vacancy-score span { display: block; font-size: .7rem; }
 .vacancy-score strong { font-size: 1.2rem; font-variant-numeric: tabular-nums; }
-.vacancy-score-empty { color: var(--sub); background: var(--nav); }
+.vacancy-score-empty { color: var(--sub); background: var(--inset); }
 
 .vacancy-facts {
   display: grid;
@@ -60,8 +60,8 @@
   padding: .38rem .55rem;
   margin: 0;
   border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--paper);
+  border-radius: var(--radius-inset);
+  background: var(--inset);
   line-height: 1.25;
 }
 .vacancy-pay { grid-column: span 2; }

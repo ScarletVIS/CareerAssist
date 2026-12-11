@@ -1,9 +1,9 @@
 .experience-tabs { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1.6rem; }
-.experience-tabs [aria-pressed=true] { background: var(--pale); border-color: var(--green); color: var(--green); font-weight: 650; }
+.experience-tabs [aria-pressed=true] { background: var(--active); border-color: var(--accent); color: var(--accent); font-weight: 650; }
 .experience-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; }
 .experience-card p, .experience-card dd { white-space: pre-line; }
 .experience-card details, .experience-confirm { margin-block: .65rem; }
-.experience-card summary { cursor: pointer; color: var(--green); }
+.experience-card summary { cursor: pointer; color: var(--accent); }
 .experience-card dt { font-weight: 600; }
 .experience-card dd { margin: 0 0 .5rem; }
 .experience-form .experience-wide { grid-column: 1 / -1; }

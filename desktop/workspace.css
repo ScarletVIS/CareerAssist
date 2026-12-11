@@ -1,10 +1,9 @@
 .workspace-form{max-width:44rem;display:grid;gap:1rem}
 .workspace-form label{display:grid;gap:.3rem;font-weight:580;align-content:start}
-.workspace-form input,.workspace-form select,.workspace-form textarea{font-weight:400}
 .workspace-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
 .workspace-form fieldset{margin:0}
 .workspace-chips,.workspace-suggestions{display:flex;flex-wrap:wrap;gap:.4rem}
-.workspace-chips button{padding:.18rem .6rem;border-radius:1rem;background:var(--pale)}
+.workspace-chips button{padding:.18rem .6rem;border-radius:var(--radius-pill);background:var(--pale)}
 .workspace-suggestions button{padding:.15rem .5rem;font-size:.85rem}
 .workspace-error:not(:empty){color:var(--error)}
 .workspace-error:empty{display:none}
@@ -29,11 +28,11 @@
 .profile-section .profile-section>legend{font-size:1rem}
 .profile-section>button,.profile-row>button{justify-self:start}
 .profile-rows,.profile-row{display:grid;gap:.65rem}
-.profile-row{padding:.85rem;border:1px solid var(--line);border-radius:7px}
+.profile-row{padding:.85rem;border:1px solid var(--line);border-radius:var(--radius-inset);background:var(--inset)}
 .profile-form .profile-check{display:flex;align-items:center;gap:.45rem;font-weight:400}
 
 .settings-page{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr));gap:1rem;align-items:start;max-width:52rem}
-.settings-section.card{padding:clamp(1rem,2vw,1.5rem);border:1px solid var(--line);border-radius:12px;background:var(--nav);min-width:0}
-.settings-section h2{font-size:1.65rem;margin-bottom:1rem}
+.settings-section{padding:clamp(1rem,2vw,1.5rem);min-width:0}
+.settings-section h2{margin-bottom:1rem}
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form [role=status]:empty{display:none}

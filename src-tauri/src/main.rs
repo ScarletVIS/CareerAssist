@@ -1,0 +1,231 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod ai;
+mod backup_files;
+mod boards;
+mod catalog;
+mod catalog_commands;
+mod catalog_publish;
+mod experience_commands;
+mod headhunter;
+mod intake;
+mod linkedin;
+mod store;
+mod telegram;
+mod updates;
+mod vacancy_chat;
+
+use rusqlite::Connection;
+use std::sync::Mutex;
+use store::{Job, Library, Story};
+use tauri::{Manager, State};
+
+type Db<'a> = State<'a, Mutex<Connection>>;
+
+fn with_db<T>(
+    db: Db<'_>,
+    f: impl FnOnce(&mut Connection) -> store::Result<T>,
+) -> Result<T, String> {
+    let mut conn = db
+        .lock()
+        .map_err(|_| "Перезапустите приложение, чтобы открыть базу.")?;
+    f(&mut conn).map_err(|error| error.to_string())
+}
+#[tauri::command]
+fn library(db: Db<'_>) -> Result<Library, String> {
+    with_db(db, store::library)
+}
+#[tauri::command]
+fn save_vacancy(db: Db<'_>, item: Job) -> Result<i64, String> {
+    with_db(db, |conn| store::save_job(conn, item))
+}
+#[tauri::command]
+fn save_case(
+    db: Db<'_>,
+    item: Story,
+    details: Option<store::experience::StoryDetails>,
+) -> Result<i64, String> {
+    with_db(db, |conn| {
+        store::save_story_with_details(conn, item, details.as_ref())
+    })
+}
+#[tauri::command]
+fn report(db: Db<'_>, id: i64, lang: Option<String>) -> Result<String, String> {
+    with_db(db, |conn| {
+        store::report_localized(conn, id, lang.as_deref() == Some("en"))
+    })
+}
+
+#[tauri::command]
+fn get_profile(db: Db<'_>) -> Result<store::workspace::Profile, String> {
+    with_db(db, |conn| store::workspace::get_profile(conn))
+}
+#[tauri::command]
+fn get_profile_conditions(db: Db<'_>) -> Result<store::fit::Conditions, String> {
+    with_db(db, |conn| store::fit::profile_conditions(conn))
+}
+#[tauri::command]
+fn save_profile(
+    db: Db<'_>,
+    item: store::workspace::Profile,
+    conditions: Option<store::fit::Conditions>,
+) -> Result<(), String> {
+    with_db(db, |conn| {
+        store::workspace::save_profile_with_conditions(conn, item, conditions.as_ref())
+    })
+}
+#[tauri::command]
+fn list_applications(db: Db<'_>) -> Result<Vec<store::workspace::Application>, String> {
+    with_db(db, |conn| store::workspace::list_applications(conn))
+}
+#[tauri::command]
+fn save_application(db: Db<'_>, item: store::workspace::Application) -> Result<(), String> {
+    with_db(db, |conn| store::workspace::save_application(conn, item))
+}
+
+#[tauri::command]
+fn due_counts(db: Db<'_>) -> Result<store::Deadlines, String> {
+    with_db(db, |conn| store::due_counts(conn))
+}
+
+#[tauri::command]
+fn tracker_details(db: Db<'_>) -> Result<store::workspace::TrackerDetails, String> {
+    with_db(db, |conn| store::workspace::tracker_details(conn))
+}
+
+#[tauri::command]
+fn save_tracked_application(
+    db: Db<'_>,
+    item: store::workspace::Application,
+    due_date: Option<String>,
+) -> Result<(), String> {
+    with_db(db, |conn| {
+        store::workspace::save_tracked_application(conn, item, due_date)
+    })
+}
+
+#[tauri::command]
+fn sent_versions(db: Db<'_>) -> Result<Vec<store::documents::SentVersion>, String> {
+    with_db(db, |conn| store::documents::sent_versions(conn))
+}
+
+#[tauri::command]
+fn list_documents(
+    db: Db<'_>,
+    vacancy_id: Option<i64>,
+) -> Result<Vec<store::documents::Document>, String> {
+    with_db(db, |conn| store::documents::list(conn, vacancy_id))
+}
+
+#[tauri::command]
+fn save_document(
+    db: Db<'_>,
+    item: store::documents::Draft,
+) -> Result<store::documents::Document, String> {
+    with_db(db, |conn| store::documents::save(conn, item))
+}
+
+#[tauri::command]
+fn mark_document_sent(
+    db: Db<'_>,
+    vacancy_id: i64,
+    id: i64,
+) -> Result<store::documents::Document, String> {
+    with_db(db, |conn| store::documents::mark_sent(conn, vacancy_id, id))
+}
+
+#[tauri::command]
+fn get_fit(db: Db<'_>, id: i64) -> Result<store::fit::Report, String> {
+    with_db(db, |conn| store::fit::get(conn, id))
+}
+
+#[tauri::command]
+fn save_fit(db: Db<'_>, id: Option<i64>, item: store::fit::Conditions) -> Result<(), String> {
+    with_db(db, |conn| store::fit::save(conn, id, &item))
+}
+
+#[tauri::command]
+fn preview_import(kind: store::import::Kind, json: String) -> Result<store::import::Draft, String> {
+    store::import::preview(kind, &json).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn apply_import(
+    db: Db<'_>,
+    draft: store::import::Draft,
+) -> Result<store::import::Imported, String> {
+    with_db(db, |conn| store::import::apply(conn, draft))
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Updates::default())
+        .manage(backup_files::Pending::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window.label() == "main"
+                && !window.state::<updates::Updates>().allow_window_close()
+            {
+                api.prevent_close();
+            }
+        })
+        .setup(|app| {
+            let path = app.path().app_local_data_dir()?;
+            std::fs::create_dir_all(&path)?;
+            app.manage(Mutex::new(store::open(&path.join("careerassist.sqlite3"))?));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            ai::ai_rewrite,
+            ai::ai_login_codex,
+            ai::ai_logout_codex,
+            catalog_commands::catalog_list,
+            catalog_commands::catalog_detail,
+            catalog_commands::catalog_request_code,
+            catalog_commands::catalog_verify_code,
+            catalog_commands::catalog_import,
+            catalog_commands::catalog_sources,
+            catalog_publish::publication_preview,
+            catalog_publish::publish_vacancy,
+            catalog_publish::resolve_publication,
+            vacancy_chat::chat_history,
+            vacancy_chat::chat_send,
+            vacancy_chat::chat_clear,
+            boards::board_vacancies,
+            headhunter::headhunter_vacancies,
+            telegram::telegram_vacancies,
+            linkedin::linkedin_vacancies,
+            intake::save_intake,
+            intake::vacancy_sources,
+            updates::check_update,
+            updates::install_update,
+            library,
+            save_vacancy,
+            save_case,
+            report,
+            experience_commands::list_experience,
+            experience_commands::save_experience,
+            experience_commands::delete_experience,
+            get_profile,
+            get_profile_conditions,
+            save_profile,
+            list_applications,
+            save_application,
+            due_counts,
+            tracker_details,
+            save_tracked_application,
+            sent_versions,
+            list_documents,
+            save_document,
+            mark_document_sent,
+            get_fit,
+            save_fit,
+            preview_import,
+            apply_import,
+            backup_files::export_backup,
+            backup_files::choose_backup,
+            backup_files::restore_backup
+        ])
+        .run(tauri::generate_context!())
+        .expect("Не удалось запустить CareerAssist");
+}

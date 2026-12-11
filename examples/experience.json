@@ -1,0 +1,16 @@
+{
+  "data": {
+    "skills": [
+      {"skill": {"id": 10, "name": "Rust"}, "yearsOfExperience": 3},
+      {"skill": {"id": 20, "name": "PostgreSQL"}},
+      {"skill": {"id": 30, "name": "Kafka"}}
+    ],
+    "workExperiences": [],
+    "projects": [
+      {"id": 1, "name": "Сервис расписаний", "description": "Спроектировала схему хранения расписаний и историю изменений.", "skillIds": [20]}
+    ],
+    "cases": [
+      {"id": 1, "title": "Обработка запоздавших событий", "action": "Перенесла повторную обработку событий в отдельный воркер на Rust.", "result": "Доля ручных восстановлений снизилась с 8% до 2% за квартал.", "skillIds": [10]}
+    ]
+  }
+}

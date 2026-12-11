@@ -1,0 +1,25 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Backend Engineer · CareerAssist</title><style>:root { color-scheme: light; --ink:#202b30; --sub:#475860; --paper:#fbfaf5; --teal:#00675e; --rule:#c7d0ca; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:1rem/1.55 system-ui,sans-serif; overflow-wrap:anywhere }
+main, header { max-width:64rem; margin:auto; padding:1.3rem clamp(1rem,5vw,4rem) }
+header { display:flex; align-items:center; gap:.7rem; border-bottom:1px solid var(--rule); font-weight:750 }
+.mark { width:1.65rem; height:1.65rem; border:3px solid var(--teal); border-radius:2px; transform:rotate(-6deg); box-shadow:4px 3px var(--paper),6px 5px var(--teal); margin-right:.4rem }
+h1,h2,h3,p { margin:0 }
+h1,h2 { font-family:Georgia,serif; font-weight:500; letter-spacing:-.035em }
+h1 { font-size:clamp(2.7rem,7vw,5.4rem); line-height:1.04; margin:.4rem 0 1.2rem }
+h2 { font-size:2rem; margin:2.1rem 0 .6rem }
+h3 { font-size:1.12rem }
+.company, small { color:var(--sub) }
+.summary { border-left:4px solid var(--teal); padding:.6rem .9rem; background:#e6f1eb; font-weight:650 }
+ul { padding-left:1.2rem }
+.requirements { list-style:none; margin:0; padding:0 }
+.requirements li { padding:1rem 0; border-bottom:1px solid var(--rule); display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,1fr); gap:1rem }
+.requirements small, .requirements a { display:block }
+a, a:visited { color:var(--teal); text-underline-offset:.2em }
+a:focus-visible { outline:2px solid var(--ink) }
+article { padding:1rem 0; border-top:1px solid var(--rule); break-inside:avoid }
+article p { margin:.4rem 0 }
+article:target { background:#e6f1eb }
+@media(max-width:36rem) { .requirements li { grid-template-columns:1fr; gap:.35rem } }
+@media print { main,header { max-width:none; padding:.5rem 0 } h1 { font-size:2.6rem } h2 { break-after:avoid } .requirements li { break-inside:avoid } }
+</style></head><body><header><span aria-hidden="true" class="mark"></span>CareerAssist</header><main><p class=company>Студия расписаний</p><h1>Backend Engineer</h1><p class=summary>Примеры к обязательным требованиям • 2 из 3</p><h2>Навыки вакансии</h2><ul class=requirements><li><div><small>Обязательно</small><strong>Rust (стаж от 2 г., в профиле — 3)</strong></div><div>Есть пример<a href="#example-0">Обработка запоздавших событий</a></div></li><li><div><small>Обязательно</small><strong>PostgreSQL или MySQL</strong></div><div>Есть пример<a href="#example-1">Сервис расписаний</a></div></li><li><div><small>Обязательно</small><strong>Kafka</strong></div><div>Указано в профиле</div></li><li><div><small>Будет плюсом</small><strong>OpenTelemetry</strong></div><div>Нет данных</div></li></ul><h2>Что рассказать на интервью</h2><article id="example-0"><small>Кейс · #1</small><h3>Обработка запоздавших событий</h3><p><b>Действие</b> — Перенесла повторную обработку событий в отдельный воркер на Rust.</p><p><b>Результат</b> — Доля ручных восстановлений снизилась с 8% до 2% за квартал.</p></article><article id="example-1"><small>Проект · #1</small><h3>Сервис расписаний</h3><p><b>Описание</b> — Спроектировала схему хранения расписаний и историю изменений.</p></article></main></body></html>

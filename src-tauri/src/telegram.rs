@@ -1,0 +1,184 @@
+use crate::boards::{Listing, get};
+use dom_query::Document;
+use std::collections::BTreeMap;
+
+const INVALID_LINK: &str = "Введите публичную ссылку t.me на канал или сообщение. / Enter a public t.me channel or message link.";
+const NO_MESSAGES: &str = "В публичном предпросмотре нет доступных текстовых сообщений. / No text messages are available in the public preview.";
+
+#[derive(Debug, PartialEq)]
+struct Target {
+    channel: String,
+    post: Option<u32>,
+}
+
+impl Target {
+    fn parse(input: &str) -> Result<Self, String> {
+        let input = input.trim();
+        let path = input
+            .strip_prefix("https://t.me/")
+            .or_else(|| input.strip_prefix("t.me/"))
+            .ok_or(INVALID_LINK)?;
+        let path = path.strip_prefix("s/").unwrap_or(path);
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let (channel, post) = match path.split_once('/') {
+            Some((channel, value)) => (channel, Some(post_id(value).ok_or(INVALID_LINK)?)),
+            None => (path, None),
+        };
+        if !(5..=32).contains(&channel.len())
+            || !channel.as_bytes()[0].is_ascii_alphabetic()
+            || !channel
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            return Err(INVALID_LINK.to_owned());
+        }
+        Ok(Self {
+            channel: channel.to_ascii_lowercase(),
+            post,
+        })
+    }
+
+    fn preview_url(&self) -> String {
+        match self.post {
+            Some(post) => format!("https://t.me/{}/{post}?embed=1", self.channel),
+            None => format!("https://t.me/s/{}", self.channel),
+        }
+    }
+}
+
+fn post_id(id: &str) -> Option<u32> {
+    if !id.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok().filter(|&id| id > 0)
+}
+
+fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
+    let document = Document::from(html);
+    document
+        .select("script, style, template, [hidden]")
+        .remove();
+    let mut messages = BTreeMap::new();
+    for message in document.select(".tgme_widget_message[data-post]").iter() {
+        let identifier = message.attr_or("data-post", "");
+        let Some((channel, raw_id)) = identifier.split_once('/') else {
+            continue;
+        };
+        let Some(id) = post_id(raw_id) else { continue };
+        if !channel.eq_ignore_ascii_case(&target.channel)
+            || target.post.is_some_and(|post| post != id)
+        {
+            continue;
+        }
+        let body = message
+            .select_single(".tgme_widget_message_text")
+            .formatted_text();
+        let description = body.trim();
+        let Some(title) = description.lines().next() else {
+            continue;
+        };
+        messages.insert(
+            id,
+            Listing {
+                title: title.chars().take(160).collect(),
+                company: String::new(),
+                skills: Vec::new(),
+                description: description.to_owned(),
+                url: format!("https://t.me/{}/{id}", target.channel),
+            },
+        );
+    }
+    if messages.is_empty() {
+        return Err(NO_MESSAGES.to_owned());
+    }
+    Ok(messages.into_values().rev().take(100).collect())
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_vacancies(input: String) -> Result<Vec<Listing>, String> {
+    let target = Target::parse(&input)?;
+    let bytes = get(&target.preview_url()).await?;
+    let html = std::str::from_utf8(&bytes).map_err(
+        |_| "Страница Telegram имеет неверную кодировку. / The Telegram page is not valid UTF-8.",
+    )?;
+    parse_messages(html, &target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = r#"<html><body>
+      <article class="tgme_widget_message" data-post="Example_Jobs/42">
+        <div class="tgme_widget_message_text"><b>QA &amp; Dev</b><br>Test role <i>in a team</i>.<script>invisible</script></div>
+      </article>
+      <article class="tgme_widget_message" data-post="example_jobs/43">
+        <div class="tgme_widget_message_text">Another job<br><span hidden>hidden</span>Apply here.</div>
+      </article>
+      <article class="tgme_widget_message" data-post="another_owner/42">
+        <div class="tgme_widget_message_text">Foreign title.</div>
+      </article>
+      <article class="tgme_widget_message" data-post="example_jobs/44"><div class="tgme_widget_message_photo"></div></article>
+      <article class="tgme_widget_message" data-post="example_jobs/oops"><div class="tgme_widget_message_text">Invalid ID</div></article>
+      </body></html>"#;
+
+    #[test]
+    fn only_public_channel_and_post_paths_construct_requests() {
+        for (input, url) in [
+            (
+                "https://t.me/s/Example_Jobs/",
+                "https://t.me/s/example_jobs",
+            ),
+            (
+                "t.me/Example_Jobs/42",
+                "https://t.me/example_jobs/42?embed=1",
+            ),
+            (
+                "https://t.me/s/Example_Jobs/42",
+                "https://t.me/example_jobs/42?embed=1",
+            ),
+        ] {
+            assert_eq!(Target::parse(input).unwrap().preview_url(), url);
+        }
+        for invalid in [
+            "https://t.me.evil.example/jobsboard",
+            "https://t.me@jobs.example/post",
+            "https://t.me:443/example_jobs",
+            "https://t.me/+invite",
+            "https://t.me/c/123/45",
+            "https://t.me/example_jobs/0",
+            "https://t.me/example_jobs/+123",
+            "https://t.me/example_jobs/1/2",
+            "https://t.me/example_jobs/../other",
+            "https://t.me/example_jobs?before=40",
+            "https://t.me/s/12345",
+            "https://t.me/a%2Fbcd",
+        ] {
+            assert!(Target::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn public_messages_keep_owner_permalink_visible_text_and_newest_first() {
+        let channel = Target::parse("https://t.me/s/example_jobs").unwrap();
+        let listings = parse_messages(PAGE, &channel).unwrap();
+        assert_eq!(listings.len(), 2);
+        assert_eq!(listings[0].title, "Another job");
+        assert_eq!(listings[0].description, "Another job\nApply here.");
+        assert_eq!(listings[1].url, "https://t.me/example_jobs/42");
+        assert_eq!(listings[1].description, "QA & Dev\nTest role in a team.");
+        assert!(listings[1].skills.is_empty());
+        assert!(listings[1].company.is_empty());
+    }
+
+    #[test]
+    fn single_post_never_substitutes_a_different_message() {
+        let post = Target::parse("https://t.me/example_jobs/42").unwrap();
+        let listings = parse_messages(PAGE, &post).unwrap();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].title, "QA & Dev");
+        let missing = Target::parse("https://t.me/example_jobs/45").unwrap();
+        assert!(parse_messages(PAGE, &missing).is_err());
+        assert!(parse_messages("<html>unavailable</html>", &post).is_err());
+    }
+}

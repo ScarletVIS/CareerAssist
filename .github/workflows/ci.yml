@@ -1,0 +1,264 @@
+name: CareerAssist CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  core:
+    name: Core and UI
+    outputs:
+      update_url: ${{ steps.channel.outputs.url }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select stable publisher channel
+        id: channel
+        if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.repository.fork && !github.event.repository.private
+        env:
+          UPDATE_KEY: ${{ vars.CAREERASSIST_UPDATE_PUBKEY }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          python3 - <<'PYTHON'
+          import json, os, sys, tomllib
+          from pathlib import Path
+          sys.path.insert(0, ".github/scripts")
+          from release_manifest import stable_version
+          version = stable_version(os.environ["GITHUB_REF_NAME"])
+          desktop = tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"]
+          config = json.loads(Path("src-tauri/tauri.conf.json").read_text())
+          if version != desktop or version != config["version"]:
+              sys.exit("Release tag must match the desktop package and Tauri versions")
+          PYTHON
+          : "${UPDATE_KEY:?Set repository variable CAREERASSIST_UPDATE_PUBKEY}"
+          echo "url=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" >> "$GITHUB_OUTPUT"
+      - name: Install Rust tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all --check
+      - name: Check core
+        run: |
+          cargo +stable clippy --locked -p careerassist --all-targets -- -D warnings
+          cargo +stable test --locked -p careerassist
+      - name: Check frontend and component tests
+        run: |
+          node --input-type=module --check < desktop/app.js
+          for module in desktop/*.mjs desktop/components/*.mjs; do node --check "$module"; done
+          node --test tests/ui/*.test.mjs
+      - name: Compare CLI demo and file input
+        run: |
+          cargo +stable run --locked -p careerassist -- demo "$RUNNER_TEMP/demo.html"
+          cargo +stable run --locked -p careerassist -- report examples/experience.json examples/vacancy.json "$RUNNER_TEMP/report.html"
+          cmp "$RUNNER_TEMP/demo.html" "$RUNNER_TEMP/report.html"
+
+  desktop:
+    name: Linux desktop and Debian package
+    needs: core
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CAREERASSIST_UPDATE_URL: ${{ needs.core.outputs.update_url }}
+      CAREERASSIST_UPDATE_PUBKEY: ${{ needs.core.outputs.update_url && vars.CAREERASSIST_UPDATE_PUBKEY || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential file minisign libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Install Rust tools
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Check desktop and SQLite
+        run: |
+          cargo clippy --release --locked -p careerassist-desktop --features custom-protocol --all-targets -- -D warnings
+          cargo test --release --locked -p careerassist-desktop --features custom-protocol
+      - name: Build Debian package
+        run: |
+          cargo install tauri-cli --version '=2.12.6' --locked
+          python3 scripts/build-deb.py
+      - name: Test version-bound update signatures and manifest
+        run: bash .github/scripts/test-release-manifest.sh
+      - name: Verify package contents
+        run: |
+          packages=(target/release/bundle/deb/*.deb)
+          test "${#packages[@]}" -eq 1
+          test "$(dpkg-deb -f "${packages[0]}" Architecture)" = amd64
+          test "$(dpkg-deb -f "${packages[0]}" Homepage)" = "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          test "$(dpkg-deb -f "${packages[0]}" Description-md5)" = "$(dpkg-deb -f "${packages[0]}" Description | md5sum | cut -d' ' -f1)"
+          dpkg-deb -f "${packages[0]}" Description | python3 -c '
+          import sys
+          summary, body = sys.stdin.buffer.read().decode("ascii").strip().split("\n", 1)
+          assert summary.strip() and body.strip() and "(none)" not in body and "??" not in summary + body
+          '
+          dpkg-deb -x "${packages[0]}" "$RUNNER_TEMP/package"
+          test -x "$RUNNER_TEMP/package/usr/bin/careerassist-desktop"
+          test -f "$RUNNER_TEMP/package/usr/share/applications/CareerAssist.desktop"
+          test -f "$RUNNER_TEMP/package/usr/share/metainfo/app.careerassist.desktop.metainfo.xml"
+          cmp LICENSE "$RUNNER_TEMP/package/usr/share/doc/career-assist/copyright"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: careerassist-linux-amd64
+          path: target/release/bundle/deb/*.deb
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 installer
+    needs: core
+    runs-on: windows-2025
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CAREERASSIST_UPDATE_URL: ${{ needs.core.outputs.update_url }}
+      CAREERASSIST_UPDATE_PUBKEY: ${{ needs.core.outputs.update_url && vars.CAREERASSIST_UPDATE_PUBKEY || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust and Tauri CLI
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          cargo install tauri-cli --version '=2.12.6' --locked
+      - name: Test desktop
+        run: cargo test --release --locked -p careerassist-desktop --features custom-protocol
+      - name: Build NSIS installer
+        run: cargo tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+      - name: Install and verify the application executable
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe)
+          if ($packages.Count -ne 1) { throw "Expected one installer" }
+          $dest = Join-Path $env:RUNNER_TEMP "CareerAssist-check"
+          $process = Start-Process $packages[0].FullName -ArgumentList "/S", "/D=$dest" -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Installer exit code $($process.ExitCode)" }
+          $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $dest "careerassist-desktop.exe")))
+          try {
+            $reader.BaseStream.Position = 0x3c
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw "Expected an x64 PE executable" }
+          } finally { $reader.Dispose() }
+      - name: Check first launch from the Windows installation
+        timeout-minutes: 3
+        shell: pwsh
+        run: ./.github/scripts/check-windows-launch.ps1 -Executable (Join-Path $env:RUNNER_TEMP 'CareerAssist-check/careerassist-desktop.exe')
+      - uses: actions/upload-artifact@v7
+        with:
+          name: careerassist-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal disk image
+    needs: core
+    runs-on: macos-15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CAREERASSIST_UPDATE_URL: ${{ needs.core.outputs.update_url }}
+      CAREERASSIST_UPDATE_PUBKEY: ${{ needs.core.outputs.update_url && vars.CAREERASSIST_UPDATE_PUBKEY || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust targets and Tauri CLI
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          cargo install tauri-cli --version '=2.12.6' --locked
+      - name: Test desktop
+        run: cargo test --release --locked -p careerassist-desktop --features custom-protocol
+      - name: Build universal disk image
+        run: cargo tauri build --ci --target universal-apple-darwin --bundles dmg -- --locked
+      - name: Verify both architectures inside the disk image
+        run: |
+          images=(target/universal-apple-darwin/release/bundle/dmg/*.dmg)
+          test "${#images[@]}" -eq 1
+          hdiutil verify "${images[0]}"
+          mountpoint="$RUNNER_TEMP/careerassist-mount"
+          mkdir "$mountpoint"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "${images[0]}"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          contents="$mountpoint/CareerAssist.app/Contents"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")
+          lipo -verify_arch arm64 x86_64 "$contents/MacOS/$executable"
+          ditto "$mountpoint/CareerAssist.app" "$RUNNER_TEMP/CareerAssist.app"
+      - name: Check first launch from the installed macOS app
+        timeout-minutes: 5
+        run: bash .github/scripts/check-macos-launch.sh "$RUNNER_TEMP/CareerAssist.app"
+      - name: Archive the tested Universal app for Tauri Updater
+        if: needs.core.outputs.update_url != ''
+        run: |
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/CareerAssist.app.tar.gz" -C "$RUNNER_TEMP" CareerAssist.app
+          mkdir "$RUNNER_TEMP/updater-check"
+          tar -xzf "$RUNNER_TEMP/CareerAssist.app.tar.gz" -C "$RUNNER_TEMP/updater-check"
+          contents="CareerAssist.app/Contents"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$RUNNER_TEMP/updater-check/$contents/Info.plist")
+          cmp "$RUNNER_TEMP/updater-check/$contents/MacOS/$executable" "$RUNNER_TEMP/$contents/MacOS/$executable"
+      - uses: actions/upload-artifact@v7
+        if: needs.core.outputs.update_url != ''
+        with:
+          name: careerassist-macos-updater
+          path: ${{ runner.temp }}/CareerAssist.app.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: careerassist-macos-universal
+          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  release:
+    name: Sign packages and publish stable update
+    needs: [core, desktop, windows, macos]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.repository.fork && !github.event.repository.private && needs.core.outputs.update_url != ''
+    runs-on: ubuntu-24.04
+    environment: stable-updates
+    permissions:
+      contents: write
+    concurrency:
+      group: careerassist-stable-channel
+      cancel-in-progress: false
+    env:
+      CAREERASSIST_UPDATE_PUBKEY: ${{ vars.CAREERASSIST_UPDATE_PUBKEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: careerassist-*
+          merge-multiple: true
+          path: packages
+      - name: Install signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          cargo install tauri-cli --version '=2.12.6' --locked
+      - name: Bind signatures to the release version
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing release signing key}"
+          for asset in packages/*.deb packages/*-setup.exe packages/*.app.tar.gz packages/*.dmg; do
+            cargo tauri signer sign --app-version "${GITHUB_REF_NAME#v}" "$asset"
+          done
+      - name: Prepare release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes=".github/release-notes/$GITHUB_REF_NAME.md"
+          if [[ -s "$notes" ]]; then
+            cp "$notes" "$RUNNER_TEMP/notes.md"
+          else
+            gh api -X POST 'repos/{owner}/{repo}/releases/generate-notes' -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$RUNNER_TEMP/notes.md"
+          fi
+      - name: Verify release assets and build the updater manifest
+        run: python3 .github/scripts/release_manifest.py packages "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/notes.md" > packages/latest.json
+      - name: Publish the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish-release.sh packages

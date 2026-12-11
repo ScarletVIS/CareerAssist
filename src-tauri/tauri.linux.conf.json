@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "shortDescription": "Prepare for job applications with your own work history",
+    "longDescription": "Keep your experience, projects and skills in a local profile.\nCompare job requirements with examples from your work, prepare a resume\nand track your applications. CareerAssist is distributed under the MIT license.",
+    "linux": {
+      "deb": {
+        "section": "utils",
+        "desktopTemplate": "linux/CareerAssist.desktop",
+        "files": {
+          "/usr/share/metainfo/app.careerassist.desktop.metainfo.xml": "linux/app.careerassist.desktop.metainfo.xml",
+          "/usr/share/doc/career-assist/copyright": "../LICENSE"
+        }
+      }
+    }
+  }
+}

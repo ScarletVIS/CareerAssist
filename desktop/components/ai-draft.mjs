@@ -1,0 +1,215 @@
+const labels = {
+  ru: {
+    title: "Предложить правку с ИИ", provider: "Провайдер", model: "Имя модели",
+    apiKey: "Ключ Anthropic API",
+    source: "По кнопке ниже модель получит текст из поля «Текст документа».",
+    codex: "Установите официальный Codex CLI и нажмите «Войти через ChatGPT». Вход сохраняется в отдельном профиле Codex для CareerAssist.",
+    login: "Войти через ChatGPT", logout: "Выйти из Codex", signingOut: "Выполняется выход…", signedOut: "Вы вышли из профиля Codex для CareerAssist.",
+    signingIn: "Завершите вход в браузере…", signedIn: "Вход в Codex выполнен.",
+    claude: "Введите ключ из Claude Console и ID доступной вам модели. Запрос оплачивается по тарифу API.",
+    ollama: "Запустите Ollama на этом компьютере и укажите имя установленной локальной модели из ollama list.",
+    send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", ollama: "Передать локальной модели"},
+    response: "Предложенная правка", apply: "Применить к черновику", waiting: "Готовится правка…",
+    ready: "Предложение готово. Проверьте факты перед применением.",
+    changed: "Черновик изменился. Можно запросить новую правку.", applied: "Правка перенесена в черновик.",
+    empty: "Введите текст документа.", needModel: "Введите имя модели.", needKey: "Введите ключ Anthropic API.",
+    emptyReply: "Модель вернула пустой текст.", tooLong: "Сократите текст до 32 000 символов.",
+  },
+  en: {
+    title: "Suggest an edit with AI", provider: "Provider", model: "Model name",
+    apiKey: "Anthropic API key",
+    source: "The button below sends the contents of the Document text field to the selected model.",
+    codex: "Install the official Codex CLI and select Sign in with ChatGPT. Codex keeps a separate sign-in profile for CareerAssist.",
+    login: "Sign in with ChatGPT", logout: "Sign out of Codex", signingOut: "Signing out…", signedOut: "Signed out of the CareerAssist Codex profile.",
+    signingIn: "Complete sign-in in your browser…", signedIn: "Signed in to Codex.",
+    claude: "Enter your Claude Console key and an available model ID. API billing applies.",
+    ollama: "Start Ollama on this computer and enter the installed local model name shown by ollama list.",
+    send: {codex: "Send to OpenAI", claude: "Send to Anthropic", ollama: "Send to local model"},
+    response: "Suggested edit", apply: "Apply to draft", waiting: "Preparing an edit…",
+    ready: "Suggestion ready. Check the facts before applying it.",
+    changed: "The draft has changed. You can request a new suggestion.", applied: "Edit applied to draft.",
+    empty: "Enter document text.", needModel: "Enter a model name.", needKey: "Enter your Anthropic API key.",
+    emptyReply: "The model returned an empty response.", tooLong: "Shorten the draft to 32,000 characters.",
+  },
+};
+
+export function providerError(cause, lang) {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  const [ru, en] = message.split(" / ");
+  if (en && /[А-Яа-яЁё]/u.test(ru)) return lang === "en" ? en : ru;
+  return message;
+}
+
+export function bindProvider(controls, {invoke, lang, isCurrent}, onChange = () => {}) {
+  const {provider, model, key, request, status, help, modelField, keyField, login, logout} = controls;
+  const t = labels[lang] ?? labels.ru;
+  const names = {claude:"", ollama:""};
+  let selected = provider.value;
+
+  function configure() {
+    names[selected] = model.value;
+    selected = provider.value;
+    model.value = names[selected] ?? "";
+    key.value = "";
+    modelField.hidden = selected === "codex";
+    keyField.hidden = selected !== "claude";
+    login.hidden = logout.hidden = selected !== "codex";
+    help.textContent = t[selected];
+    request.textContent = t.send[selected];
+    onChange();
+  }
+  configure();
+  provider.onchange = configure;
+  model.oninput = () => onChange();
+
+  function setBusy(busy) {
+    for (const control of [request, provider, model, key, login, logout]) control.disabled = busy;
+  }
+  async function authenticate(command, waiting, complete) {
+    if (request.disabled || selected !== "codex" || !isCurrent()) return;
+    setBusy(true);
+    status.textContent = waiting;
+    try {
+      await invoke(command);
+      if (isCurrent()) status.textContent = complete;
+    } catch (cause) {
+      if (isCurrent()) status.textContent = providerError(cause, lang);
+    } finally { setBusy(false); }
+  }
+  login.onclick = () => authenticate("ai_login_codex", t.signingIn, t.signedIn);
+  logout.onclick = () => authenticate("ai_logout_codex", t.signingOut, t.signedOut);
+  function options() {
+    if (selected !== "codex" && !model.value.trim()) {
+      status.textContent = t.needModel;
+      model.focus();
+      return null;
+    }
+    if (selected === "claude" && !key.value.trim()) {
+      status.textContent = t.needKey;
+      key.focus();
+      return null;
+    }
+    return {provider:selected, model:selected === "codex" ? null : model.value.trim(),
+      apiKey:selected === "claude" ? key.value.trim() : null};
+  }
+  return {setBusy, options};
+}
+
+export function bindRewrite(controls, ctx) {
+  const {invoke, lang, isCurrent} = ctx;
+  const {draft, request, apply, proposal, result, status} = controls;
+  const t = labels[lang] ?? labels.ru;
+  let original;
+  function clearResult(message = "") {
+    original = undefined;
+    proposal.value = "";
+    result.hidden = true;
+    status.textContent = message;
+  }
+  const settings = bindProvider(controls, ctx, clearResult);
+  draft.addEventListener("input", () => {
+    if (original !== undefined) clearResult(t.changed);
+  });
+  request.onclick = async () => {
+    if (request.disabled || !isCurrent()) return;
+    clearResult();
+    if (!draft.value.trim()) { status.textContent = t.empty; draft.focus(); return; }
+    const options = settings.options();
+    if (!options) return;
+    if (Array.from(draft.value).length > 32_000) {
+      status.textContent = t.tooLong;
+      draft.focus();
+      return;
+    }
+    const source = draft.value;
+    original = source;
+    settings.setBusy(true);
+    status.textContent = t.waiting;
+    try {
+      const reply = await invoke("ai_rewrite", {...options, text:source, language:lang});
+      if (!isCurrent()) return;
+      if (original !== source || draft.value !== source) { clearResult(t.changed); return; }
+      if (!reply?.trim()) throw new Error(t.emptyReply);
+      proposal.value = reply;
+      result.hidden = false;
+      status.textContent = t.ready;
+    } catch (cause) {
+      if (isCurrent() && original === source) clearResult(providerError(cause, lang));
+    } finally {
+      settings.setBusy(false);
+    }
+  };
+
+  apply.onclick = () => {
+    if (result.hidden || !isCurrent()) return;
+    if (draft.value !== original) { clearResult(t.changed); return; }
+    draft.value = proposal.value;
+    draft.dispatchEvent(new Event("input", {bubbles: true}));
+    clearResult(t.applied);
+    draft.focus();
+  };
+}
+
+function el(tag, value) {
+  const item = document.createElement(tag);
+  if (value !== undefined) item.textContent = value;
+  return item;
+}
+function field(title, input) {
+  const label = el("label", title);
+  label.append(input);
+  return label;
+}
+
+export function createProviderFields(lang) {
+  const t = labels[lang] ?? labels.ru;
+  const provider = el("select");
+  for (const [id, title] of [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"], ["claude", "Anthropic · Claude API"]]) {
+    provider.add(new Option(title, id));
+  }
+  const model = el("input");
+  const key = el("input");
+  key.type = "password";
+  for (const input of [model, key]) {
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter") event.preventDefault();
+    });
+  }
+  const keyField = field(t.apiKey, key);
+  const modelField = field(t.model, model);
+  const help = el("p");
+  const login = el("button", t.login);
+  const logout = el("button", t.logout);
+  login.type = logout.type = "button";
+  const account = el("div");
+  account.className = "actions";
+  account.append(login, logout);
+  const request = el("button");
+  request.type = "button";
+  const status = el("p");
+  status.setAttribute("role", "status");
+  return {provider, model, key, login, logout, modelField, keyField, help, request, status,
+    fields:[field(t.provider, provider), help, account, modelField, keyField]};
+}
+
+export function createAiDraft(draft, ctx) {
+  const t = labels[ctx.lang] ?? labels.ru;
+  const details = el("details");
+  const body = el("div");
+  body.className = "workspace-form";
+  const controls = createProviderFields(ctx.lang);
+  const result = el("div");
+  const proposal = el("textarea");
+  proposal.readOnly = true;
+  proposal.rows = 8;
+  const apply = el("button", t.apply);
+  apply.type = "button";
+  result.append(field(t.response, proposal), apply);
+  body.append(...controls.fields, el("p", t.source), controls.request, controls.status, result);
+  details.append(el("summary", t.title), body);
+  bindRewrite({...controls, draft, apply, proposal, result},
+    {invoke: ctx.invoke, lang: ctx.lang, isCurrent: () => details.isConnected && ctx.isCurrent()});
+  return details;
+}

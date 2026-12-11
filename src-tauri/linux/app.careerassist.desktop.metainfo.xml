@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.careerassist.desktop</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>CareerAssist</name>
+  <summary>Prepare for job applications with your own work history</summary>
+  <summary xml:lang="ru">Подготовка к откликам на основе собственного опыта</summary>
+  <description>
+    <p>Keep your experience, projects and skills in a local profile. Compare job requirements with examples from your work, prepare a resume and track your applications.</p>
+    <p xml:lang="ru">Сохраните опыт работы, проекты и навыки в локальном профиле. Сопоставляйте требования вакансий с примерами из своей практики, составляйте резюме и отслеживайте отклики.</p>
+  </description>
+  <developer id="app.careerassist">
+    <name>CareerAssist contributors</name>
+  </developer>
+  <launchable type="desktop-id">CareerAssist.desktop</launchable>
+  <provides><binary>careerassist-desktop</binary></provides>
+</component>

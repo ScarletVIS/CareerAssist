@@ -1,0 +1,281 @@
+import {text, localizePage, localizeError} from "./i18n.mjs";
+import {renderIntake} from "./components/intake.mjs";
+import {renderCatalog} from "./components/catalog.mjs";
+import {renderChat} from "./components/vacancy-chat.mjs";
+import {renderDocuments} from "./components/documents.mjs";
+import {renderFit} from "./components/fit.mjs";
+import {renderWorkspace} from "./components/workspace.mjs";
+import {openImport} from "./components/import.mjs";
+import {bindBackupDialog} from "./components/backup-dialog.mjs";
+import {bindUpdateDialog} from "./components/updates.mjs";
+import {createSkillPicker} from "./components/skill-picker.mjs";
+import {renderExperience} from "./components/experience.mjs";
+import {editCaseDetails} from "./components/case-details.mjs";
+const byId = id => document.getElementById(id);
+async function invoke(command, args) {
+  try {
+    return await window.__TAURI__.core.invoke(command, args);
+  } catch (cause) {
+    throw localizeError(lang, cause);
+  }
+}
+let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
+const t = key => text(lang, key);
+const pages = {jobs: "vacancies", experience: "experience", profile: "profile", applications: "applications"};
+const editor = byId("editor");
+const form = byId("form");
+let library = {vacancies: [], cases: [], skills: []};
+let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
+let editKind, editId, readCaseDetails, saving = false;
+const picker = createSkillPicker({
+  input: byId("skill"),
+  addButton: byId("add-skill"),
+  chips: byId("chips"),
+  suggestions: byId("suggestions"),
+  createButton: button,
+  removeLabel: name => t("remove") + " " + name,
+  onChange: () => message("form-error", "")
+});
+function node(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+function button(text, action, cls) {
+  const b = node("button", text, cls);
+  b.type = "button";
+  b.onclick = action;
+  return b;
+}
+function message(id, text) {
+  const el = byId(id);
+  el.textContent = text;
+  el.hidden = !text;
+}
+function notice(text) {
+  clearTimeout(noticeTimer);
+  byId("notice").textContent = text;
+  noticeTimer = setTimeout(() => { byId("notice").textContent = ""; }, 3200);
+}
+async function refresh() {
+  library = await invoke("library");
+  updateCounts();
+}
+function updateCounts() {
+  byId("jobs-count").textContent = library.vacancies.length;
+}
+let trackerGeneration = 0;
+let trackerSnapshot;
+function showReminders() {
+  if (!trackerSnapshot) return;
+  const {overdue, today} = trackerSnapshot;
+  const messages = [];
+  if (overdue) messages.push(t("overdue") + " · " + overdue);
+  if (today) messages.push(t("today") + " · " + today);
+  byId("due-count").textContent = messages.join(" / ");
+}
+async function refreshReminders() {
+  const request = ++trackerGeneration;
+  try {
+    const snapshot = await invoke("due_counts");
+    if (request !== trackerGeneration) return;
+    trackerSnapshot = snapshot;
+    showReminders();
+  } catch (error) {
+    if (request === trackerGeneration) message("error", String(error));
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refreshReminders();
+});
+setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
+function navigate(next, id = null, versionId = null) {
+  page = next;
+  activeId = id;
+  activeVersion = versionId;
+  const current = ++generation;
+  message("error", "");
+  byId("content").className = "";
+  byId("content").replaceChildren();
+  byId("toolbar").replaceChildren();
+  for (const [tab, target] of Object.entries(pages)) {
+    const owner = page === "documents" && id == null ? "profile" : (["report","documents","chat","catalog","intake"].includes(page) ? "vacancies" : page);
+    const active = target === owner;
+    if (active) byId(tab).setAttribute("aria-current", "page");
+    else byId(tab).removeAttribute("aria-current");
+  }
+  window.scrollTo(0, 0);
+  const isCurrent = () => generation === current;
+  const context = {invoke, lang, library, content: byId("content"), toolbar: byId("toolbar"), isCurrent, back: () => navigate("vacancies")};
+  const showError = error => { if (isCurrent()) message("error", String(error)); };
+  if (page === "intake") {
+    renderIntake({...context, refresh});
+  } else if (page === "catalog") {
+    renderCatalog({...context, afterBatchImport: refresh, afterImport: async result => {
+      await refresh();
+      if (isCurrent()) { navigate("report",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
+    }}).catch(showError);
+  } else if (page === "chat") renderChat({...context,id}).catch(showError);
+  else if (page === "report") showReport(id, current);
+  else if (page === "documents") {
+    const isCurrent = () => generation === current;
+    renderDocuments(id, {invoke, library, lang, toolbar: byId("toolbar"), content: byId("content"),
+      isCurrent, openVersionId: versionId, back: () => navigate(id == null ? "profile" : "vacancies")})
+      .catch(error => { if (isCurrent()) message("error", String(error)); });
+  } else if (page === "profile" || page === "applications") {
+    const isCurrent = () => generation === current;
+    renderWorkspace(page, {invoke, content: byId("content"), toolbar: byId("toolbar"), library, lang, notice, isCurrent, refresh, onTrackerChange: refreshReminders, openDocuments: (id, version) => navigate("documents", id, version)})
+      .then(() => { if (isCurrent() && page === "profile") byId("toolbar").append(button(t("generalResume"), () => navigate("documents"))); })
+      .catch(showError);
+  } else if (page === "experience") {
+    renderExperience({...context, tab: id ?? "workplaces", openTab: tab => navigate("experience", tab),
+      editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
+      openProfile: () => navigate("profile"), refresh, notice}).catch(showError);
+  } else showCollection();
+}
+async function importCollection(kind) {
+  try {
+    await openImport({kind, lang, invoke, notice, afterImport: async () => {
+      await refresh();
+      navigate(page, activeId, activeVersion);
+    }});
+  } catch (error) { message("error", String(error)); }
+}
+
+function showCollection() {
+  const controls = node("div", null, "actions");
+  controls.append(
+    button(t("intake"), () => navigate("intake")),
+    button(t("catalog"), () => navigate("catalog")),
+    button(t("importJob"), () => importCollection("vacancy")),
+    button(t("addJob"), () => edit("vacancies"), "primary")
+  );
+  byId("toolbar").append(node("h1", t("vacancies")), controls);
+  if (!library.vacancies.length) {
+    const empty = node("section", null, "empty");
+    empty.append(node("h2", t("firstJob")), node("p", t("firstJobHelp")));
+    byId("content").append(empty);
+  }
+  for (const item of library.vacancies) {
+    const card = node("article", null, "card");
+    if (item.company) card.append(node("p", item.company, "company"));
+    card.append(node("h3", item.title));
+    const tags = node("div", null, "tags");
+    for (const name of item.skills) tags.append(node("span", name, "tag"));
+    const actions = node("div", null, "actions");
+    actions.append(
+      button(t("openReport"), () => navigate("report", item.id)),
+      button(t("documents"), () => navigate("documents", item.id)),
+      button(t("chat"), () => navigate("chat", item.id)),
+      button(t("edit"), () => edit("vacancies", item))
+    );
+    card.append(tags, actions);
+    byId("content").append(card);
+  }
+}
+async function showReport(id, current) {
+  byId("toolbar").append(button(t("backToJobs"), () => navigate("vacancies")), button(t("addCase"), () => edit("cases")));
+  try {
+    const html = await invoke("report", {id, lang});
+    if (generation !== current) return;
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const content = byId("content");
+    content.className = "report";
+    content.replaceChildren(...doc.querySelector("main").children);
+    const sources = await invoke("vacancy_sources",{id});
+    if (generation !== current) return;
+    for (const source of sources.filter(s => s.description || s.url)) {
+      const original=node("details");
+      original.append(node("summary",t("original")),node("p",source.description),node("small",source.url || source.site));
+      content.append(original);
+    }
+    await renderFit({content, invoke, lang, id, isCurrent: () => generation === current});
+  } catch (error) { if (generation === current) message("error", String(error)); }
+}
+async function edit(kind, item = {}, snapshot) {
+  if (kind === "cases" && !snapshot) {
+    const current = generation;
+    try { snapshot = await invoke("list_experience"); }
+    catch (error) { if (generation === current) message("error", String(error)); return; }
+    if (generation !== current || editor.open) return;
+  }
+  item ??= {};
+  editKind = kind;
+  editId = item.id ?? null;
+  const job = kind === "vacancies";
+  form.reset();
+  message("form-error", "");
+  byId("form-title").textContent = t(job ? (editId ? "editJob" : "newJob") : (editId ? "editCase" : "newCase"));
+  byId("title-label").textContent = t(job ? "jobTitle" : "caseTitle");
+  byId("skills-label").textContent = t(job ? "requiredSkills" : "caseSkills");
+  byId("company-field").hidden = !job;
+  byId("story-fields").hidden = job;
+  for (const name of ["title", "company", "action", "result"]) form.elements.namedItem(name).value = item[name] || "";
+  readCaseDetails = job ? null : editCaseDetails(
+    byId("case-context"), byId("case-reflection"), snapshot, item.id, lang
+  );
+  picker.reset(item.skills || [], library.skills);
+  editor.showModal();
+  form.elements.namedItem("title").focus();
+}
+byId("cancel").onclick = () => { if (!saving) editor.close(); };
+editor.addEventListener("cancel", e => { if (saving) e.preventDefault(); });
+form.onsubmit = async e => {
+  e.preventDefault();
+  if (saving) return;
+  const selected = picker.commit();
+  const existingUnspecified = editKind === "vacancies" && library.vacancies.some(job => job.id === editId && job.skills.length === 0);
+  if (!selected.length && !existingUnspecified) { message("form-error", t("missingSkill")); byId("skill").focus(); return; }
+  const values = new FormData(form);
+  const job = editKind === "vacancies";
+  const item = {id:editId, title:values.get("title"), skills:selected};
+  if (job) item.company = values.get("company");
+  else { item.action = values.get("action"); item.result = values.get("result"); }
+  const submit = form.querySelector('[type="submit"]');
+  saving = true;
+  submit.disabled = true;
+  try {
+    await invoke(job ? "save_vacancy" : "save_case", job ? {item} : {item, details: readCaseDetails()});
+    editor.close();
+    await refresh();
+    navigate(page, activeId, activeVersion);
+    notice(t(job ? "jobSaved" : "caseSaved"));
+  } catch (error) { message(editor.open ? "form-error" : "error", String(error)); }
+  finally { saving = false; submit.disabled = false; }
+};
+for (const [tab, target] of Object.entries(pages)) {
+  byId(tab).onclick = () => navigate(target);
+}
+const language = byId("language");
+const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang});
+language.value = lang;
+localizePage(lang);
+language.onchange = () => {
+  lang = language.value;
+  localStorage.setItem("careerassist.language", lang);
+  localizePage(lang);
+  updates.render();
+  showReminders();
+  navigate(page, activeId, activeVersion);
+};
+refresh().then(() => { navigate("vacancies"); return refreshReminders(); }).catch(e => message("error", String(e)));
+updates.checkInBackground();
+setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
+
+bindBackupDialog({
+  byId, invoke, notice, t,
+  async afterRestore() {
+    // Clear old cards before reloading so a failed read cannot reopen an outdated record.
+    library = {vacancies: [], cases: [], skills: []};
+    updateCounts();
+    navigate("vacancies");
+    try {
+      await refresh();
+      navigate("vacancies");
+      await refreshReminders();
+    } catch (error) {
+      message("error", t("reloadFailed") + " " + String(error));
+    }
+  }
+});

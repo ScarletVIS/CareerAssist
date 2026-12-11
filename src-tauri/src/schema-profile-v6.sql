@@ -1,0 +1,1 @@
+ALTER TABLE profile ADD COLUMN details TEXT NOT NULL DEFAULT '{}';

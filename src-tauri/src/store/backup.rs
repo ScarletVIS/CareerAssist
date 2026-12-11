@@ -1,0 +1,401 @@
+use super::{
+    MAX_SAFE_ID, Result, catalog, chat, documents, experience, fit, intake,
+    workspace::{self, Application, Profile},
+};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+const VERSION: u32 = 5;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Backup {
+    version: u32,
+    skills: Vec<Skill>,
+    vacancies: Vec<Vacancy>,
+    cases: Vec<Case>,
+    profile: Profile,
+    applications: Vec<Application>,
+    documents: Vec<documents::Document>,
+    tracker: workspace::TrackerDetails,
+    fit: fit::BackupFit,
+    experience: Option<experience::Snapshot>,
+    #[serde(rename = "catalogSources")]
+    catalog_sources: Option<Vec<catalog::Source>>,
+    #[serde(rename = "pendingPublications")]
+    pending_publications: Option<Vec<catalog::Pending>>,
+    #[serde(rename = "chatTurns")]
+    chat_turns: Option<Vec<chat::Turn>>,
+    #[serde(rename = "intakeSources")]
+    intake_sources: Option<Vec<intake::Entry>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyBackup {
+    #[serde(rename = "version")]
+    _version: u32,
+    skills: Vec<Skill>,
+    vacancies: Vec<Vacancy>,
+    cases: Vec<Case>,
+    #[serde(default)]
+    profile: Profile,
+    #[serde(default)]
+    applications: Vec<Application>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Skill {
+    id: i64,
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Vacancy {
+    id: i64,
+    title: String,
+    company: String,
+    skill_ids: Vec<i64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Case {
+    id: i64,
+    title: String,
+    action: String,
+    result: String,
+    skill_ids: Vec<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct Summary {
+    pub(crate) vacancies: usize,
+    pub(crate) cases: usize,
+    pub(crate) experience: usize,
+    pub(crate) skills: usize,
+    pub(crate) applications: usize,
+    pub(crate) documents: usize,
+}
+
+impl Backup {
+    fn summary(&self) -> Summary {
+        Summary {
+            vacancies: self.vacancies.len(),
+            cases: self.cases.len(),
+            experience: self.experience.as_ref().map_or(0, |s| s.entries.len()),
+            skills: self.skills.len(),
+            applications: self.applications.len(),
+            documents: self.documents.len(),
+        }
+    }
+
+    fn parse(json: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+        let header: Header = serde_json::from_str(json)
+            .map_err(|error| format!("Не удалось прочитать формат резервной копии: {error}"))?;
+        let backup = match header.version {
+            1 => serde_json::from_str::<LegacyBackup>(json).map(|old| Self {
+                version: VERSION,
+                skills: old.skills,
+                vacancies: old.vacancies,
+                cases: old.cases,
+                profile: old.profile,
+                applications: old.applications,
+                documents: Vec::new(),
+                tracker: Default::default(),
+                fit: Default::default(),
+                experience: Some(Default::default()),
+                catalog_sources: Some(Vec::new()),
+                pending_publications: Some(Vec::new()),
+                chat_turns: Some(Vec::new()),
+                intake_sources: Some(Vec::new()),
+            }),
+            2..=VERSION => serde_json::from_str(json),
+            other => {
+                return Err(format!("Неподдерживаемая версия резервной копии: {other}.").into());
+            }
+        }
+        .map_err(|error| format!("Ошибка структуры резервной копии: {error}"))?;
+        backup.validate()?;
+        Ok(backup)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut skill_ids = HashSet::new();
+        let mut normalized_names = HashSet::new();
+        for skill in &self.skills {
+            valid_id(skill.id, &mut skill_ids)?;
+            let display = skill.name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if display.is_empty() || display != skill.name {
+                return Err("Название навыка пустое или содержит лишние пробелы.".into());
+            }
+            if !normalized_names.insert(display.to_lowercase()) {
+                return Err("В справочнике повторяется название навыка.".into());
+            }
+        }
+        let mut vacancy_ids = HashSet::new();
+        let intake_ids: HashSet<i64> = self
+            .intake_sources
+            .iter()
+            .flatten()
+            .map(|entry| entry.vacancy_id)
+            .collect();
+        for vacancy in &self.vacancies {
+            valid_id(vacancy.id, &mut vacancy_ids)?;
+            valid_card(
+                &vacancy.title,
+                &vacancy.skill_ids,
+                &skill_ids,
+                self.version >= 4 && intake_ids.contains(&vacancy.id),
+            )?;
+        }
+        let mut tracked = HashSet::new();
+        for application in &self.applications {
+            if !vacancy_ids.contains(&application.vacancy_id)
+                || !tracked.insert(application.vacancy_id)
+            {
+                return Err("Отклик связан с неизвестной вакансией или продублирован.".into());
+            }
+        }
+        self.profile.validate_details()?;
+        let mut profile_names = HashSet::new();
+        for name in &self.profile.skills {
+            let key = name.to_lowercase();
+            if !normalized_names.contains(&key) || !profile_names.insert(key) {
+                return Err("В профиле указан неизвестный или повторяющийся навык.".into());
+            }
+        }
+        let mut case_ids = HashSet::new();
+        for case in &self.cases {
+            valid_id(case.id, &mut case_ids)?;
+            valid_card(&case.title, &case.skill_ids, &skill_ids, false)?;
+        }
+        documents::validate(&self.documents, &vacancy_ids, &case_ids, &tracked)?;
+        self.tracker.validate(&tracked)?;
+        fit::validate(&self.fit, &vacancy_ids)?;
+        match (
+            self.version,
+            self.catalog_sources.as_deref(),
+            self.pending_publications.as_deref(),
+            self.chat_turns.as_deref(),
+        ) {
+            (2, None, None, None) if self.documents.iter().all(|doc| doc.vacancy_id.is_some()) => {}
+            (3..=VERSION, Some(sources), Some(pending), Some(turns)) => {
+                catalog::validate(sources, pending, &vacancy_ids)?;
+                chat::validate(turns, &vacancy_ids)?;
+            }
+            _ => {
+                return Err("Ошибка структуры резервной копии: catalogSources / pendingPublications / chatTurns.".into());
+            }
+        }
+        match (self.version, self.intake_sources.as_deref()) {
+            (2 | 3, None) => {}
+            (4..=VERSION, Some(entries)) => intake::validate(entries, &vacancy_ids)?,
+            _ => return Err("Ошибка структуры резервной копии: intakeSources.".into()),
+        }
+        match (self.version, &self.experience) {
+            (2..=4, None) => {}
+            (5, Some(snapshot)) => experience::validate(snapshot, &case_ids, &normalized_names)?,
+            _ => return Err("Ошибка структуры резервной копии: experience.".into()),
+        }
+        Ok(())
+    }
+}
+
+fn valid_id(id: i64, ids: &mut HashSet<i64>) -> Result<()> {
+    if !(1..=MAX_SAFE_ID).contains(&id) || !ids.insert(id) {
+        return Err(format!("Недопустимый или повторяющийся ID: {id}.").into());
+    }
+    Ok(())
+}
+
+fn valid_card(
+    title: &str,
+    links: &[i64],
+    catalog: &HashSet<i64>,
+    allow_unknown_skills: bool,
+) -> Result<()> {
+    if title.trim().is_empty() || (links.is_empty() && !allow_unknown_skills) {
+        return Err("Для каждой карточки нужны название и хотя бы один навык.".into());
+    }
+    let mut seen = HashSet::new();
+    for id in links {
+        if !catalog.contains(id) || !seen.insert(id) {
+            return Err(
+                format!("Карточка содержит неизвестный или повторяющийся навык #{id}.").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn read_links(tx: &Transaction, sql: &str) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+    let mut stmt = tx.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    let mut links = HashMap::<i64, Vec<i64>>::new();
+    while let Some(row) = rows.next()? {
+        links.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    Ok(links)
+}
+
+pub(crate) fn export(conn: &mut Connection) -> Result<String> {
+    let tx = conn.transaction()?;
+    let skills = tx
+        .prepare("SELECT id,name FROM skill ORDER BY id")?
+        .query_map([], |row| {
+            Ok(Skill {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let profile = workspace::get_profile(&tx)?;
+    let applications = workspace::list_applications(&tx)?;
+    let mut vacancy_links = read_links(
+        &tx,
+        "SELECT vacancy_id,skill_id FROM vacancy_skill ORDER BY vacancy_id,skill_id",
+    )?;
+    let mut case_links = read_links(
+        &tx,
+        "SELECT story_id,skill_id FROM story_skill ORDER BY story_id,skill_id",
+    )?;
+    let vacancies = tx
+        .prepare("SELECT id,title,company FROM vacancy ORDER BY id")?
+        .query_map([], |row| {
+            let id = row.get(0)?;
+            Ok(Vacancy {
+                id,
+                title: row.get(1)?,
+                company: row.get(2)?,
+                skill_ids: vacancy_links.remove(&id).unwrap_or_default(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let cases = tx
+        .prepare("SELECT id,title,action,result FROM story ORDER BY id")?
+        .query_map([], |row| {
+            let id = row.get(0)?;
+            Ok(Case {
+                id,
+                title: row.get(1)?,
+                action: row.get(2)?,
+                result: row.get(3)?,
+                skill_ids: case_links.remove(&id).unwrap_or_default(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !vacancy_links.is_empty() || !case_links.is_empty() {
+        return Err("Обнаружена связь навыка с отсутствующей карточкой.".into());
+    }
+    let documents = documents::all(&tx)?;
+    let tracker = workspace::tracker_details(&tx)?;
+    let fit = fit::snapshot(&tx)?;
+    let experience = Some(experience::snapshot(&tx)?);
+    let catalog_sources = Some(catalog::snapshot(&tx)?);
+    let pending_publications = Some(catalog::pending(&tx)?);
+    let chat_turns = Some(chat::snapshot(&tx)?);
+    let intake_sources = Some(intake::snapshot(&tx)?);
+    tx.commit()?;
+    let backup = Backup {
+        version: VERSION,
+        skills,
+        vacancies,
+        cases,
+        profile,
+        applications,
+        documents,
+        tracker,
+        fit,
+        experience,
+        catalog_sources,
+        pending_publications,
+        chat_turns,
+        intake_sources,
+    };
+    backup.validate()?;
+    Ok(serde_json::to_string_pretty(&backup)?)
+}
+
+pub(crate) fn inspect(json: &str) -> Result<Summary> {
+    Ok(Backup::parse(json)?.summary())
+}
+
+pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
+    let backup = Backup::parse(json)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    experience::clear(&tx)?;
+    tx.execute_batch(
+        "DELETE FROM document_version;
+         DELETE FROM application;
+         DELETE FROM profile_skill;
+         DELETE FROM vacancy_skill;
+         DELETE FROM story_skill;
+         DELETE FROM vacancy;
+         DELETE FROM story;
+         DELETE FROM skill;",
+    )?;
+    for skill in &backup.skills {
+        tx.execute(
+            "INSERT INTO skill(id,name,normalized) VALUES (?1,?2,?3)",
+            params![skill.id, skill.name, skill.name.to_lowercase()],
+        )?;
+    }
+    for vacancy in &backup.vacancies {
+        tx.execute(
+            "INSERT INTO vacancy(id,title,company) VALUES (?1,?2,?3)",
+            params![vacancy.id, vacancy.title, vacancy.company],
+        )?;
+        for skill_id in &vacancy.skill_ids {
+            tx.execute(
+                "INSERT INTO vacancy_skill(vacancy_id,skill_id) VALUES (?1,?2)",
+                [vacancy.id, *skill_id],
+            )?;
+        }
+    }
+    for case in &backup.cases {
+        tx.execute(
+            "INSERT INTO story(id,title,action,result) VALUES (?1,?2,?3,?4)",
+            params![case.id, case.title, case.action, case.result],
+        )?;
+        for skill_id in &case.skill_ids {
+            tx.execute(
+                "INSERT INTO story_skill(story_id,skill_id) VALUES (?1,?2)",
+                [case.id, *skill_id],
+            )?;
+        }
+    }
+    if let Some(snapshot) = &backup.experience {
+        experience::restore(&tx, snapshot)?;
+    }
+    workspace::write_profile(&tx, &backup.profile)?;
+    for application in &backup.applications {
+        workspace::write_application(&tx, application)?;
+    }
+    workspace::restore_tracker(&tx, &backup.tracker)?;
+    documents::restore(&tx, &backup.documents)?;
+    fit::restore(&tx, &backup.fit)?;
+    if let (Some(sources), Some(pending), Some(turns)) = (
+        &backup.catalog_sources,
+        &backup.pending_publications,
+        &backup.chat_turns,
+    ) {
+        catalog::restore(&tx, sources, pending)?;
+        chat::restore(&tx, turns)?;
+    }
+    if let Some(entries) = &backup.intake_sources {
+        intake::restore(&tx, entries)?;
+    }
+    tx.commit()?;
+    Ok(backup.summary())
+}
+
+#[cfg(test)]
+mod tests;

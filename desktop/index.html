@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><script type="module" src="app.js"></script></head>
+<body>
+<header><span class="mark" aria-hidden="true"></span><strong>CareerAssist</strong><span class="edition" data-i18n="desktop">Рабочий стол</span>
+<button type="button" id="check-updates" data-i18n="checkUpdates">Проверить обновления</button>
+<button type="button" id="open-backup" data-i18n="backups">Резервные копии</button>
+<select id="language" aria-label="Язык интерфейса" data-label="language"><option lang="ru" value="ru">Русский</option><option lang="en" value="en">English</option></select></header>
+<div class="shell">
+<nav aria-label="Разделы" data-label="navigation">
+<button id="jobs"><span data-i18n="vacancies">Вакансии</span><span id="jobs-count"></span></button>
+<button id="experience" data-i18n="experience">Опыт</button>
+<button id="applications"><span data-i18n="applications">Отклики</span><small id="due-count"></small></button>
+<button id="profile" data-i18n="profile">Профиль</button>
+<section id="update-notification" hidden>
+<p id="update-announcement" role="status"></p>
+<button type="button" id="view-update" data-i18n="viewUpdate">Посмотреть</button>
+</section></nav>
+<main><div id="toolbar"></div><p id="error" role="alert" hidden></p><div id="content"></div></main>
+</div>
+<dialog id="editor" aria-labelledby="form-title"><form id="form">
+<h2 id="form-title"></h2>
+<label><span id="title-label">Название</span><input name="title" required autofocus></label>
+<label id="company-field"><span data-i18n="company">Компания</span><input name="company"></label>
+<div id="story-fields"><div id="case-context"></div><label><span data-i18n="action">Что вы сделали</span><textarea name="action" rows="2"></textarea></label><label><span data-i18n="result">Результат</span><textarea name="result" rows="2"></textarea></label><div id="case-reflection"></div></div>
+<fieldset><legend id="skills-label">Навыки</legend>
+<div id="chips"></div>
+<div class="entry"><input id="skill" aria-labelledby="skills-label" data-placeholder="skillInput" placeholder="Введите навык"><button type="button" id="add-skill" data-i18n="add">Добавить</button></div>
+<div id="suggestions" aria-label="Навыки из коллекции" data-label="availableSkills"></div>
+</fieldset>
+<p id="form-error" role="alert" hidden></p>
+<footer><button type="button" id="cancel" data-i18n="cancel">Отмена</button><button class="primary" type="submit" data-i18n="save">Сохранить</button></footer>
+</form></dialog>
+<dialog id="update-dialog" aria-labelledby="update-heading">
+<h2 id="update-heading" data-i18n="updates">Обновления CareerAssist</h2>
+<p id="update-current"></p>
+<p id="update-status" role="status"></p>
+<p id="update-notes" hidden></p>
+<p id="update-error" role="alert" hidden></p>
+<footer>
+<button type="button" id="close-update" data-i18n="close">Закрыть</button>
+<button type="button" id="defer-update" data-i18n="deferUpdate" hidden>Отложить эту версию</button>
+<button type="button" id="retry-update" data-i18n="retryUpdate" hidden>Проверить ещё раз</button>
+<button type="button" id="prepare-update" class="primary" data-i18n="prepareUpdate" hidden>Установить…</button>
+<button type="button" id="confirm-update" class="primary" data-i18n="confirmUpdate" hidden>Установить и перезапустить</button>
+</footer></dialog>
+<dialog id="backup-dialog" aria-labelledby="backup-heading">
+<h2 id="backup-heading">Резервные копии</h2>
+<div id="backup-options">
+<p data-i18n="backupHelp">Сохраните коллекцию в файл или восстановите её из резервной копии.</p>
+<div class="actions">
+<button class="primary" type="button" id="export-backup" data-i18n="exportCopy">Сохранить копию</button>
+<button type="button" id="choose-backup" data-i18n="chooseCopy">Выбрать файл для восстановления</button>
+</div>
+</div>
+<section id="backup-preview" hidden>
+<p data-i18n="restoreWarning">Восстановление заменит всю коллекцию, включая профиль, места работы, проекты, кейсы, достижения, резюме, чаты по вакансиям, связи с каталогом и историю откликов. Данные, которых нет в копии, будут очищены.</p>
+<dl class="backup-counts">
+<div><dt data-i18n="vacancies">Вакансии</dt><dd id="backup-vacancies"></dd></div>
+<div><dt data-i18n="backupExperience">Места работы, проекты и достижения</dt><dd id="backup-experience"></dd></div>
+<div><dt data-i18n="backupCases">Кейсы</dt><dd id="backup-cases"></dd></div>
+<div><dt data-i18n="backupSkills">Навыки</dt><dd id="backup-skills"></dd></div>
+<div><dt data-i18n="documentVersions">Версии документов</dt><dd id="backup-documents"></dd></div>
+<div><dt data-i18n="applications">Отклики</dt><dd id="backup-applications"></dd></div>
+</dl>
+</section>
+<p id="backup-error" role="alert" hidden></p>
+<footer>
+<button type="button" id="cancel-backup">Закрыть</button>
+<button type="button" class="primary" id="confirm-backup" data-i18n="replace" hidden>Заменить коллекцию</button>
+</footer>
+</dialog>
+<p id="notice" role="status"></p>
+</body></html>

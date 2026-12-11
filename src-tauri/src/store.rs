@@ -1,0 +1,259 @@
+pub(crate) mod backup;
+pub(crate) mod catalog;
+pub(crate) mod chat;
+pub(crate) mod documents;
+pub(crate) mod experience;
+pub(crate) mod fit;
+pub(crate) mod import;
+pub(crate) mod intake;
+mod report;
+mod skills;
+#[cfg(test)]
+mod tests;
+pub(crate) mod workspace;
+
+#[cfg(test)]
+pub(super) use report::report;
+pub(super) use report::report_localized;
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use skills::Owner;
+use std::{path::Path, time::Duration};
+
+// The desktop IPC transports IDs as JavaScript numbers.
+const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub fn open(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON")?;
+    initialize(&mut conn)?;
+    Ok(conn)
+}
+
+fn initialize(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(0..=6).contains(&version) {
+        return Err(
+            format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
+        );
+    }
+    if version == 0 {
+        tx.execute_batch(include_str!("schema.sql"))?;
+    }
+    if version < 2 {
+        tx.execute_batch(include_str!("schema-v2.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("schema-tracker.sql"))?;
+        tx.execute_batch(include_str!("schema-documents.sql"))?;
+        tx.execute_batch(include_str!("schema-fit.sql"))?;
+        tx.execute_batch("PRAGMA user_version = 3")?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("schema-catalog.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("schema-v5.sql"))?;
+    }
+    if version < 6 {
+        tx.execute_batch(include_str!("schema-profile-v6.sql"))?;
+        tx.execute_batch(include_str!("schema-experience-v6.sql"))?;
+        tx.execute_batch("PRAGMA user_version = 6")?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Job {
+    pub id: Option<i64>,
+    pub title: String,
+    pub company: String,
+    pub skills: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Story {
+    pub id: Option<i64>,
+    pub title: String,
+    pub action: String,
+    pub result: String,
+    pub skills: Vec<String>,
+}
+#[derive(Serialize)]
+pub struct Library {
+    pub vacancies: Vec<Job>,
+    pub cases: Vec<Story>,
+    pub skills: Vec<String>,
+}
+
+pub fn save_job(conn: &mut Connection, job: Job) -> Result<i64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let unknown_skills = if job.skills.is_empty()
+        && let Some(id) = job.id
+    {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.vacancy_id=?1
+             AND NOT EXISTS(SELECT 1 FROM vacancy_skill WHERE vacancy_id=i.vacancy_id))",
+            [id],
+            |row| row.get(0),
+        )?
+    } else {
+        false
+    };
+    let id = write_job(&tx, &job, unknown_skills)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+fn write_job(tx: &rusqlite::Transaction, job: &Job, allow_unknown_skills: bool) -> Result<i64> {
+    let title = job.title.trim();
+    if job.skills.is_empty() && !allow_unknown_skills {
+        return Err("Добавьте хотя бы один навык.".into());
+    }
+    if title.is_empty() {
+        return Err("Введите название вакансии.".into());
+    }
+    let id = if let Some(id) = job.id {
+        if tx.execute(
+            "UPDATE vacancy SET title=?1,company=?2 WHERE id=?3",
+            params![title, job.company.trim(), id],
+        )? == 0
+        {
+            return Err("Вакансия не найдена.".into());
+        }
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO vacancy(title,company) VALUES (?1,?2)",
+            params![title, job.company.trim()],
+        )?;
+        tx.last_insert_rowid()
+    };
+    Owner::Vacancy.replace_skills(tx, id, &job.skills)?;
+    Ok(id)
+}
+
+#[cfg(test)]
+pub fn save_story(conn: &mut Connection, story: Story) -> Result<i64> {
+    save_story_with_details(conn, story, None)
+}
+
+pub fn save_story_with_details(
+    conn: &mut Connection,
+    story: Story,
+    details: Option<&experience::StoryDetails>,
+) -> Result<i64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = write_story(&tx, &story)?;
+    if let Some(details) = details {
+        experience::write_story_details(&tx, id, details)?;
+    }
+    tx.commit()?;
+    Ok(id)
+}
+
+fn write_story(tx: &rusqlite::Transaction, story: &Story) -> Result<i64> {
+    let title = story.title.trim();
+    if story.skills.is_empty() {
+        return Err("Добавьте хотя бы один навык.".into());
+    }
+    if title.is_empty() {
+        return Err("Введите название кейса.".into());
+    }
+    let id = if let Some(id) = story.id {
+        if tx.execute(
+            "UPDATE story SET title=?1,action=?2,result=?3 WHERE id=?4",
+            params![title, story.action.trim(), story.result.trim(), id],
+        )? == 0
+        {
+            return Err("Кейс не найден.".into());
+        }
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO story(title,action,result) VALUES (?1,?2,?3)",
+            params![title, story.action.trim(), story.result.trim()],
+        )?;
+        tx.last_insert_rowid()
+    };
+    Owner::Story.replace_skills(tx, id, &story.skills)?;
+    Ok(id)
+}
+
+pub fn library(conn: &mut Connection) -> Result<Library> {
+    let tx = conn.transaction()?;
+    let snapshot = read_library(&tx)?;
+    tx.commit()?;
+    Ok(snapshot)
+}
+
+fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
+    let vacancies = tx
+        .prepare("SELECT id,title,company FROM vacancy ORDER BY id DESC")?
+        .query_map([], |r| {
+            let id = r.get(0)?;
+            Ok(Job {
+                id: Some(id),
+                title: r.get(1)?,
+                company: r.get(2)?,
+                skills: Owner::Vacancy
+                    .skills(tx, id)?
+                    .into_iter()
+                    .map(|s| s.1)
+                    .collect(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let cases = tx
+        .prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
+        .query_map([], |r| {
+            let id = r.get(0)?;
+            Ok(Story {
+                id: Some(id),
+                title: r.get(1)?,
+                action: r.get(2)?,
+                result: r.get(3)?,
+                skills: Owner::Story
+                    .skills(tx, id)?
+                    .into_iter()
+                    .map(|s| s.1)
+                    .collect(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let skills = tx
+        .prepare("SELECT name FROM skill ORDER BY normalized")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Library {
+        vacancies,
+        cases,
+        skills,
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct Deadlines {
+    overdue: u32,
+    today: u32,
+}
+
+pub(crate) fn due_counts(conn: &Connection) -> Result<Deadlines> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FILTER (WHERE d.due_date < date('now','localtime')),
+                COUNT(*) FILTER (WHERE d.due_date = date('now','localtime'))
+         FROM application_deadline d JOIN application a USING (vacancy_id)
+         WHERE a.status <> 'closed'",
+        [],
+        |row| {
+            Ok(Deadlines {
+                overdue: row.get(0)?,
+                today: row.get(1)?,
+            })
+        },
+    )?)
+}

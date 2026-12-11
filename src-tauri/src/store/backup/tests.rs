@@ -1,0 +1,201 @@
+use super::*;
+use crate::store::{open, report};
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn database() -> Connection {
+    open(Path::new(":memory:")).unwrap()
+}
+
+fn example() -> Value {
+    json!({
+        "version": 1,
+        "skills": [{"id": 10, "name":"Rust"}, {"id": 90, "name":"Сети"}, {"id": 130, "name":"SQL"}],
+        "vacancies": [{"id":7, "title":"Platform", "company":"Demo", "skillIds":[10,130]}],
+        "cases": [{"id":8, "title":"Migration", "action":"Measured", "result":"Faster", "skillIds":[10]}],
+        "profile": {"name":"Demo","role":"Engineer","location":"","workFormat":"","summary":"Example profile","skills":["SQL"]},
+        "applications": [{"vacancyId":7,"status":"interview","nextAction":"Prepare example"}]
+    })
+}
+
+#[test]
+fn round_trip_preserves_ids_links_unused_skills_profile_and_tracker() {
+    let mut source = database();
+    let counts = restore(&mut source, &example().to_string()).unwrap();
+    assert_eq!(
+        counts,
+        Summary {
+            vacancies: 1,
+            cases: 1,
+            experience: 0,
+            skills: 3,
+            applications: 1,
+            documents: 0
+        }
+    );
+    let snapshot = export(&mut source).unwrap();
+    let report_before = report(&mut source, 7).unwrap();
+    let data: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(data["version"], 5);
+    for key in ["skills", "vacancies", "cases", "profile", "applications"] {
+        assert_eq!(data[key], example()[key], "{key}");
+    }
+    assert_eq!(inspect(&snapshot).unwrap(), counts);
+    let mut dest = database();
+    restore(&mut dest, &snapshot).unwrap();
+    assert_eq!(export(&mut dest).unwrap(), snapshot);
+    assert_eq!(report(&mut dest, 7).unwrap(), report_before);
+}
+
+#[test]
+fn empty_library_and_copy_without_workspace_fields_can_be_restored() {
+    let mut db = database();
+    let empty_copy = export(&mut db).unwrap();
+    restore(&mut db, &example().to_string()).unwrap();
+    let mut legacy = example();
+    legacy.as_object_mut().unwrap().remove("applications");
+    legacy.as_object_mut().unwrap().remove("profile");
+    restore(&mut db, &legacy.to_string()).unwrap();
+    let after: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    assert_eq!(after["applications"], json!([]));
+    assert_eq!(after["profile"]["skills"], json!([]));
+    restore(&mut db, &empty_copy).unwrap();
+    assert_eq!(export(&mut db).unwrap(), empty_copy);
+}
+
+#[test]
+fn invalid_json_references_and_versions_leave_data_untouched() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    let before = export(&mut db).unwrap();
+    for (pointer, replacement) in [
+        ("/version", json!(6)),
+        ("/skills/1/id", json!(10)),
+        ("/cases/0/id", json!(9_007_199_254_740_993_i64)),
+        ("/skills/1/name", json!("RUST")),
+        ("/cases/0/skillIds", json!([11])),
+        ("/vacancies/0/skillIds", json!([10, 10])),
+        ("/vacancies/0/title", json!(" ")),
+        ("/profile/skills", json!(["unknown"])),
+        ("/applications/0/vacancyId", json!(11)),
+        ("/applications/0/status", json!("invalid")),
+    ] {
+        let mut data = example();
+        *data.pointer_mut(pointer).unwrap() = replacement;
+        let input = data.to_string();
+        assert!(inspect(&input).is_err(), "{pointer}");
+        assert!(restore(&mut db, &input).is_err(), "{pointer}");
+    }
+    for input in ["", "{", "null", "{}"] {
+        assert!(inspect(input).is_err());
+        assert!(restore(&mut db, input).is_err());
+    }
+    assert_eq!(export(&mut db).unwrap(), before);
+}
+
+#[test]
+fn write_failure_rolls_back_replacement() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    let before = export(&mut db).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_restore BEFORE INSERT ON story BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END").unwrap();
+    let mut replacement = example();
+    replacement["vacancies"][0]["title"] = json!("Changed");
+    assert!(restore(&mut db, &replacement.to_string()).is_err());
+    assert_eq!(export(&mut db).unwrap(), before);
+}
+
+#[test]
+fn phase_two_backup_preserves_sent_text_deadline_history_and_fit() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    workspace::save_tracked_application(
+        &mut db,
+        Application {
+            vacancy_id: 7,
+            status: workspace::Status::Interview,
+            next_action: "Meet team".into(),
+        },
+        Some("2020-02-29".into()),
+    )
+    .unwrap();
+    let version = documents::save(
+        &mut db,
+        serde_json::from_value(json!({
+            "vacancyId":7, "kind":"resume", "body":"Measured the outcome", "caseIds":[8]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    documents::mark_sent(&mut db, 7, version.id).unwrap();
+    db.execute("UPDATE story SET title='Revised example' WHERE id=8", [])
+        .unwrap();
+    fit::save(
+        &db,
+        None,
+        &serde_json::from_value(json!({"months":36})).unwrap(),
+    )
+    .unwrap();
+    fit::save(
+        &db,
+        Some(7),
+        &serde_json::from_value(json!({"months":48})).unwrap(),
+    )
+    .unwrap();
+    let snapshot = export(&mut db).unwrap();
+    let raw: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(raw["documents"][0]["sources"][0]["title"], "Migration");
+    assert!(raw["documents"][0]["sentAt"].is_number());
+    assert_eq!(raw["tracker"]["events"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["fit"]["vacancies"][0]["conditions"]["months"], 48);
+
+    restore(&mut db, &example().to_string()).unwrap();
+    assert_eq!(inspect(&export(&mut db).unwrap()).unwrap().documents, 0);
+    assert_eq!(super::super::due_counts(&db).unwrap().overdue, 0);
+    restore(&mut db, &snapshot).unwrap();
+    assert_eq!(super::super::due_counts(&db).unwrap().overdue, 1);
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+    for path in [
+        "/documents/0/sources/0/id",
+        "/tracker/events/0/vacancyId",
+        "/fit/vacancies/0/vacancyId",
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = json!(999);
+        assert!(inspect(&bad.to_string()).is_err(), "{path}");
+        assert!(restore(&mut db, &bad.to_string()).is_err(), "{path}");
+    }
+    let mut incomplete = raw;
+    incomplete.as_object_mut().unwrap().remove("documents");
+    assert!(restore(&mut db, &incomplete.to_string()).is_err());
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+}
+
+#[test]
+fn v4_restores_imported_vacancy_without_skills_and_replaces_new_experience() {
+    let mut db = database();
+    let draft = serde_json::from_value(json!({
+        "title":"Analyst", "company":"Sample", "skills":[], "description":"Research",
+        "url":"https://example.org/job"
+    }))
+    .unwrap();
+    intake::save(&mut db, &draft).unwrap();
+    let mut old: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    old["version"] = json!(4);
+    old.as_object_mut().unwrap().remove("experience");
+
+    experience::save(
+        &mut db,
+        serde_json::from_value(json!({
+            "kind":"project", "title":"Example project", "skills":["SQL"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inspect(&export(&mut db).unwrap()).unwrap().experience, 1);
+    let restored = restore(&mut db, &old.to_string()).unwrap();
+    assert_eq!((restored.vacancies, restored.experience), (1, 0));
+    let upgraded: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    assert_eq!(upgraded["intakeSources"], old["intakeSources"]);
+    assert_eq!(upgraded["experience"]["entries"], json!([]));
+}

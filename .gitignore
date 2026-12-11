@@ -1,0 +1,7 @@
+/target/
+/private/
+/report.html
+/src-tauri/gen/
+/.aws/
+/.codex/
+__pycache__/

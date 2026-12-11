@@ -1,0 +1,236 @@
+//! HH search yields requirement/responsibility snippets. A vacancy URL requests the
+//! detail resource, which supplies the full description and structured key skills.
+use crate::boards::{Listing, plain, response_bytes};
+use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect, retry};
+use serde::Deserialize;
+use std::time::Duration;
+
+const API: &str = "https://api.hh.ru/vacancies";
+const INPUT: &str = "Введите запрос или HTTPS-ссылку hh.ru на вакансию или поиск. / Enter search terms or an HTTPS hh.ru vacancy or search URL.";
+const CONTACT: &str = "Укажите контактную почту разработчика приложения hh.ru. / Enter the hh.ru application developer’s contact email.";
+const FORMAT: &str = "Не удалось прочитать ответ hh.ru. / Unexpected hh.ru response.";
+const NETWORK: &str = "Не удалось связаться с api.hh.ru. / Could not connect to api.hh.ru.";
+
+struct Query {
+    endpoint: Url,
+    vacancy: Option<String>,
+}
+
+fn numeric_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn endpoint(input: &str, limit: u32) -> Result<Query, String> {
+    let input = input.trim();
+    if !(1..=100).contains(&limit)
+        || input.is_empty()
+        || input.len() > 4096
+        || input.chars().any(char::is_control)
+    {
+        return Err(INPUT.into());
+    }
+    let mut endpoint = Url::parse(API).expect("fixed HTTPS API URL");
+    if input.contains("://") || input.starts_with("//") {
+        let link = Url::parse(input).map_err(|_| INPUT)?;
+        if link.scheme() != "https"
+            || !link
+                .domain()
+                .is_some_and(|h| h == "hh.ru" || h.ends_with(".hh.ru"))
+            || link.port().is_some()
+            || !link.username().is_empty()
+            || link.password().is_some()
+            || input.contains('\\')
+        {
+            return Err(INPUT.into());
+        }
+        let path = link.path().trim_end_matches('/');
+        if let Some(id) = path.strip_prefix("/vacancy/").filter(|id| numeric_id(id)) {
+            endpoint.set_path(&format!("/vacancies/{id}"));
+            return Ok(Query {
+                endpoint,
+                vacancy: Some(id.into()),
+            });
+        }
+        if path != "/search/vacancy" {
+            return Err(INPUT.into());
+        }
+        for (key, value) in link.query_pairs() {
+            let name = match key.as_ref() {
+                "text" | "area" | "metro" | "search_field" | "experience" | "employment" | "schedule"
+                | "professional_role" | "industry" | "employer_id" | "currency" | "salary" | "only_with_salary"
+                | "period" | "date_from" | "date_to" | "order_by" | "page" | "label" | "work_format"
+                | "employment_form" | "working_hours" | "work_schedule_by_days" | "excluded_text" | "no_magic" => key.as_ref(),
+                "search_period" if value == "0" => continue,
+                "search_period" => "period",
+                "items_on_page" | "per_page" | "from" | "hhtmFrom" | "hhtmFromLabel" | "enable_snippets"
+                | "ored_clusters" | "clusters" | "L_save_area" | "customDomain" => continue,
+                k if k.starts_with("utm_") => continue,
+                _ => return Err("В ссылке hh.ru есть неподдерживаемый фильтр. Введите запрос или измените ссылку. / Unsupported hh.ru search filter. Enter search terms or edit the URL.".into()),
+            };
+            if !value.is_empty() {
+                endpoint.query_pairs_mut().append_pair(name, &value);
+            }
+        }
+    } else {
+        endpoint.query_pairs_mut().append_pair("text", input);
+    }
+    endpoint
+        .query_pairs_mut()
+        .append_pair("per_page", &limit.to_string());
+    Ok(Query {
+        endpoint,
+        vacancy: None,
+    })
+}
+
+fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, String> {
+    let contact = contact.trim();
+    let (local, domain) = contact.split_once('@').ok_or(CONTACT)?;
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || contact.len() > 254
+        || !contact
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'\\'))
+    {
+        return Err(CONTACT.into());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+        .retry(retry::never())
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| NETWORK)?;
+    let request = client
+        .get(query.endpoint.clone())
+        .header(
+            "HH-User-Agent",
+            format!("CareerAssist/{} ({contact})", env!("CARGO_PKG_VERSION")),
+        )
+        .header("Accept", "application/json");
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok(request);
+    }
+    if token.len() > 4096 || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
+        return Err(
+            "Проверьте токен приложения hh.ru. / Check the hh.ru application token.".into(),
+        );
+    }
+    Ok(request.bearer_auth(token))
+}
+
+fn response_error(status: StatusCode) -> String {
+    let detail = match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+            "Доступ отклонён. Проверьте токен приложения и контакт разработчика. При запросе CAPTCHA откройте hh.ru. / Access denied. Check the application token and developer contact. Open hh.ru if CAPTCHA is required."
+        }
+        StatusCode::TOO_MANY_REQUESTS => {
+            "Достигнут лимит запросов. Попробуйте позже. / Rate limit reached. Try again later."
+        }
+        StatusCode::NOT_FOUND => {
+            "Вакансия не найдена или недоступна. / Vacancy unavailable or not found."
+        }
+        _ => "Не удалось получить вакансии. / Could not load vacancies.",
+    };
+    format!("hh.ru HTTP {}. {detail}", status.as_u16())
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Snippet {
+    requirement: Option<String>,
+    responsibility: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Vacancy {
+    id: String,
+    name: String,
+    employer: Option<Name>,
+    closed_for_applicants: bool,
+    archived: Option<bool>,
+    description: Option<String>,
+    snippet: Option<Snippet>,
+    #[serde(default)]
+    key_skills: Vec<Name>,
+}
+
+impl Vacancy {
+    fn listing(self) -> Result<Option<Listing>, String> {
+        if self.closed_for_applicants || self.archived == Some(true) {
+            return Ok(None);
+        }
+        if !numeric_id(&self.id) || self.name.trim().is_empty() {
+            return Err(FORMAT.into());
+        }
+        let description = match self.description {
+            Some(full) => plain(&full),
+            None => {
+                let snippet = self.snippet.unwrap_or_default();
+                [snippet.requirement, snippet.responsibility]
+                    .into_iter()
+                    .flatten()
+                    .map(|part| plain(&part))
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            }
+        };
+        Ok(Some(Listing {
+            title: self.name,
+            company: self.employer.map(|e| e.name).unwrap_or_default(),
+            description,
+            url: format!("https://hh.ru/vacancy/{}", self.id),
+            skills: self.key_skills.into_iter().map(|s| s.name).collect(),
+        }))
+    }
+}
+
+fn listings(query: &Query, bytes: &[u8], limit: usize) -> Result<Vec<Listing>, String> {
+    if let Some(id) = &query.vacancy {
+        let row: Vacancy = serde_json::from_slice(bytes).map_err(|_| FORMAT)?;
+        if row.id != *id {
+            return Err(FORMAT.into());
+        }
+        return Ok(row.listing()?.into_iter().collect());
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        items: Vec<Vacancy>,
+    }
+    let page: Page = serde_json::from_slice(bytes).map_err(|_| FORMAT)?;
+    page.items
+        .into_iter()
+        .filter_map(|row| row.listing().transpose())
+        .take(limit)
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) async fn headhunter_vacancies(
+    input: String,
+    token: String,
+    contact: String,
+    limit: u32,
+) -> Result<Vec<Listing>, String> {
+    let query = endpoint(&input, limit)?;
+    let response = request(&query, &contact, &token)?
+        .send()
+        .await
+        .map_err(|_| NETWORK)?;
+    if !response.status().is_success() {
+        return Err(response_error(response.status()));
+    }
+    listings(&query, &response_bytes(response).await?, limit as usize)
+}
+
+#[cfg(test)]
+mod tests;

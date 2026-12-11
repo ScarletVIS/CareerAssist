@@ -1,0 +1,422 @@
+//! Text-only sessions in the official Codex CLI's stdio app-server.
+use serde_json::{Value, json};
+use std::{
+    env, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
+    time::timeout,
+};
+
+const SETUP: &str = "Установите Codex CLI 0.170.0 или новее. Для нестандартного пути задайте CAREERASSIST_CODEX_BIN. / Install Codex CLI 0.170.0 or later, or set CAREERASSIST_CODEX_BIN to its executable.";
+const LOGIN: &str = "Войдите в ChatGPT через кнопку подключения Codex. / Sign in to ChatGPT using the Codex connection button.";
+const START: &str = "Не удалось запустить Codex. / Could not start Codex.";
+const ISOLATION: &str = "Codex не подтвердил изоляцию текстового сеанса. Обновите CLI и проверьте его настройки. / Codex could not confirm a text-only session. Update the CLI and check its configuration.";
+const RESPONSE: &str = "Не удалось получить текст из Codex. Проверьте подключение и доступ к модели. / Could not obtain a response from Codex. Check your connection and model access.";
+const LIMIT: &str = "Время ожидания Codex истекло. / Codex timed out.";
+const MAX_LINE: u64 = 2 * 1024 * 1024;
+const MAX_TEXT: usize = 128 * 1024;
+
+fn executable(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    // Execute native programs directly. Do not pass input to a Windows .cmd wrapper.
+    #[cfg(windows)]
+    if !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.metadata().ok()?.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    // Shell/npm launchers can leave a detached native process after a timeout.
+    // Run the actual CLI binary so dropping the Child terminates the session.
+    let mut magic = [0u8; 4];
+    io::Read::read_exact(&mut std::fs::File::open(&path).ok()?, &mut magic).ok()?;
+    #[cfg(windows)]
+    let native = magic.starts_with(b"MZ");
+    #[cfg(target_os = "macos")]
+    let native = matches!(
+        u32::from_be_bytes(magic),
+        0xfeed_face
+            | 0xcefa_edfe
+            | 0xfeed_facf
+            | 0xcffa_edfe
+            | 0xcafe_babe
+            | 0xbeba_feca
+            | 0xcafe_babf
+            | 0xbfba_feca
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let native = &magic == b"\x7fELF";
+    if !native {
+        return None;
+    }
+    path.canonicalize().ok()
+}
+
+fn find_cli() -> Result<PathBuf, String> {
+    if let Some(path) = env::var_os("CAREERASSIST_CODEX_BIN") {
+        return executable(path.into()).ok_or_else(|| SETUP.into());
+    }
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
+    if let Some(home) = env::home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".codex/packages/standalone/current/bin"));
+    }
+    #[cfg(target_os = "macos")]
+    dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+    dirs.into_iter()
+        .find_map(|dir| executable(dir.join(name)))
+        .ok_or_else(|| SETUP.into())
+}
+
+fn start_command(binary: &Path, state_dir: &Path, cwd: &Path) -> Result<Command, String> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(state_dir).map_err(|_| START)?;
+    let mut cmd = Command::new(binary);
+    cmd.env_clear()
+        .env("CODEX_HOME", state_dir)
+        .current_dir(cwd)
+        .kill_on_drop(true)
+        .stderr(Stdio::null());
+    // Keep the OS facilities for TLS, the system browser, and the user's credential store.
+    // In particular, never pass API keys, provider URL overrides or Codex harness variables.
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "WINDIR",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    Ok(cmd)
+}
+
+async fn auth_command(
+    state_dir: &Path,
+    args: &[&str],
+    seconds: u64,
+    failure: &str,
+) -> Result<(), String> {
+    let cwd = tempfile::tempdir().map_err(|_| START)?;
+    let mut cmd = start_command(&find_cli()?, state_dir, cwd.path())?;
+    let status = timeout(
+        Duration::from_secs(seconds),
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| LIMIT)?
+    .map_err(|_| START)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(failure.into())
+    }
+}
+
+pub(super) async fn login(state_dir: &Path) -> Result<(), String> {
+    auth_command(
+        state_dir,
+        &["login", "-c", "forced_login_method=\"chatgpt\""],
+        300,
+        LOGIN,
+    )
+    .await
+}
+
+pub(super) async fn logout(state_dir: &Path) -> Result<(), String> {
+    auth_command(
+        state_dir,
+        &["logout"],
+        30,
+        "Не удалось завершить сеанс Codex. / Could not sign out of Codex.",
+    )
+    .await
+}
+
+struct Protocol<R, W> {
+    input: W,
+    output: BufReader<R>,
+}
+
+impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
+    async fn send(&mut self, value: Value) -> Result<(), String> {
+        let mut bytes = serde_json::to_vec(&value).map_err(|_| RESPONSE)?;
+        bytes.push(b'\n');
+        self.input.write_all(&bytes).await.map_err(|_| RESPONSE)?;
+        self.input.flush().await.map_err(|_| RESPONSE.into())
+    }
+
+    async fn next(&mut self) -> Result<Value, String> {
+        let mut line = Vec::new();
+        let read = (&mut self.output)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| RESPONSE)?;
+        if read == 0 || read as u64 > MAX_LINE {
+            return Err(RESPONSE.into());
+        }
+        let msg: Value = serde_json::from_slice(&line).map_err(|_| RESPONSE)?;
+        if msg.get("method").is_some() && msg.get("id").is_some() {
+            // No authorization callbacks, interactive tools or client-side execution.
+            return Err(ISOLATION.into());
+        }
+        Ok(msg)
+    }
+
+    async fn request(&mut self, id: u32, method: &str, params: Value) -> Result<Value, String> {
+        self.send(json!({"id":id,"method":method,"params":params}))
+            .await?;
+        loop {
+            let msg = self.next().await?;
+            if msg["id"] == id {
+                return msg.get("result").cloned().ok_or_else(|| RESPONSE.into());
+            }
+        }
+    }
+
+    async fn run(&mut self, prompt: String, cwd: &Path) -> Result<String, String> {
+        self.request(
+            1,
+            "initialize",
+            json!({
+                "clientInfo":{"name":"careerassist","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":true}
+            }),
+        )
+        .await?;
+        self.send(json!({"method":"initialized"})).await?;
+        let account = self
+            .request(2, "account/read", json!({"refreshToken":false}))
+            .await?;
+        if account["account"]["type"] != "chatgpt" {
+            return Err(LOGIN.into());
+        }
+        let servers = self
+            .request(3, "mcpServerStatus/list", json!({"limit":1}))
+            .await?;
+        if servers["data"] != json!([]) || !servers["nextCursor"].is_null() {
+            return Err(ISOLATION.into());
+        }
+        let session = self.request(4,"thread/start",json!({
+            "cwd":cwd,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never",
+            "ephemeral":true,"environments":[],"selectedCapabilityRoots":[],"dynamicTools":[],
+            "baseInstructions":"You are a text editor. Work only with the text supplied in the user's message.",
+        })).await?;
+        let thread_id = isolated_thread(&session)?;
+        self.send(json!({"id":5,"method":"turn/start","params":{
+            "threadId":thread_id,"environments":[],
+            "input":[{"type":"text","text":prompt}]
+        }}))
+        .await?;
+        let mut last_answer = None;
+        loop {
+            let msg = self.next().await?;
+            if msg["id"] == 5 && msg.get("error").is_some() {
+                return Err(RESPONSE.into());
+            }
+            let params = &msg["params"];
+            if params["threadId"] != thread_id {
+                continue;
+            }
+            match msg["method"].as_str() {
+                Some("item/completed") => {
+                    let item = &params["item"];
+                    if item["type"] == "agentMessage"
+                        && (item["phase"].is_null() || item["phase"] == "final_answer")
+                    {
+                        let answer = item["text"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty() && s.len() <= MAX_TEXT)
+                            .ok_or(RESPONSE)?;
+                        last_answer = Some(answer.trim().to_owned());
+                    }
+                }
+                Some("turn/completed") => {
+                    if params["turn"]["status"] == "completed" {
+                        return last_answer.ok_or_else(|| RESPONSE.into());
+                    }
+                    return Err(RESPONSE.into());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn isolated_thread(response: &Value) -> Result<&str, String> {
+    let thread = &response["thread"];
+    if thread["ephemeral"] != true
+        || thread["environments"] != json!([])
+        || response["modelProvider"] != "openai"
+        || response["approvalPolicy"] != "never"
+        || response["sandbox"]["type"] != "readOnly"
+        || response["sandbox"]["networkAccess"] != false
+        || response["instructionSources"] != json!([])
+    {
+        return Err(ISOLATION.into());
+    }
+    thread["id"].as_str().ok_or_else(|| ISOLATION.into())
+}
+
+pub(super) async fn generate(prompt: String, state_dir: &Path) -> Result<String, String> {
+    let binary = find_cli()?;
+    let cwd = tempfile::tempdir().map_err(|_| START)?;
+    let mut cmd = start_command(&binary, state_dir, cwd.path())?;
+    cmd.args(["app-server", "--stdio", "--strict-config"]);
+    for setting in [
+        "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",
+        "approval_policy=\"never\"",
+        "web_search=\"disabled\"",
+        "forced_login_method=\"chatgpt\"",
+        "project_doc_max_bytes=0",
+        "skills.include_instructions=false",
+        "skills.bundled.enabled=false",
+        "features.skip_host_skill_discovery=true",
+        "features.shell_tool=false",
+        "features.view_image=false",
+        "features.plugins=false",
+        "features.apps=false",
+        "features.hooks=false",
+        "features.memories=false",
+        "features.skill_search=false",
+        "features.multi_agent_v2=false",
+        "agents.enabled=false",
+        "analytics.enabled=false",
+        "feedback.enabled=false",
+    ] {
+        cmd.args(["-c", setting]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                SETUP
+            } else {
+                START
+            }
+        })?;
+    let mut protocol = Protocol {
+        input: child.stdin.take().ok_or(START)?,
+        output: BufReader::new(child.stdout.take().ok_or(START)?),
+    };
+    let result = timeout(Duration::from_secs(120), protocol.run(prompt, cwd.path())).await;
+    drop(protocol);
+    let _ = child.kill().await;
+    result.map_err(|_| LIMIT.to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unverified_thread_never_receives_the_draft() {
+        let session = json!({"thread":{"id":"demo","ephemeral":true,"environments":[]},
+            "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
+            "instructionSources":[]});
+        assert_eq!(isolated_thread(&session).unwrap(), "demo");
+        for (field, wrong) in [
+            ("/thread/environments", Value::Null),
+            ("/thread/environments", json!(["local"])),
+            ("/thread/ephemeral", json!(false)),
+            ("/sandbox/networkAccess", json!(true)),
+            ("/sandbox/networkAccess", Value::Null),
+            ("/instructionSources", json!(["personal.md"])),
+            ("/modelProvider", json!("other")),
+            ("/approvalPolicy", json!("on-request")),
+        ] {
+            let mut unsafe_session = session.clone();
+            *unsafe_session.pointer_mut(field).unwrap() = wrong;
+            assert!(isolated_thread(&unsafe_session).is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_protocol_releases_only_the_final_answer_after_isolated_handshake() {
+        let session = json!({"thread":{"id":"t","ephemeral":true,"environments":[]},
+            "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
+            "instructionSources":[]});
+        let messages = [
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
+            json!({"id":3,"result":{"data":[],"nextCursor":null}}),
+            json!({"id":4,"result":session}),
+            json!({"id":5,"result":{"turn":{"id":"one"}}}),
+            json!({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"commentary","text":"Working"}}}),
+            json!({"method":"item/completed","params":{"threadId":"other","item":{"type":"agentMessage","text":"Other session"}}}),
+            json!({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"Revised résumé"}}}),
+            json!({"method":"turn/completed","params":{"threadId":"t","turn":{"status":"completed"}}}),
+        ];
+        let wire = messages
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut requests = Vec::new();
+        let mut protocol = Protocol {
+            input: &mut requests,
+            output: BufReader::new(wire.as_bytes()),
+        };
+        let answer = protocol
+            .run("Synthetic application".into(), Path::new("empty"))
+            .await
+            .unwrap();
+        assert_eq!(answer, "Revised résumé");
+        let lines: Vec<Value> = String::from_utf8(requests)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            lines.last().unwrap()["params"]["input"][0]["text"],
+            "Synthetic application"
+        );
+        assert!(
+            lines[..lines.len() - 1]
+                .iter()
+                .all(|m| !m.to_string().contains("Synthetic application"))
+        );
+    }
+}

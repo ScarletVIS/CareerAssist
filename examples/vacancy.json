@@ -1,0 +1,16 @@
+{
+  "data": {
+    "title": "Backend Engineer",
+    "company": "Студия расписаний",
+    "analysis": {
+      "status": "done",
+      "skills": [
+        {"skillId": 10, "name": "Rust", "required": true, "years": 2},
+        {"skillId": 20, "name": "PostgreSQL", "required": true, "anyOf": 1},
+        {"skillId": 21, "name": "MySQL", "required": true, "anyOf": 1},
+        {"skillId": 30, "name": "Kafka", "required": true},
+        {"skillId": 40, "name": "OpenTelemetry", "required": false}
+      ]
+    }
+  }
+}

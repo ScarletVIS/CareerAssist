@@ -6,12 +6,15 @@ use std::collections::HashSet;
 const NOT_FOUND: &str = "Поиск LinkedIn не найден. / LinkedIn search not found.";
 const CHECKPOINT_LIMIT: usize = 200;
 const INBOX_LIMIT: usize = 100;
-const LIST: &str = "SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
+const NOT_IMPORTED: &str = "NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
+    AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url)";
+
+fn list_query() -> String {
+    format!("SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
     CASE WHEN s.enabled=1 THEN MAX(s.next_at,c.blocked_until) ELSE s.next_at END,s.last_error,
-    (SELECT count(*) FROM linkedin_search_post p WHERE p.search_id=s.id AND p.dismissed=0
-       AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
-       AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url))
-    FROM linkedin_search s CROSS JOIN linkedin_cooldown c";
+    (SELECT count(*) FROM linkedin_search_post p WHERE p.search_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED})
+    FROM linkedin_search s CROSS JOIN linkedin_cooldown c")
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,13 +54,17 @@ fn read_search(row: &rusqlite::Row<'_>) -> rusqlite::Result<Search> {
 }
 
 fn search(conn: &Connection, id: i64) -> Result<Search> {
-    conn.query_row(&format!("{LIST} WHERE s.id=?1"), [id], read_search)
-        .optional()?
-        .ok_or_else(|| NOT_FOUND.into())
+    conn.query_row(
+        &format!("{} WHERE s.id=?1", list_query()),
+        [id],
+        read_search,
+    )
+    .optional()?
+    .ok_or_else(|| NOT_FOUND.into())
 }
 
 pub(crate) fn list(conn: &Connection) -> Result<Vec<Search>> {
-    let mut stmt = conn.prepare(&format!("{LIST} ORDER BY s.id"))?;
+    let mut stmt = conn.prepare(&format!("{} ORDER BY s.id", list_query()))?;
     Ok(stmt
         .query_map([], read_search)?
         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -114,6 +121,7 @@ pub(crate) fn remove(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT s.id FROM linkedin_search s CROSS JOIN linkedin_cooldown c
@@ -177,6 +185,72 @@ pub(crate) fn block_until(conn: &Connection, unix_seconds: i64) -> Result<i64> {
     )?)
 }
 
+pub(crate) fn reuse_descriptions(conn: &Connection, rows: &mut [Draft]) -> Result<()> {
+    let mut saved = conn.prepare(
+        "SELECT description, CASE WHEN reviewed_url IS NULL OR reviewed_url=url
+            THEN reviewed_description END
+         FROM vacancy_intake WHERE url<>'' AND url=?1",
+    )?;
+    let mut queued = conn.prepare(
+        "SELECT draft FROM linkedin_search_post
+         WHERE search_id IN (SELECT id FROM linkedin_search) AND url=?1 AND has_description=1
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    for row in rows {
+        if !row.description.trim().is_empty() || !crate::linkedin::is_canonical_posting(&row.url) {
+            continue;
+        }
+        let source = saved
+            .query_row([&row.url], |entry| {
+                Ok((
+                    entry.get::<_, String>(0)?,
+                    entry.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()?
+            .and_then(|(description, reviewed)| {
+                if description.trim().is_empty() {
+                    reviewed
+                } else {
+                    Some(description)
+                }
+            });
+        let description = if let Some(text) = source.filter(|text| !text.trim().is_empty()) {
+            text
+        } else if let Some(draft) = queued
+            .query_row([&row.url], |entry| entry.get::<_, String>(0))
+            .optional()?
+        {
+            serde_json::from_str::<Draft>(&draft)?.description
+        } else {
+            continue;
+        };
+        if !description.trim().is_empty() {
+            row.description = description;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn pending_descriptions(conn: &Connection, id: i64, limit: u32) -> Result<Vec<Draft>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT p.draft FROM linkedin_search_post p WHERE p.search_id=?1
+         AND p.dismissed=0 AND p.has_description=0 AND {NOT_IMPORTED}
+         ORDER BY p.attempted_at,p.id LIMIT ?2"
+    ))?;
+    stmt.query_map(params![id, limit], |row| row.get::<_, String>(0))?
+        .map(|draft| Ok(serde_json::from_str(&draft?)?))
+        .collect()
+}
+
+pub(crate) struct Scan<'a> {
+    pub(crate) rows: &'a [Draft],
+    pub(crate) detail_attempts: &'a [Draft],
+    pub(crate) complete: bool,
+    pub(crate) error: Option<&'a str>,
+}
+
+#[cfg(test)]
 pub(crate) fn finish(
     conn: &mut Connection,
     claim: &Claim,
@@ -184,6 +258,30 @@ pub(crate) fn finish(
     rows: &[Draft],
     complete: bool,
     error: Option<&str>,
+) -> Result<Option<Search>> {
+    finish_scan(
+        conn,
+        claim,
+        now,
+        Scan {
+            rows,
+            detail_attempts: &[],
+            complete,
+            error,
+        },
+    )
+}
+
+pub(crate) fn finish_scan(
+    conn: &mut Connection,
+    claim: &Claim,
+    now: i64,
+    Scan {
+        rows,
+        detail_attempts,
+        complete,
+        error,
+    }: Scan<'_>,
 ) -> Result<Option<Search>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
@@ -209,6 +307,17 @@ pub(crate) fn finish(
              ON CONFLICT(search_id,url) DO UPDATE SET draft=excluded.draft,has_description=1
              WHERE excluded.has_description=1 AND linkedin_search_post.has_description=0",
             params![claim.id, draft.url, !draft.description.trim().is_empty(), serde_json::to_string(draft)?],
+        )?;
+    }
+    for draft in detail_attempts {
+        let updated = (!draft.description.trim().is_empty())
+            .then(|| serde_json::to_string(draft))
+            .transpose()?;
+        tx.execute(
+            &format!("UPDATE linkedin_search_post AS p SET draft=COALESCE(?3,draft),
+             has_description=(?3 IS NOT NULL), attempted_at=CASE WHEN ?3 IS NULL THEN ?4 END
+             WHERE p.search_id=?1 AND p.url=?2 AND p.has_description=0 AND p.dismissed=0 AND {NOT_IMPORTED}"),
+            params![claim.id, draft.url, updated, now],
         )?;
     }
     if !rows.is_empty() || complete && !claim.staged_order.is_empty() {
@@ -244,12 +353,10 @@ pub(crate) fn finish(
 }
 
 pub(crate) fn inbox(conn: &Connection, id: i64) -> Result<Vec<Draft>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.draft FROM linkedin_search_post p WHERE p.search_id=?1 AND p.dismissed=0
-         AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
-         AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url)
-         ORDER BY p.id DESC LIMIT ?2",
-    )?;
+         AND {NOT_IMPORTED} ORDER BY p.id DESC LIMIT ?2"
+    ))?;
     stmt.query_map(params![id, INBOX_LIMIT], |row| row.get::<_, String>(0))?
         .map(|draft| Ok(serde_json::from_str(&draft?)?))
         .collect()

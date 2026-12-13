@@ -35,7 +35,7 @@ In **Vacancies**, switch between **List** and **Cards**. Search and filters work
 
 - **Profile** stores your name, professional headline, experience, job preferences, target roles and levels, contacts, languages and certificates, and education. Open **Profile → General résumé** and select **Compose general résumé** to draft one from your profile. You can include selected cases, edit the text, and save a version.
 - **CV import** is available from Profile and Experience. Choose a searchable PDF, DOCX, TXT, or Markdown file up to 5 MB, or paste the text. **Analyze CV** sends the displayed text to the configured AI provider. Review the proposed fields, edit them, and select what to save. The import fills blank profile fields and adds skills, workplaces, projects, cases, and achievements to their respective sections. For a scan, extract the text first and paste it into the import dialog.
-- **Add experience with AI** from Profile or Experience. Describe your work in your own words. The configured provider can ask about your role, actions, or results and draft experience records. Review and edit those records, then select what to save.
+- **Add experience with AI.** Open AI chat in the sidebar and describe your work in your own words. AI can ask about your role, actions, or results and draft experience records. Review and edit those records, then select what to save.
 - **Job fit** uses your profile and case skills, experience, languages, location and work arrangement, compensation, and seniority. Enter experience in months and use gross pay, currency, and pay period for compensation comparisons. The report takes your city and preferred work arrangement from your profile.
 - **JSON import** accepts jobAssist v2 [vacancy](examples/vacancy.json) and [experience](examples/experience.json) files. Review the records and skills before importing. Workplaces and projects are imported as cases. The desktop report uses required skills. Experience requirements, alternatives, and preferred skills appear in the preview for you to review. Exact duplicates are skipped.
 - **Backups** export your collection to a portable JSON file. Check the record counts before restoring a backup, which replaces the entire local collection, including your profile, preferences, applications, history, document versions, vacancy chats, and catalog links. To add records to your current collection, use the jobAssist import.
@@ -44,35 +44,27 @@ CareerAssist stores its SQLite database in the operating system's user data dire
 
 ## Find and import vacancies
 
-Open **Vacancies → Paste and find vacancies**. Paste one or more job postings, separated by a line containing `---`. The first line supplies the title, and `Company:`, `Skills:`, and `URL:` fill their corresponding fields. You can also paste or open JobSpy CSV with the columns `title,company,description,job_url,skills`. Paste up to 100 vacancies and 1 MiB at a time.
+Open **Vacancies → + → Paste text or a link**. Paste one or more job postings, separated by a line containing `---`. The first line supplies the title, and `Company:`, `Skills:`, and `URL:` fill their corresponding fields. You can also paste or open JobSpy CSV with the columns `title,company,description,job_url,skills`. Paste up to 100 vacancies and 1 MiB at a time.
 
-| Source | What to enter |
-|---|---|
-| hh.ru | Enter keywords or a link to a search or posting. Provide the contact email for the hh.ru app developer and a token if required. Search results contain excerpts. Individual postings include the full description and skills. |
-| Telegram | Enter a public channel URL such as `https://t.me/s/channel` or a post URL. Pick vacancies from recent available text posts. You can filter by text before loading the preview. |
-| LinkedIn | Enter keywords or a LinkedIn Jobs search URL with a `keywords` parameter and set a maximum of 1–100 results. The app searches public LinkedIn pages directly without a token. The public results may contain fewer vacancies than requested. Some postings may lack descriptions. |
-| GeekJob and getmatch | Leave the field blank for recent vacancies, or enter keywords, a job search URL, or an individual posting URL. CareerAssist reads public data from both sites without an account. |
-| Greenhouse, Lever, and Ashby | Enter the HTTPS URL of a company job board or an individual posting. You can filter a board by job title. |
-| We Work Remotely and Himalayas | Choose a feed and result count. Use title keywords to narrow the results by role. [We Work Remotely](https://weworkremotely.com/remote-job-rss-feed) · [Himalayas](https://himalayas.app/docs/remote-jobs-rss) |
-| Custom source | Enter up to 10 public HTTPS URLs, one per line. Use direct URLs for RSS, Atom, or HTML with JSON-LD `JobPosting` markup. CareerAssist saves named sources on this device. For other sites, paste the posting text. |
+To load an individual posting, select its source and paste its HTTPS URL. This works for hh.ru, LinkedIn, GeekJob, getmatch, Greenhouse, Lever, Ashby, and public Telegram posts.
 
-For getmatch keyword searches, CareerAssist checks up to ten result pages. Use a filtered getmatch catalog URL to narrow the results.
+If LinkedIn limits requests, select LinkedIn and open **Paste a LinkedIn posting**. Paste the vacancy link and the copied posting text. If the card is already in the preview, you can paste the description there.
 
 Review the title, company, description, and skills in the preview. Deselect unwanted entries and click **Save selected**. You can fill in missing skills later. Reimporting the same URL preserves local edits. For entries without URLs, duplicates are detected by matching the confirmed fields. The report retains the description and source URL after restart.
 
 ### Scheduled searches
 
-Choose **hh.ru**, **LinkedIn**, **GeekJob**, or **getmatch** and open **Scheduled searches**. Save a query with an interval from 30 minutes to 7 days and a limit of 1–100 vacancies per check.
+Open **Scheduled search → Add source**. Choose hh.ru, LinkedIn, GeekJob, getmatch, or Telegram. Enter keywords or a public search URL for a job board, or a public channel URL and an optional text filter for Telegram. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
 
-CareerAssist checks for new vacancies while the app is running. Select **Check now** to run a saved search immediately if the source is available. Open **Review vacancies** to save or dismiss selected postings. Schedules and queues for hh.ru, LinkedIn, GeekJob, and getmatch stay in the local database. When moving the collection through JSON backup, recreate these schedules on the destination profile.
+CareerAssist checks active sources while the app is open. **Pause** lets the current check finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
 
-For an hh.ru schedule, enter the hh.ru application developer's email. If the API requires a token, enter it for the current session or set the `CAREERASSIST_HH_TOKEN` environment variable before launching CareerAssist. A token entered in the schedule form stays in memory until the app exits. When a source limits requests, CareerAssist pauses requests to that source and keeps any results already available for review.
+CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If analysis is unavailable, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
 
-Add a public Telegram channel under **Vacancies → Telegram channels** to start the first check. The channel card shows import progress. With an AI provider configured, CareerAssist extracts skills and known terms from the posts and saves vacancies automatically. Pending posts stay local if analysis is unavailable. Set the check interval from 5 minutes to 7 days or select **Check now** to run another check immediately.
+**Import from feeds** opens We Work Remotely, Himalayas, and your saved public RSS, Atom, and JobPosting URLs.
 
 ### jobAssist catalog
 
-1. In **Vacancies → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. The connection lasts while the catalog screen is open. Reports and documents are available without a site account.
+1. In **Vacancies → + → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. The connection lasts while the catalog screen is open. Reports and documents are available without a site account.
 2. Select **View vacancy** to check the description, source, and required skills. Add any missing skill and select **Add to my vacancies**. For multiple pages, select **Import from all pages** and confirm your selection. Import vacancies with no recognized required skills individually. Previously imported vacancies retain local edits.
 3. To share a vacancy, open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
 4. If the connection drops after publishing, check the catalog. You can link an existing catalog entry to your local record by its ID. If you cannot find the entry, you can explicitly confirm a retry. [Catalog sharing (in Russian)](docs/blueprints/sharing.md)

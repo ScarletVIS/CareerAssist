@@ -296,8 +296,8 @@ fn merge_profile(tx: &Transaction, incoming: CvProfile) -> Result<bool> {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Imported {
-    added: usize,
-    existing: usize,
+    pub(super) added: usize,
+    pub(super) existing: usize,
     profile_updated: bool,
 }
 
@@ -313,21 +313,162 @@ fn story_key(mut story: Story) -> Story {
     story
 }
 
+#[derive(Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExperienceMatches {
+    pub(crate) workplaces: HashMap<String, i64>,
+    pub(crate) projects: HashMap<String, i64>,
+}
+
+fn identity(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn project_identity(value: &str) -> String {
+    let value = value.trim();
+    let unquoted = [('«', '»'), ('“', '”'), ('"', '"')]
+        .into_iter()
+        .find_map(|(opening, closing)| value.strip_prefix(opening)?.strip_suffix(closing));
+    identity(unquoted.unwrap_or(value))
+}
+
+fn compatible_work_period(row: &CvEntry, saved: &Entry) -> bool {
+    let compatible = |a: &str, b: &str| a.is_empty() || b.is_empty() || a == b;
+    compatible(row.start_month.trim(), &saved.start_month)
+        && compatible(row.end_month.trim(), &saved.end_month)
+        && !(row.ongoing && !saved.end_month.is_empty())
+        && !(saved.ongoing && !row.end_month.trim().is_empty())
+}
+
+fn unique_id(mut candidates: impl Iterator<Item = i64>) -> Option<i64> {
+    let id = candidates.next()?;
+    candidates.next().is_none().then_some(id)
+}
+
+impl ExperienceMatches {
+    fn for_draft(draft: &Draft, entries: &[Entry]) -> Self {
+        let mut matches = Self::default();
+        for row in &draft.workplaces {
+            let company = identity(&row.company);
+            let role = identity(&row.title);
+            let candidates = entries.iter().filter_map(|saved| {
+                (saved.kind == Kind::Workplace
+                    && identity(&saved.company) == company
+                    && identity(&saved.title) == role
+                    && compatible_work_period(row, saved))
+                .then_some(saved.id)
+                .flatten()
+            });
+            if let Some(id) = unique_id(candidates) {
+                matches.workplaces.insert(row.key.clone(), id);
+            }
+        }
+        for row in &draft.projects {
+            let title = project_identity(&row.title);
+            let workplace = matches.workplaces.get(&row.workplace_key).copied();
+            if title.is_empty() || (!row.workplace_key.is_empty() && workplace.is_none()) {
+                continue;
+            }
+            let candidates = entries.iter().filter_map(|saved| {
+                (saved.kind == Kind::Project
+                    && project_identity(&saved.title) == title
+                    && workplace.is_none_or(|id| saved.workplace_id == Some(id)))
+                .then_some(saved.id)
+                .flatten()
+            });
+            if let Some(id) = unique_id(candidates) {
+                matches.projects.insert(row.key.clone(), id);
+            }
+        }
+        matches
+    }
+
+    fn ensure_review_matches(&self, draft: &Draft, expected: &Self) -> Result<()> {
+        for (rows, before, current) in [
+            (&draft.workplaces, &expected.workplaces, &self.workplaces),
+            (&draft.projects, &expected.projects, &self.projects),
+        ] {
+            if rows.iter().any(|row| {
+                before
+                    .get(&row.key)
+                    .is_some_and(|id| current.get(&row.key) != Some(id))
+            }) {
+                return Err("Связи с опытом изменились. Откройте этот чат снова из истории. / Experience links changed. Reopen this chat from history.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn experience_matches(
+    conn: &mut Connection,
+    draft: &Draft,
+) -> Result<ExperienceMatches> {
+    let tx = conn.transaction()?;
+    let snapshot = experience::snapshot(&tx)?;
+    Ok(ExperienceMatches::for_draft(draft, &snapshot.entries))
+}
+
 pub(crate) fn apply(conn: &mut Connection, draft: Draft) -> Result<Imported> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = apply_in(&tx, draft)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) fn apply_in(tx: &Transaction<'_>, draft: Draft) -> Result<Imported> {
+    apply_draft(tx, draft, MatchPolicy::Exact)
+}
+
+pub(super) fn apply_experience_in(
+    tx: &Transaction<'_>,
+    draft: Draft,
+    expected: Option<&ExperienceMatches>,
+) -> Result<Imported> {
+    apply_draft(tx, draft, MatchPolicy::ReuseExperience(expected))
+}
+
+enum MatchPolicy<'a> {
+    Exact,
+    ReuseExperience(Option<&'a ExperienceMatches>),
+}
+
+fn apply_draft(tx: &Transaction<'_>, draft: Draft, policy: MatchPolicy<'_>) -> Result<Imported> {
     draft.validate_draft()?;
     if draft.is_empty() {
         return Err(
             "В черновике нет записей для импорта. / There are no records to import.".into(),
         );
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let snapshot = experience::snapshot(&tx)?;
+    let snapshot = experience::snapshot(tx)?;
+    let matches = match policy {
+        MatchPolicy::Exact => ExperienceMatches::default(),
+        MatchPolicy::ReuseExperience(expected) => {
+            let mut matches = ExperienceMatches::for_draft(&draft, &snapshot.entries);
+            if let Some(expected) = expected {
+                matches.ensure_review_matches(&draft, expected)?;
+                // A project can lose its workplace link during review. Do not broaden the
+                // confirmed matches to projects at other employers when saving that selection.
+                matches
+                    .workplaces
+                    .retain(|key, _| expected.workplaces.contains_key(key));
+                matches
+                    .projects
+                    .retain(|key, _| expected.projects.contains_key(key));
+            }
+            matches
+        }
+    };
     let mut entries: Vec<_> = snapshot
         .entries
         .into_iter()
         .filter_map(|entry| entry.id.map(|id| (id, entry_key(entry))))
         .collect();
-    let mut stories: Vec<_> = read_library(&tx)?
+    let mut stories: Vec<_> = read_library(tx)?
         .cases
         .into_iter()
         .filter_map(|story| {
@@ -349,11 +490,21 @@ pub(crate) fn apply(conn: &mut Connection, draft: Draft) -> Result<Imported> {
             // The project already stores its workplace. Store a direct link only without a project.
             let entry = row.entry(kind, workplace.filter(|_| project.is_none()), project);
             let key = entry_key(entry.clone());
-            let id = if let Some((id, _)) = entries.iter().find(|(_, saved)| *saved == key) {
+            let matched_id = match kind {
+                Kind::Workplace => matches.workplaces.get(&row.key),
+                Kind::Project => matches.projects.get(&row.key),
+                Kind::Achievement => None,
+            };
+            let id = if let Some(id) = matched_id.or_else(|| {
+                entries
+                    .iter()
+                    .find(|(_, saved)| *saved == key)
+                    .map(|(id, _)| id)
+            }) {
                 result.existing += 1;
                 *id
             } else {
-                let id = experience::write_entry(&tx, &entry)?;
+                let id = experience::write_entry(tx, &entry)?;
                 entries.push((id, key));
                 result.added += 1;
                 id
@@ -397,14 +548,13 @@ pub(crate) fn apply(conn: &mut Connection, draft: Draft) -> Result<Imported> {
         {
             result.existing += 1;
         } else {
-            let id = write_story(&tx, &story, true)?;
-            experience::write_story_details(&tx, id, &details)?;
+            let id = write_story(tx, &story, true)?;
+            experience::write_story_details(tx, id, &details)?;
             stories.push((key, details));
             result.added += 1;
         }
     }
-    result.profile_updated = merge_profile(&tx, draft.profile)?;
-    tx.commit()?;
+    result.profile_updated = merge_profile(tx, draft.profile)?;
     Ok(result)
 }
 
@@ -427,6 +577,114 @@ mod tests {
       "cases":[{"title":"Scheduling recovery","action":"Changed the retry policy",
                  "result":"Recovery time fell by 20%","projectKey":"p1"}]
     }"#;
+
+    #[test]
+    fn chat_reuses_existing_employer_and_project_without_overwriting_their_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite");
+        let mut conn = open(&path).unwrap();
+        apply(&mut conn, serde_json::from_str(CV).unwrap()).unwrap();
+        let original = experience::snapshot(&conn.transaction().unwrap()).unwrap();
+        let employer = original.entries[0].id.unwrap();
+        let project = original.entries[1].id.unwrap();
+        let draft: Draft = serde_json::from_str(r#"{
+            "workplaces":[{"key":"w2","title":" ENGINEER ","company":"example   co","description":"Different description"}],
+            "projects":[{"key":"p2","title":"«Scheduler»","workplaceKey":"w2","role":"New details"}],
+            "cases":[{"title":"Separate example","action":"Wrote a regression test","projectKey":"p2"}]
+        }"#).unwrap();
+        let matches = experience_matches(&mut conn, &draft).unwrap();
+        assert_eq!(matches.workplaces, HashMap::from([("w2".into(), employer)]));
+        assert_eq!(matches.projects, HashMap::from([("p2".into(), project)]));
+
+        let tx = conn.transaction().unwrap();
+        let result = apply_experience_in(&tx, draft, Some(&matches)).unwrap();
+        assert_eq!(
+            (result.added, result.existing, result.profile_updated),
+            (1, 2, false)
+        );
+        tx.commit().unwrap();
+        drop(conn);
+
+        let mut conn = open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let current = experience::snapshot(&tx).unwrap();
+        assert_eq!(current.entries, original.entries);
+        let new_case = read_library(&tx)
+            .unwrap()
+            .cases
+            .into_iter()
+            .find(|story| story.title == "Separate example")
+            .unwrap();
+        assert_eq!(
+            current.case_details[&new_case.id.unwrap()].project_id,
+            Some(project)
+        );
+    }
+
+    #[test]
+    fn chat_matches_only_an_unambiguous_company_role_or_project() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        let stored: Draft = serde_json::from_str(r#"{
+            "workplaces":[
+                {"key":"old","title":"Engineer","company":"Example","startMonth":"2023-01","endMonth":"2023-12"},
+                {"key":"recent","title":"Engineer","company":"Example","startMonth":"2024-01"},
+                {"key":"different","title":"Engineer","company":"Other"}
+            ],
+            "projects":[
+                {"key":"one","title":"Roadmap","workplaceKey":"recent"},
+                {"key":"two","title":"Roadmap","workplaceKey":"different"}
+            ]
+        }"#).unwrap();
+        apply(&mut conn, stored).unwrap();
+        let snapshot = experience::snapshot(&conn.transaction().unwrap()).unwrap();
+        let employer = snapshot.entries[1].id.unwrap();
+        let project = snapshot.entries[3].id.unwrap();
+        let draft: Draft = serde_json::from_str(
+            r#"{
+            "workplaces":[
+                {"key":"ambiguous","title":"Engineer","company":"Example"},
+                {"key":"known","title":"Engineer","company":"Example","startMonth":"2024-01"},
+                {"key":"unrelated","title":"Engineer","company":"New employer"}
+            ],
+            "projects":[
+                {"key":"ambiguous","title":"Roadmap"},
+                {"key":"scoped","title":"Roadmap","workplaceKey":"known"},
+                {"key":"unrelated","title":"Roadmap","workplaceKey":"unrelated"}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let matches = experience_matches(&mut conn, &draft).unwrap();
+        assert_eq!(
+            matches.workplaces,
+            HashMap::from([("known".into(), employer)])
+        );
+        assert_eq!(
+            matches.projects,
+            HashMap::from([("scoped".into(), project)])
+        );
+    }
+
+    #[test]
+    fn stale_review_links_fail_before_importing_any_records() {
+        let mut conn = open(Path::new(":memory:")).unwrap();
+        apply(&mut conn, serde_json::from_str(CV).unwrap()).unwrap();
+        let draft: Draft = serde_json::from_str(
+            r#"{
+            "workplaces":[{"key":"new","title":"New role","company":"Another company"}],
+            "projects":[{"key":"p1","title":"Scheduler"}],
+            "cases":[{"title":"Separate example","projectKey":"p1"}]
+        }"#,
+        )
+        .unwrap();
+        let matches = experience_matches(&mut conn, &draft).unwrap();
+        let project = matches.projects["p1"];
+        experience::delete(&mut conn, project).unwrap();
+        let tx = conn.transaction().unwrap();
+        assert!(apply_experience_in(&tx, draft, Some(&matches)).is_err());
+        assert_eq!(experience::snapshot(&tx).unwrap().entries.len(), 2);
+        assert_eq!(read_library(&tx).unwrap().cases.len(), 1);
+    }
 
     #[test]
     fn repeats_are_idempotent_and_links_survive_reopen_and_restore() {

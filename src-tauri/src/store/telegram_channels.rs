@@ -244,11 +244,28 @@ pub(crate) fn record_check(
 
 pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
     let channel = channel_name(input)?;
-    let mut stmt = conn.prepare(
+    read_pending(conn, &channel, None)
+}
+
+pub(crate) fn pending_for_source(
+    conn: &Connection,
+    check: &Check,
+    limit: usize,
+) -> Result<Vec<Draft>> {
+    read_pending(conn, &check.channel, Some(limit))
+}
+
+fn read_pending(conn: &Connection, channel: &str, limit: Option<usize>) -> Result<Vec<Draft>> {
+    let order = if limit.is_some() {
+        "p.attempted_at,p.post_id"
+    } else {
+        "p.post_id DESC"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT p.title,p.description,p.url FROM telegram_channel_post p
          JOIN telegram_channel c ON c.id=p.channel_id WHERE c.channel=?1 AND p.dismissed=0
-         ORDER BY p.post_id DESC",
-    )?;
+         ORDER BY {order}",
+    ))?;
     let mut rows = stmt.query([channel])?;
     let mut pending = Vec::new();
     while let Some(row) = rows.next()? {
@@ -262,9 +279,27 @@ pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
         };
         if find_duplicate(conn, &draft)?.is_none() {
             pending.push(draft);
+            if limit == Some(pending.len()) {
+                break;
+            }
         }
     }
     Ok(pending)
+}
+
+pub(crate) fn mark_schedule_attempt(
+    conn: &Connection,
+    check: &Check,
+    url: &str,
+    checked: i64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE telegram_channel_post SET attempted_at=?4
+         WHERE channel_id=?1 AND url=?3 AND dismissed=0
+           AND EXISTS(SELECT 1 FROM telegram_channel WHERE id=?1 AND revision=?2)",
+        params![check.id, check.revision, url, checked],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn is_pending(conn: &Connection, check: &Check, url: &str) -> Result<bool> {
@@ -363,6 +398,30 @@ struct SavedChannel {
     last_checked: Option<i64>,
     last_error: Option<String>,
     posts: Vec<SavedPost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schedule: Option<SavedSchedule>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedSchedule {
+    name: String,
+    stopped: bool,
+    result_limit: u32,
+    last_run: Option<i64>,
+    last_added: Option<usize>,
+}
+
+impl Default for SavedSchedule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            stopped: false,
+            result_limit: 100,
+            last_run: None,
+            last_added: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -372,13 +431,18 @@ struct SavedPost {
     title: String,
     description: String,
     dismissed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempted_at: Option<i64>,
 }
 
 pub(crate) fn snapshot(conn: &Connection) -> Result<Snapshot> {
     let channels = list(conn)?;
     let mut read = conn.prepare(
-        "SELECT p.url,p.title,p.description,p.dismissed FROM telegram_channel_post p
+        "SELECT p.url,p.title,p.description,p.dismissed,p.attempted_at FROM telegram_channel_post p
          JOIN telegram_channel c ON c.id=p.channel_id WHERE c.channel=?1 ORDER BY p.post_id",
+    )?;
+    let mut read_schedule = conn.prepare(
+        "SELECT name,stopped,result_limit,last_run,last_added FROM telegram_channel WHERE id=?1",
     )?;
     let mut backup = Snapshot::default();
     for channel in channels {
@@ -389,34 +453,58 @@ pub(crate) fn snapshot(conn: &Connection) -> Result<Snapshot> {
                     title: row.get(1)?,
                     description: row.get(2)?,
                     dismissed: row.get(3)?,
+                    attempted_at: row.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let schedule = read_schedule.query_row([channel.id], |row| {
+            Ok(SavedSchedule {
+                name: row.get(0)?,
+                stopped: row.get(1)?,
+                result_limit: row.get(2)?,
+                last_run: row.get(3)?,
+                last_added: row.get(4)?,
+            })
+        })?;
         backup.channels.push(SavedChannel {
             channel: channel.channel,
             interval_minutes: channel.interval_minutes,
             filter: channel.filter,
-            enabled: channel.enabled,
+            enabled: channel.enabled && !schedule.stopped,
             last_checked: channel.last_checked,
             last_error: channel.last_error,
             posts,
+            schedule: Some(schedule),
         });
     }
     Ok(backup)
 }
 
-pub(crate) fn validate(backup: &Snapshot) -> Result<()> {
+pub(crate) fn validate(backup: &Snapshot, has_schedule_fields: bool) -> Result<()> {
     let mut channels = HashSet::new();
     let mut bodies = HashSet::new();
     for channel in &backup.channels {
         if channel_name(&channel.channel)? != channel.channel
             || !channels.insert(&channel.channel)
             || channel.filter.trim() != channel.filter
+            || channel.schedule.is_some() != has_schedule_fields
             || channel.last_checked.is_some_and(|time| time < 0)
             || channel
                 .last_error
                 .as_ref()
                 .is_some_and(|error| error.chars().count() > 1000 || channel.last_checked.is_none())
+        {
+            return Err(INVALID_BACKUP.into());
+        }
+        if let Some(schedule) = &channel.schedule
+            && (schedule.name.trim() != schedule.name
+                || schedule.name.chars().count() > 120
+                || schedule.name.chars().any(char::is_control)
+                || !(1..=100).contains(&schedule.result_limit)
+                || schedule.stopped && channel.enabled
+                || schedule.last_run.is_some_and(|time| time < 0)
+                || schedule.last_added.is_some_and(|count| count > 100)
+                || schedule.last_added.is_some() != schedule.last_run.is_some())
         {
             return Err(INVALID_BACKUP.into());
         }
@@ -427,6 +515,9 @@ pub(crate) fn validate(backup: &Snapshot) -> Result<()> {
             let marker = post.dismissed && post.title.is_empty() && post.description.is_empty();
             if url != post.url
                 || !urls.insert(&post.url)
+                || post
+                    .attempted_at
+                    .is_some_and(|time| !has_schedule_fields || time < 0)
                 || (!marker && (post.title.trim().is_empty() || post.description.trim().is_empty()))
                 || description_identity(&post.description).is_some_and(|body| !bodies.insert(body))
             {
@@ -440,24 +531,29 @@ pub(crate) fn validate(backup: &Snapshot) -> Result<()> {
 // Called inside backup's transaction after validation.
 pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
     conn.execute("DELETE FROM telegram_channel", [])?;
+    let defaults = SavedSchedule::default();
     for channel in &backup.channels {
+        let schedule = channel.schedule.as_ref().unwrap_or(&defaults);
         conn.execute(
-            "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled,last_checked,last_error)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled,last_checked,last_error,
+                name,stopped,result_limit,last_run,last_added)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 channel.channel, channel.interval_minutes, channel.filter, channel.enabled,
-                channel.last_checked, channel.last_error
+                channel.last_checked, channel.last_error, schedule.name, schedule.stopped,
+                schedule.result_limit, schedule.last_run, schedule.last_added
             ],
         )?;
         let channel_id = conn.last_insert_rowid();
         for post in &channel.posts {
             let (_, post_id) = post_number(&channel.channel, &post.url)?;
             conn.execute(
-                "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key,dismissed)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key,
+                    dismissed,attempted_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
                 params![
                     channel_id, post.url, post_id, post.title, post.description,
-                    description_identity(&post.description), post.dismissed
+                    description_identity(&post.description), post.dismissed, post.attempted_at
                 ],
             )?;
         }

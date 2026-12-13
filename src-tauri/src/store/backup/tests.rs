@@ -36,7 +36,7 @@ fn round_trip_preserves_ids_links_unused_skills_profile_and_tracker() {
     let snapshot = export(&mut source).unwrap();
     let report_before = report(&mut source, 7).unwrap();
     let data: Value = serde_json::from_str(&snapshot).unwrap();
-    assert_eq!(data["version"], 9);
+    assert_eq!(data["version"], VERSION);
     for key in ["skills", "vacancies", "cases", "profile", "applications"] {
         assert_eq!(data[key], example()[key], "{key}");
     }
@@ -103,12 +103,94 @@ fn channels_and_repeated_analysis_round_trip_with_the_original_vacancy_id() {
 }
 
 #[test]
+fn telegram_schedule_round_trip_preserves_stop_and_retry_state_and_accepts_v9() {
+    use crate::store::scheduled_sources::{self as scheduled, Mode, Provider, Settings};
+
+    let mut source = database();
+    let channel = scheduled::save(
+        &mut source,
+        &Settings {
+            id: None,
+            provider: Provider::Telegram,
+            name: "Rust vacancies".into(),
+            query: "https://t.me/example_jobs".into(),
+            filter: "Rust".into(),
+            interval: 60,
+            limit: 7,
+        },
+        1000,
+    )
+    .unwrap();
+    let check = telegram_channels::begin(&source, "example_jobs", 1000, false)
+        .unwrap()
+        .unwrap();
+    let post = intake::Draft {
+        title: "Rust engineer".into(),
+        company: String::new(),
+        skills: Vec::new(),
+        description: "Maintain the Rust release tools used by the platform team.".into(),
+        url: "https://t.me/example_jobs/40".into(),
+        metadata: None,
+    };
+    telegram_channels::complete(&mut source, &check, 1001, Ok(std::slice::from_ref(&post)))
+        .unwrap();
+    telegram_channels::mark_schedule_attempt(&source, &check, &post.url, 1002).unwrap();
+    scheduled::record(
+        &source,
+        Provider::Telegram,
+        channel.id,
+        1003,
+        Some(3),
+        2,
+        None,
+    )
+    .unwrap();
+    scheduled::set_mode(&source, Provider::Telegram, channel.id, Mode::Stopped, 1004).unwrap();
+    let backup = export(&mut source).unwrap();
+
+    let mut target = database();
+    restore(&mut target, &backup).unwrap();
+    assert_eq!(export(&mut target).unwrap(), backup);
+    let restored = scheduled::list(&target).unwrap().remove(0);
+    assert_eq!(restored.name, "Rust vacancies");
+    assert_eq!(restored.mode, Mode::Stopped);
+    assert_eq!(restored.limit, 7);
+    assert_eq!(
+        (restored.last_run, restored.last_added),
+        (Some(1003), Some(2))
+    );
+
+    let mut invalid: Value = serde_json::from_str(&backup).unwrap();
+    invalid["telegramChannels"]["channels"][0]["schedule"]["resultLimit"] = json!(101);
+    assert!(restore(&mut target, &invalid.to_string()).is_err());
+    assert_eq!(export(&mut target).unwrap(), backup);
+
+    let mut legacy: Value = serde_json::from_str(&backup).unwrap();
+    legacy["version"] = json!(9);
+    let channel = &mut legacy["telegramChannels"]["channels"][0];
+    channel.as_object_mut().unwrap().remove("schedule");
+    channel["posts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("attemptedAt");
+    restore(&mut target, &legacy.to_string()).unwrap();
+    let restored = scheduled::list(&target).unwrap().remove(0);
+    assert_eq!(restored.mode, Mode::Paused);
+    assert_eq!(restored.limit, 100);
+    assert_eq!(restored.last_run, Some(1001));
+    assert_eq!(
+        telegram_channels::pending(&target, "example_jobs").unwrap(),
+        [post]
+    );
+}
+
+#[test]
 fn invalid_json_references_and_versions_leave_data_untouched() {
     let mut db = database();
     restore(&mut db, &example().to_string()).unwrap();
     let before = export(&mut db).unwrap();
     for (pointer, replacement) in [
-        ("/version", json!(10)),
+        ("/version", json!(VERSION + 1)),
         ("/skills/1/id", json!(10)),
         ("/cases/0/id", json!(9_007_199_254_740_993_i64)),
         ("/skills/1/name", json!("RUST")),

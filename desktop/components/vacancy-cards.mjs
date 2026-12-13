@@ -18,6 +18,49 @@ function node(tag, content, className) {
   return element;
 }
 
+export function createVacancyRemoval({item, lang, invoke, onDeleted}) {
+  const t = key => text(lang, key);
+  const dialog = node("dialog", null, "vacancy-delete-dialog");
+  const heading = node("h2", t("deleteVacancyQuestion"));
+  heading.id = "delete-vacancy-heading";
+  dialog.setAttribute("aria-labelledby", heading.id);
+  const warning = node("p", t("deleteVacancyWarning"));
+  warning.id = "delete-vacancy-warning";
+  dialog.setAttribute("aria-describedby", warning.id);
+  const error = node("p", "", "workspace-error");
+  error.setAttribute("role", "alert");
+  const trigger = node("button", t("deleteVacancy"), "vacancy-delete");
+  const cancel = node("button", t("cancel"));
+  const confirm = node("button", t("deleteVacancy"), "vacancy-delete");
+  trigger.type = cancel.type = confirm.type = "button";
+  trigger.onclick = () => {
+    error.textContent = "";
+    dialog.showModal();
+    cancel.focus();
+  };
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (confirm.disabled) event.preventDefault(); };
+  confirm.onclick = async () => {
+    if (confirm.disabled || !dialog.open) return;
+    confirm.disabled = cancel.disabled = true;
+    error.textContent = "";
+    try {
+      await invoke("delete_vacancy", {id: item.id});
+    } catch (cause) {
+      error.textContent = String(cause);
+      return;
+    } finally {
+      confirm.disabled = cancel.disabled = false;
+    }
+    dialog.close();
+    onDeleted();
+  };
+  const actions = node("footer");
+  actions.append(cancel, confirm);
+  dialog.append(heading, node("p", item.title), warning, error, actions);
+  return {trigger, dialog};
+}
+
 function fact(label, value, unknown, className) {
   const row = node("div", null, className);
   const detail = node("dd", value || unknown, value ? "" : "vacancy-muted");

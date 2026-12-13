@@ -22,6 +22,57 @@ function button(label, action, className) {
   return control;
 }
 
+export function createVacancyAddMenu({lang, add, paste, importFile, openCatalog}) {
+  const t = key => text(lang, key);
+  const element = node("div", null, "vacancy-add-menu");
+  const options = node("div", null, "vacancy-add-options");
+  options.id = "vacancy-add-options";
+  options.hidden = true;
+  options.setAttribute("role", "group");
+  options.setAttribute("aria-label", t("addJob"));
+  const trigger = button("+", toggle, "vacancy-add-trigger primary");
+  trigger.title = t("addJob");
+  trigger.setAttribute("aria-label", t("addJob"));
+  trigger.setAttribute("aria-controls", options.id);
+  trigger.setAttribute("aria-expanded", "false");
+  let listeners;
+
+  function close() {
+    listeners?.abort();
+    listeners = undefined;
+    options.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+  }
+
+  function toggle() {
+    if (!options.hidden) return close();
+    options.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    trigger.focus();
+    listeners = new AbortController();
+    const closeOutside = event => { if (!element.contains(event.target)) close(); };
+    const {signal} = listeners;
+    document.addEventListener("pointerdown", closeOutside, {signal});
+    document.addEventListener("focusin", closeOutside, {signal});
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      close();
+      trigger.focus();
+    }, {signal});
+  }
+
+  for (const [label, action] of [[t("newJob"), add], [t("intake"), paste], [t("importJob"), importFile], [t("catalog"), openCatalog]]) {
+    options.append(button(label, () => {
+      close();
+      trigger.focus();
+      return action();
+    }));
+  }
+  element.append(trigger, options);
+  return {element, close};
+}
+
 function indexedVacancy(item, lang) {
   const source = vacancySource(item, lang);
   return {

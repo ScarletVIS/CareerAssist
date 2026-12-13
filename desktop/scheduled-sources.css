@@ -1,0 +1,170 @@
+.scheduled-page {
+  display: grid;
+  gap: 1rem;
+  max-width: 66rem;
+}
+
+.scheduled-intro {
+  max-width: 52rem;
+  color: var(--sub);
+}
+
+.scheduled-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .25rem .65rem;
+  padding: .6rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inset);
+  color: var(--sub);
+  font-size: .875rem;
+}
+
+.scheduled-status:empty {
+  display: none;
+}
+
+.scheduled-status {
+  color: var(--accent);
+}
+
+.scheduled-list, .scheduled-source, .scheduled-criteria {
+  display: grid;
+  gap: .65rem;
+}
+
+.scheduled-list article.card {
+  margin-top: 0;
+}
+
+.scheduled-source-summary {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .45rem .9rem;
+  flex-wrap: wrap;
+}
+
+.scheduled-source-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scheduled-source-name small {
+  display: block;
+  margin-top: .25rem;
+}
+
+.scheduled-mode {
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  color: var(--sub);
+  padding: .1rem .6rem;
+  font-size: .8rem;
+}
+
+.scheduled-mode[data-mode=active], .scheduled-mode[data-mode=due], .scheduled-mode[data-mode=running] {
+  background: var(--pale);
+  color: var(--accent);
+}
+
+.scheduled-mode[data-mode=paused], .scheduled-mode[data-mode=blocked] {
+  color: var(--warning);
+}
+
+.scheduled-metadata {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
+  gap: .5rem .75rem;
+  margin: 0;
+}
+
+.scheduled-metadata dt {
+  color: var(--sub);
+  font-size: .8rem;
+}
+
+.scheduled-metadata dd {
+  margin: 0;
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.scheduled-source-actions {
+  padding-top: .65rem;
+  border-top: 1px solid var(--line);
+}
+
+.scheduled-confirmation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+
+.scheduled-confirmation p {
+  margin: 0;
+  color: var(--warning);
+}
+
+.scheduled-source .scheduled-cooldown, .scheduled-source .workspace-error {
+  margin: 0;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+
+.scheduled-source .scheduled-cooldown {
+  color: var(--warning);
+}
+
+.scheduled-progress {
+  display: grid;
+  gap: .35rem;
+  color: var(--accent);
+  font-size: .875rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.scheduled-progress p {
+  margin: 0;
+}
+
+.scheduled-progress progress {
+  display: block;
+  width: 100%;
+  height: .5rem;
+  accent-color: var(--accent);
+}
+
+.scheduled-editor .workspace-error {
+  overflow-wrap: anywhere;
+}
+
+.scheduled-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(13rem, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.scheduled-editor .workspace-form {
+  max-width: none;
+}
+
+.workspace-form label.scheduled-auto-analysis {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+
+.scheduled-result p {
+  margin-block: .5rem 0;
+  color: var(--sub);
+}
+
+@media (max-width: 800px) {
+  .scheduled-editor {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

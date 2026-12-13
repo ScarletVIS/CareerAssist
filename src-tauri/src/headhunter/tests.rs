@@ -1,39 +1,74 @@
 use super::*;
 use serde_json::{Value, json};
 
-fn vacancy(id: &str) -> Value {
+fn vacancy(id: u64) -> Value {
     json!({
-        "id":id,"name":"Rust Developer","employer":{"name":"Example"},
-        "closed_for_applicants":false,
-        "snippet":{"requirement":"Learn <highlighttext>Rust</highlighttext>","responsibility":"Build an editor"}
+        "vacancyId": id,
+        "name": "Engineer",
+        "company": {"name": "Example"},
+        "closedForApplicants": false,
+        "snippet": {"req": "Learn <highlighttext>Rust</highlighttext>", "resp": "Build an editor"}
     })
 }
 
+fn html(state: &Value) -> Vec<u8> {
+    let encoded = state
+        .to_string()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&#34;");
+    format!(r#"<html><body><template style="display:none" id="HH-Lux-InitialState">{encoded}</template></body></html>"#)
+        .into_bytes()
+}
+
+fn search(rows: &[Value]) -> Vec<u8> {
+    html(&json!({"vacancySearchResult": {"vacancies": rows}}))
+}
+
+fn detail(row: Value) -> Vec<u8> {
+    html(&json!({"vacancyView":{"vacancyFull":{"vacancy":row}}}))
+}
+
 #[test]
-fn public_link_search_filters_and_text_are_bound_to_api() {
-    let query = endpoint(
-        "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=1&area=2&hhtmFrom=x",
-        5,
+fn validates_hh_urls_and_preserves_public_filters_and_region() {
+    let input = "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=1&area=2&search_period=3&currency_code=RUR&page=4&order_by=salary_desc&search_session_id=example&from=SIMILAR_QUERY";
+    let manual = endpoint(input, 5).unwrap();
+    assert_eq!(
+        manual.url.as_str(),
+        "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=1&area=2&search_period=3&currency_code=RUR&page=4&order_by=salary_desc&enable_snippets=true"
+    );
+    let pasted_page = endpoint(
+        "https://hh.ru/search/vacancy?text=Rust&page=1&items_on_page=100",
+        20,
     )
     .unwrap();
     assert_eq!(
-        query.endpoint.as_str(),
-        "https://api.hh.ru/vacancies?text=C%2B%2B&area=1&area=2&per_page=5"
+        pasted_page.url.query(),
+        Some("text=Rust&page=1&items_on_page=100&enable_snippets=true")
     );
-    let query = endpoint("Rust & SQL", 1).unwrap();
     assert_eq!(
-        query.endpoint.as_str(),
-        "https://api.hh.ru/vacancies?text=Rust+%26+SQL&per_page=1"
+        endpoint("https://www.hh.ru/search/vacancy?text=Rust", 20)
+            .unwrap()
+            .url
+            .host_str(),
+        Some("hh.ru")
     );
-    let query = endpoint("https://hh.ru/vacancy/56?from=search", 8).unwrap();
-    assert_eq!(query.endpoint.as_str(), "https://api.hh.ru/vacancies/56");
-    assert_eq!(query.vacancy.as_deref(), Some("56"));
+    assert_eq!(
+        endpoint("Rust & SQL", 100).unwrap().url.as_str(),
+        "https://hh.ru/search/vacancy?text=Rust+%26+SQL&items_on_page=100&enable_snippets=true"
+    );
+    let query = endpoint("https://spb.hh.ru/vacancy/56?from=search", 8).unwrap();
+    assert_eq!(query.url.as_str(), "https://hh.ru/vacancy/56");
+    assert_eq!(query.vacancy, Some(56));
     for invalid in [
+        "",
         "https://hh.ru.example/vacancy/56",
         "https://third.example@hh.ru/vacancy/56",
         "http://hh.ru/vacancy/56",
         "https://hh.ru:9443/vacancy/56",
         "https://hh.ru/vacancy/56/details",
+        "https://hh.ru/vacancy/+56",
         "https://hh.ru/search/vacancy?access_token=private",
         "//hh.ru/vacancy/5",
     ] {
@@ -42,103 +77,85 @@ fn public_link_search_filters_and_text_are_bound_to_api() {
 }
 
 #[test]
-fn scheduled_search_always_checks_the_newest_page_and_requires_valid_contact() {
-    let input =
-        "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=1&area=2&page=4&order_by=salary_desc";
-    let saved = scheduled_query(input, 5).unwrap();
+fn schedules_check_the_latest_results_without_credentials() {
+    let input = "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=2&page=4&order_by=salary_desc&items_on_page=100";
+    let saved = scheduled_query(input, 25).unwrap();
     assert_eq!(
-        saved.endpoint.query(),
-        Some("text=C%2B%2B&area=1&area=2&per_page=5&order_by=publication_time")
+        saved.url.as_str(),
+        "https://spb.hh.ru/search/vacancy?text=C%2B%2B&area=2&enable_snippets=true&items_on_page=25&order_by=publication_time"
     );
-    assert_eq!(
-        endpoint(input, 5).unwrap().endpoint.query(),
-        Some("text=C%2B%2B&area=1&area=2&page=4&order_by=salary_desc&per_page=5")
-    );
-    assert!(validate_scheduled_search(input, "dev@example.test", "", 5).is_ok());
-    assert!(validate_scheduled_search(input, "", "", 5).is_err());
-    assert!(validate_scheduled_search(input, "dev@example.test", "bad token", 5).is_err());
-    assert!(
-        validate_scheduled_search("https://hh.ru/vacancy/56", "dev@example.test", "sample", 5)
-            .is_err()
-    );
+    assert!(validate_scheduled_search("Rust", 5).is_ok());
+    assert!(validate_scheduled_search("https://hh.ru/vacancy/56", 5).is_err());
+    assert!(validate_scheduled_search("Rust", 0).is_err());
+
+    let req = request(&saved).unwrap().build().unwrap();
+    assert_eq!(req.headers()["Accept"], "text/html");
+    for name in ["Authorization", "HH-User-Agent", "Cookie"] {
+        assert!(!req.headers().contains_key(name));
+    }
+    assert!(response_error(StatusCode::FORBIDDEN).contains(ACCESS));
+    assert!(response_error(StatusCode::FOUND).contains(ACCESS));
 }
 
 #[test]
-fn request_identifies_app_and_keeps_optional_token_in_authorization_header() {
-    let query = endpoint("Rust", 1).unwrap();
-    let req = request(&query, "dev@example.com", "sample")
-        .unwrap()
-        .build()
-        .unwrap();
-    assert_eq!(
-        req.headers()["HH-User-Agent"],
-        format!(
-            "CareerAssist/{} (dev@example.com)",
-            env!("CARGO_PKG_VERSION")
-        )
-    );
-    assert_eq!(req.headers()["Authorization"], "Bearer sample");
-    assert!(!req.url().as_str().contains("sample"));
-    let anon = request(&query, "dev@example.com", "")
-        .unwrap()
-        .build()
-        .unwrap();
-    assert!(!anon.headers().contains_key("Authorization"));
-    assert!(request(&query, "", "").is_err());
-    assert!(request(&query, "injected@example.com\nHeader:x", "").is_err());
-    assert!(request(&query, "dev@example.com", "bad\ntoken").is_err());
-    assert!(response_error(StatusCode::FORBIDDEN).contains("403"));
-    assert!(response_error(StatusCode::TOO_MANY_REQUESTS).contains("429"));
-}
-
-#[test]
-fn search_returns_public_snippets_and_detail_returns_full_text_and_skills() {
-    let mut private = vacancy("2");
-    private["closed_for_applicants"] = json!(true);
-    let mut archived = vacancy("3");
-    archived["archived"] = json!(true);
-    let raw = json!({"items":[private,archived,vacancy("4"),vacancy("5")]});
+fn extracts_snippets_and_skips_closed_archived_and_duplicate_results() {
+    let mut closed = vacancy(2);
+    closed["closedForApplicants"] = json!(true);
+    let mut archived = vacancy(3);
+    archived["status"] = json!({"archived": true});
     let rows = listings(
-        &endpoint("Rust", 1).unwrap(),
-        &serde_json::to_vec(&raw).unwrap(),
-        1,
+        &endpoint("Rust", 2).unwrap(),
+        &search(&[
+            closed,
+            archived,
+            vacancy(4),
+            vacancy(4),
+            vacancy(5),
+            vacancy(6),
+        ]),
+        2,
     )
     .unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].url, "https://hh.ru/vacancy/4");
+    assert_eq!(rows[1].url, "https://hh.ru/vacancy/5");
     assert_eq!(rows[0].description, "Learn Rust\n\nBuild an editor");
     assert!(rows[0].skills.is_empty());
-    let mut detail = vacancy("4");
-    detail["description"] = json!("<p>Full role &amp; scope</p>");
-    detail["key_skills"] = json!([{"name":"C++"}]);
-    let bytes = serde_json::to_vec(&detail).unwrap();
-    let row = listings(&endpoint("https://hh.ru/vacancy/4", 1).unwrap(), &bytes, 1)
+}
+
+#[test]
+fn extracts_full_description_and_skills_from_the_requested_posting() {
+    let mut row = vacancy(4);
+    row["description"] = json!("<p>Full role &amp; scope. C++ &lt; 20.</p>");
+    row["keySkills"] = json!(["C++", "Rust"]);
+    row["workFormats"] = json!(["REMOTE"]);
+    let body = detail(row);
+    let listing = listings(&endpoint("https://hh.ru/vacancy/4", 1).unwrap(), &body, 1)
         .unwrap()
         .pop()
         .unwrap();
-    assert_eq!(row.description, "Full role & scope");
-    assert_eq!(row.company, "Example");
-    assert_eq!(row.skills, ["C++"]);
-    assert!(listings(&endpoint("https://hh.ru/vacancy/5", 1).unwrap(), &bytes, 1).is_err());
+    assert_eq!(listing.description, "Full role & scope. C++ < 20.");
+    assert_eq!(listing.company, "Example");
+    assert_eq!(listing.skills, ["C++", "Rust"]);
+    assert_eq!(listing.metadata.unwrap().work_format, "remote");
+    assert!(listings(&endpoint("https://hh.ru/vacancy/5", 1).unwrap(), &body, 1).is_err());
 }
 
 #[test]
-fn imports_structured_conditions_and_keeps_payment_frequency_separate() {
-    let mut row = vacancy("6");
-    row["area"] = json!({"id":"54","name":"Красноярск"});
-    row["work_format"] = json!([{"id":"HYBRID","name":"Гибрид"}]);
-    row["employment_form"] = json!({"id":"FULL","name":"Полная"});
-    row["salary"] = json!({"from":90_000,"to":null,"currency":"RUR","gross":true});
-    row["salary_range"] = json!({
-        "from":100_000,"to":150_000,"currency":"RUR","gross":false,
-        "mode":{"id":"MONTH"},"frequency":{"id":"TWICE_PER_MONTH"}
+fn keeps_structured_conditions_and_payment_frequency_separate() {
+    let mut row = vacancy(6);
+    row["area"] = json!({"id":54, "name":"Красноярск"});
+    row["workFormats"] = json!([{"workFormatsElement":["HYBRID"]}]);
+    row["employmentForm"] = json!("PART");
+    row["compensation"] = json!({
+        "from": 90_000, "perModeFrom": 100_000, "perModeTo": 150_000,
+        "currencyCode": "RUR", "gross": false, "mode": "MONTH", "frequency": "TWICE_PER_MONTH"
     });
-    let raw = serde_json::to_vec(&json!({"items":[row]})).unwrap();
-    let report = listings(&endpoint("Rust", 1).unwrap(), &raw, 1).unwrap();
-    let metadata = report[0].metadata.as_ref().unwrap();
+    let mut jobs = listings(&endpoint("Rust", 1).unwrap(), &search(&[row]), 1).unwrap();
+    let metadata = jobs.pop().unwrap().metadata.unwrap();
     assert_eq!(metadata.location, "Красноярск");
     assert_eq!(metadata.work_format, "hybrid");
-    assert_eq!(metadata.employment_type.as_deref(), Some("fullTime"));
+    assert_eq!(metadata.employment_type.as_deref(), Some("partTime"));
     assert_eq!(metadata.salary_min, Some(100_000));
     assert_eq!(metadata.salary, Some(150_000));
     assert_eq!(metadata.currency, "RUB");
@@ -147,57 +164,29 @@ fn imports_structured_conditions_and_keeps_payment_frequency_separate() {
 }
 
 #[test]
-fn imports_supported_employment_types_without_other_metadata() {
-    for (modern, legacy, internship, expected) in [
-        (Some("PART"), Some("full"), Some(false), Some("partTime")),
-        (Some("FULL"), Some("full"), Some(true), Some("internship")),
-        (Some("FULL"), Some("probation"), None, Some("internship")),
-        (None, Some("part"), None, Some("partTime")),
-        (None, Some("full"), None, Some("fullTime")),
-        (None, Some("probation"), None, Some("internship")),
-        (Some("PROJECT"), Some("part"), None, None),
-        (None, Some("volunteer"), None, None),
-        (None, None, None, None),
-    ] {
-        let mut row = vacancy("6");
-        row["employment_form"] = json!(modern.map(|id| json!({"id": id})));
-        row["employment"] = json!(legacy.map(|id| json!({"id": id})));
-        row["internship"] = json!(internship);
-        let result = serde_json::from_value::<Vacancy>(row)
-            .unwrap()
-            .listing()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.metadata.is_some(), expected.is_some());
-        assert_eq!(
-            result
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.employment_type.as_deref()),
-            expected
-        );
-    }
-}
-
-#[test]
-fn imports_legacy_remote_schedule_and_leaves_unknown_conditions_empty() {
-    let mut row = vacancy("6");
-    row["schedule"] = json!({"id":"remote"});
-    row["salary"] = json!({"from":null,"to":6000,"currency":"EUR","gross":true});
-    let metadata = serde_json::from_value::<Vacancy>(row.clone())
+fn keeps_ambiguous_formats_and_unsupported_pay_periods_empty() {
+    let mut row = vacancy(6);
+    row["employmentForm"] = json!("FULL");
+    row["internship"] = json!(true);
+    row["workFormats"] = json!(["ON_SITE", "HYBRID"]);
+    row["compensation"] =
+        json!({"from":5000, "to":6000, "currencyCode":"EUR", "gross":true, "mode":"SHIFT"});
+    let metadata = serde_json::from_value::<Vacancy>(row)
         .unwrap()
         .metadata()
         .unwrap();
-    assert_eq!(metadata.work_format, "remote");
-    assert_eq!(metadata.salary, Some(6000));
-    assert!(metadata.period.is_empty());
+    assert_eq!(metadata.employment_type.as_deref(), Some("internship"));
+    assert!(metadata.work_format.is_empty());
+    assert!(metadata.salary_min.is_none());
+}
 
-    row["work_format"] = json!([{"id":"REMOTE"},{"id":"ON_SITE"}]);
-    row["salary_range"] = json!({"from":5000, "to":6000, "currency":"EUR","mode":{"id":"HOUR"}});
-    assert!(
-        serde_json::from_value::<Vacancy>(row)
-            .unwrap()
-            .metadata()
-            .is_none()
+#[test]
+fn distinguishes_empty_results_from_interrupted_or_unrecognized_pages() {
+    let query = endpoint("Rust", 1).unwrap();
+    assert!(listings(&query, &search(&[]), 1).unwrap().is_empty());
+    assert_eq!(listings(&query, b"<html></html>", 1).unwrap_err(), FORMAT);
+    assert_eq!(
+        listings(&query, b"<form action='/captcha'></form>", 1).unwrap_err(),
+        ACCESS
     );
 }

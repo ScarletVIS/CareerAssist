@@ -1,5 +1,5 @@
 use super::{
-    IMPORT_OUTPUT_TOKENS, MAX_DRAFT, Provider, experience::DRAFT_FIELDS,
+    IMPORT_OUTPUT_TOKENS, MAX_DRAFT, Provider, RequestMode, experience::DRAFT_FIELDS,
     generate_with_output_limit, unwrapped_json,
 };
 use crate::store::cv_import::Draft;
@@ -56,9 +56,16 @@ pub(crate) async fn ai_parse_cv(
     api_key: Option<String>,
 ) -> Result<Draft, String> {
     let prompt = extraction_prompt(&text)?;
-    let answer =
-        generate_with_output_limit(&app, provider, prompt, model, api_key, IMPORT_OUTPUT_TOKENS)
-            .await?;
+    let answer = generate_with_output_limit(
+        &app,
+        provider,
+        prompt,
+        model,
+        api_key,
+        IMPORT_OUTPUT_TOKENS,
+        RequestMode::Try,
+    )
+    .await?;
     parse_draft(&answer)
 }
 

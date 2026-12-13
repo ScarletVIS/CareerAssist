@@ -3,16 +3,16 @@ use crate::{
     boards::Listing,
     headhunter, job_boards,
     linkedin_searches::now,
+    scheduled_sources::Cancellation,
     source_requests::schedule_jitter,
     store::vacancy_searches::{self as searches, Claim, Provider, Search, Settings},
     with_db,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::{Mutex, MutexGuard},
-    time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager};
 
 const BUSY: &str = "Этот поиск уже выполняется. / This search is already running.";
 const MISSING: &str =
@@ -21,16 +21,10 @@ const STATE_ERROR: &str =
     "Перезапустите приложение, чтобы возобновить поиск. / Restart the app to resume searches.";
 
 #[derive(Default)]
-struct Runtime {
-    running: HashSet<i64>,
-    tokens: HashMap<i64, String>,
-}
-
-#[derive(Default)]
-pub(crate) struct Runs(Mutex<Runtime>);
+pub(crate) struct Runs(Mutex<HashSet<i64>>);
 
 impl Runs {
-    fn lock(&self) -> Result<MutexGuard<'_, Runtime>, String> {
+    fn lock(&self) -> Result<MutexGuard<'_, HashSet<i64>>, String> {
         self.0.lock().map_err(|_| STATE_ERROR.into())
     }
 }
@@ -42,8 +36,8 @@ struct Running<'a> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
-        if let Ok(mut runtime) = self.state.lock() {
-            runtime.running.remove(&self.id);
+        if let Ok(mut running) = self.state.lock() {
+            running.remove(&self.id);
         }
     }
 }
@@ -56,11 +50,7 @@ fn board_provider(provider: Provider) -> Option<job_boards::Provider> {
     }
 }
 
-async fn collect(
-    app: &AppHandle,
-    claim: &Claim,
-    token: &str,
-) -> Result<(Vec<Listing>, Option<String>), String> {
+async fn collect(app: &AppHandle, claim: &Claim) -> Result<(Vec<Listing>, Option<String>), String> {
     match board_provider(claim.provider) {
         Some(provider) => {
             let found = job_boards::scheduled_board_vacancies(
@@ -74,28 +64,29 @@ async fn collect(
             Ok((found.rows, found.message))
         }
         None => {
-            let rows = headhunter::scheduled_vacancies(
-                app,
-                &claim.input,
-                claim.contact.as_deref().unwrap_or_default(),
-                token,
-                claim.limit,
-            )
-            .await?;
+            let rows = headhunter::scheduled_vacancies(app, &claim.input, claim.limit).await?;
             Ok((rows, None))
         }
     }
 }
 
-async fn run(app: &AppHandle, id: i64, manual: bool) -> Result<Option<Search>, String> {
+pub(crate) async fn run(
+    app: &AppHandle,
+    id: i64,
+    manual: bool,
+    stop: Option<&Cancellation>,
+) -> Result<Option<(Search, Option<usize>)>, String> {
     let state = app.state::<Runs>();
-    let (claim, token) = {
-        let mut runtime = state.lock()?;
-        if runtime.running.contains(&id) {
+    let claim = {
+        let mut running = state.lock()?;
+        if running.contains(&id) {
             return if manual { Err(BUSY.into()) } else { Ok(None) };
         }
         let current = now();
         let Some((claim, blocked_until)) = with_db(app.state(), |conn| {
+            if stop.is_some_and(Cancellation::requested) {
+                return Ok(None);
+            }
             searches::claim(conn, id, current, manual)?
                 .map(|claim| {
                     let blocked_until = searches::blocked_until(conn, claim.provider)?;
@@ -112,47 +103,37 @@ async fn run(app: &AppHandle, id: i64, manual: bool) -> Result<Option<Search>, S
                 "Источник ограничил запросы. Следующая попытка через {minutes} мин. / The source is limiting requests. Retry in {minutes} min."
             ));
         }
-        let token = match claim.provider {
-            Provider::Hh => runtime
-                .tokens
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| std::env::var("CAREERASSIST_HH_TOKEN").unwrap_or_default()),
-            _ => String::new(),
-        };
-        runtime.running.insert(id);
-        (claim, token)
+        running.insert(id);
+        claim
     };
     let _running = Running { state: &state, id };
-    let (rows, error) = match collect(app, &claim, &token).await {
-        Ok(result) => result,
-        Err(error) => (Vec::new(), Some(error)),
+    let (rows, error, found) = match collect(app, &claim).await {
+        Ok((rows, message)) => {
+            let found = Some(rows.len());
+            (rows, message, found)
+        }
+        Err(error) => (Vec::new(), Some(error), None),
     };
     let checked = now() + schedule_jitter();
     with_db(app.state(), |conn| {
-        match searches::finish(conn, &claim, checked, &rows, error.as_deref()) {
+        if stop.is_some_and(Cancellation::requested) {
+            return Ok(None);
+        }
+        let saved = match searches::finish(conn, &claim, checked, &rows, error.as_deref()) {
             // The rejected batch has rolled back. Record the failure without fetching again on the next poll.
             Err(error) if !rows.is_empty() => {
                 searches::finish(conn, &claim, checked, &[], Some(&error.to_string()))
             }
             result => result,
-        }
+        }?;
+        Ok(saved.map(|search| (search, found)))
     })
 }
 
-pub(crate) fn start(app: AppHandle) {
-    for provider in Provider::ALL {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                if let Ok(due) = with_db(app.state(), |conn| searches::due(conn, provider, now())) {
-                    for id in due {
-                        let _ = run(&app, id, false).await;
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
+pub(crate) fn validate(provider: Provider, input: &str, limit: u32) -> Result<(), String> {
+    match board_provider(provider) {
+        Some(board) => job_boards::validate_search(board, input, limit),
+        None => headhunter::validate_scheduled_search(input, limit),
     }
 }
 
@@ -162,78 +143,40 @@ pub(crate) fn vacancy_searches(db: Db<'_>, provider: Provider) -> Result<Vec<Sea
 }
 
 #[tauri::command]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_vacancy_search(
     db: Db<'_>,
-    state: State<'_, Runs>,
     id: Option<i64>,
     provider: Provider,
     input: String,
     interval_minutes: i64,
     limit: u32,
     enabled: bool,
-    contact: Option<String>,
-    token: Option<String>,
 ) -> Result<Search, String> {
     let input = input.trim();
-    let contact = contact.as_deref().map(str::trim);
-    let token = token.as_deref().map(str::trim);
-    let contact = match board_provider(provider) {
-        Some(board) => {
-            job_boards::validate_search(board, input, limit)?;
-            None
-        }
-        None => {
-            let contact = contact.unwrap_or_default();
-            headhunter::validate_scheduled_search(
-                input,
-                contact,
-                token.unwrap_or_default(),
-                limit,
-            )?;
-            Some(contact)
-        }
-    };
+    validate(provider, input, limit)?;
     let settings = Settings {
         provider,
         input,
         interval_minutes,
         limit,
         enabled,
-        contact,
     };
-    let mut runtime = state.lock()?;
-    let saved = with_db(db, |conn| {
+    with_db(db, |conn| {
         searches::save(conn, id, &settings, now() + schedule_jitter())
-    })?;
-    // An omitted token keeps the current in-memory override, and an empty token removes it.
-    if provider == Provider::Hh
-        && let Some(token) = token
-    {
-        if token.is_empty() {
-            runtime.tokens.remove(&saved.id);
-        } else {
-            runtime.tokens.insert(saved.id, token.to_owned());
-        }
-    }
-    Ok(saved)
+    })
 }
 
 #[tauri::command]
-pub(crate) fn remove_vacancy_search(
-    db: Db<'_>,
-    state: State<'_, Runs>,
-    id: i64,
-) -> Result<(), String> {
-    let mut runtime = state.lock()?;
-    with_db(db, |conn| searches::remove(conn, id))?;
-    runtime.tokens.remove(&id);
-    Ok(())
+pub(crate) fn remove_vacancy_search(db: Db<'_>, id: i64) -> Result<(), String> {
+    with_db(db, |conn| searches::remove(conn, id))
 }
 
 #[tauri::command]
 pub(crate) async fn scan_vacancy_search(app: AppHandle, id: i64) -> Result<Search, String> {
-    run(&app, id, true).await?.ok_or_else(|| MISSING.into())
+    run(&app, id, true, None)
+        .await?
+        .map(|(search, _)| search)
+        .ok_or_else(|| MISSING.into())
 }
 
 #[tauri::command]

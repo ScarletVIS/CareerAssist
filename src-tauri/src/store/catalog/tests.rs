@@ -35,7 +35,17 @@ fn v3_migrates_without_inventing_remote_ids_and_import_survives_restart() {
     ] {
         old.execute_batch(ddl).unwrap();
     }
-    let manual_id = store::save_job(&mut old, job("Engineer")).unwrap();
+    let tx = old.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO vacancy(title,company) VALUES ('Engineer','Demo')",
+        [],
+    )
+    .unwrap();
+    let manual_id = tx.last_insert_rowid();
+    store::Owner::Vacancy
+        .replace_skills(&tx, manual_id, &["Rust".into()])
+        .unwrap();
+    tx.commit().unwrap();
     store::save_story(
         &mut old,
         Story {

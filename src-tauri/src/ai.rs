@@ -5,18 +5,33 @@ pub(crate) mod experience;
 mod http;
 pub(crate) mod vacancy;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 
 const MAX_DRAFT: usize = 32_000;
 const MAX_RESULT: usize = 64_000;
 const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 const IMPORT_OUTPUT_TOKENS: u32 = 8192;
 static REQUEST: Mutex<()> = Mutex::const_new(());
+const REQUEST_BUSY: &str = "Запрос уже выполняется. / A request is already running.";
 
-#[derive(Clone, Copy, Deserialize)]
+enum RequestMode {
+    Try,
+    Wait,
+}
+
+impl RequestMode {
+    async fn acquire(self, requests: &Mutex<()>) -> Result<MutexGuard<'_, ()>, &'static str> {
+        match self {
+            Self::Try => requests.try_lock().map_err(|_| REQUEST_BUSY),
+            Self::Wait => Ok(requests.lock().await),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
     Codex,
@@ -104,7 +119,16 @@ pub(crate) async fn generate(
     model: Option<String>,
     api_key: Option<String>,
 ) -> Result<String, String> {
-    generate_with_output_limit(app, provider, prompt, model, api_key, DEFAULT_OUTPUT_TOKENS).await
+    generate_with_output_limit(
+        app,
+        provider,
+        prompt,
+        model,
+        api_key,
+        DEFAULT_OUTPUT_TOKENS,
+        RequestMode::Try,
+    )
+    .await
 }
 
 async fn generate_with_output_limit(
@@ -114,12 +138,18 @@ async fn generate_with_output_limit(
     model: Option<String>,
     api_key: Option<String>,
     output_tokens: u32,
+    mode: RequestMode,
 ) -> Result<String, String> {
-    let _request = REQUEST
-        .try_lock()
-        .map_err(|_| "Запрос уже выполняется. / A request is already running.")?;
+    let _request = mode.acquire(&REQUEST).await?;
     let answer = match provider {
-        Provider::Codex => codex::generate(prompt, &codex_dir(app)?).await?,
+        Provider::Codex => {
+            let model = model
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| model_name(Some(name)))
+                .transpose()?;
+            codex::generate(prompt, &codex_dir(app)?, model).await?
+        }
         Provider::Claude => {
             let key = api_key
                 .as_deref()
@@ -147,6 +177,11 @@ pub(crate) async fn ai_codex_account(app: AppHandle) -> Result<codex::CodexAccou
 }
 
 #[tauri::command]
+pub(crate) async fn ai_codex_models(app: AppHandle) -> Result<Vec<codex::CodexModel>, String> {
+    codex::models(&codex_dir(&app)?).await
+}
+
+#[tauri::command]
 pub(crate) async fn ai_login_codex(app: AppHandle) -> Result<(), String> {
     let _login = REQUEST.try_lock().map_err(
         |_| "Дождитесь завершения текущей операции. / Wait for the current operation to finish.",
@@ -165,6 +200,29 @@ pub(crate) async fn ai_logout_codex(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn chat_waits_for_a_busy_model_slot_and_background_can_defer() {
+        let requests = Mutex::new(());
+        let background = RequestMode::Try.acquire(&requests).await.unwrap();
+        assert_eq!(
+            RequestMode::Try.acquire(&requests).await.unwrap_err(),
+            REQUEST_BUSY
+        );
+
+        let mut chat = std::pin::pin!(RequestMode::Wait.acquire(&requests));
+        let tick = std::time::Duration::from_millis(1);
+        assert!(tokio::time::timeout(tick, chat.as_mut()).await.is_err());
+        drop(background);
+
+        let chat_slot = tokio::time::timeout(tick, chat).await.unwrap().unwrap();
+        assert_eq!(
+            RequestMode::Try.acquire(&requests).await.unwrap_err(),
+            REQUEST_BUSY
+        );
+        drop(chat_slot);
+        assert!(RequestMode::Try.acquire(&requests).await.is_ok());
+    }
 
     #[test]
     fn prompt_contains_only_editor_text_and_rules() {

@@ -9,6 +9,8 @@ const labels = {
     checkingAccount: "Проверяем аккаунт Codex…", noAccount: "Вход в ChatGPT не выполнен.",
     accountEmail: "Аккаунт ChatGPT", emailUnavailable: "Вход выполнен. Codex не сообщил адрес аккаунта.",
     accountUnavailable: "Не удалось получить данные аккаунта Codex.",
+    codexModel: "Модель Codex", automatic: "Автоматически", checkingModels: "Загружаем модели…",
+    modelNotListed: "Сохранённой модели нет в списке для этого аккаунта.",
     claude: "Введите ключ из Claude Console и ID доступной вам модели. Запрос оплачивается по тарифу API.",
     ollama: "Запустите Ollama на этом компьютере и укажите имя установленной локальной модели из ollama list.",
     send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", ollama: "Передать локальной модели"},
@@ -28,6 +30,8 @@ const labels = {
     checkingAccount: "Checking Codex account…", noAccount: "Not signed in to ChatGPT.",
     accountEmail: "ChatGPT account", emailUnavailable: "Signed in. Codex did not provide an email address.",
     accountUnavailable: "Could not read the Codex account.",
+    codexModel: "Codex model", automatic: "Automatic", checkingModels: "Loading models…",
+    modelNotListed: "The saved model is missing from this account’s list.",
     claude: "Enter your Claude Console key and an available model ID. API billing applies.",
     ollama: "Start Ollama on this computer and enter the installed local model name shown by ollama list.",
     send: {codex: "Send to OpenAI", claude: "Send to Anthropic", ollama: "Send to local model"},
@@ -47,22 +51,57 @@ export function providerError(cause, lang) {
 }
 
 export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, managePreferences = false, showAccount = false, onBusy}, onChange = () => {}) {
-  const {provider, model, key, request, status, help, modelField, keyField, account, login, logout, accountStatus} = controls;
+  const {provider, model, key, request, status, help, modelField, keyField, account, login, logout, accountStatus, codexModel} = controls;
   const t = labels[lang] ?? labels.ru;
   const names = {
     ollama: aiPreferences?.models?.ollama ?? "",
     claude: aiPreferences?.models?.claude ?? "",
+    codex: aiPreferences?.models?.codex?.trim() ?? "",
   };
   let claudeKey = aiPreferences?.apiKey ?? "";
   let selected = aiPreferences?.provider ?? provider.value;
   let accountRequest = 0;
+  let availableModels;
   provider.value = selected;
+
+  function showModels() {
+    if (!codexModel) return;
+    const models = availableModels ?? [];
+    const saved = names.codex;
+    const missing = saved && !models.some(item => item.id === saved);
+    const choices = [new Option(t.automatic, ""), ...models.map(({id, displayName}) => new Option(displayName, id))];
+    if (missing) choices.push(new Option(saved, saved));
+    codexModel.select.replaceChildren(...choices);
+    codexModel.select.value = saved;
+    if (availableModels) modelStatus(missing ? t.modelNotListed : "");
+  }
+
+  function modelStatus(message) {
+    if (!codexModel) return;
+    codexModel.status.hidden = !message;
+    codexModel.status.textContent = message;
+  }
+
+  async function refreshModels(relevant) {
+    modelStatus(t.checkingModels);
+    try {
+      const models = await invoke("ai_codex_models");
+      if (!relevant()) return;
+      availableModels = models;
+      showModels();
+    } catch (cause) {
+      if (relevant()) modelStatus(providerError(cause, lang));
+    }
+  }
 
   async function refreshAccount() {
     if (!showAccount) return;
     const current = ++accountRequest;
     accountStatus.hidden = selected !== "codex";
     accountStatus.textContent = "";
+    availableModels = undefined;
+    showModels();
+    modelStatus("");
     if (accountStatus.hidden) return;
     const relevant = () => isCurrent() && current === accountRequest;
     accountStatus.textContent = t.checkingAccount;
@@ -71,6 +110,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       if (relevant()) {
         accountStatus.textContent = !result.signedIn ? t.noAccount
           : result.email ? `${t.accountEmail} · ${result.email}` : t.emailUnavailable;
+        if (result.signedIn && codexModel) await refreshModels(relevant);
       }
     } catch (cause) {
       if (relevant()) accountStatus.textContent = `${t.accountUnavailable} ${providerError(cause, lang)}`;
@@ -81,6 +121,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     model.value = names[selected] ?? "";
     key.value = selected === "claude" ? claudeKey : "";
     modelField.hidden = selected === "codex";
+    if (codexModel) codexModel.field.hidden = selected !== "codex";
     keyField.hidden = selected !== "claude";
     account.hidden = selected !== "codex";
     help.textContent = t[selected];
@@ -96,10 +137,16 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     onChange();
   };
   model.oninput = () => onChange();
+  if (codexModel) codexModel.select.onchange = () => {
+    names.codex = codexModel.select.value;
+    showModels();
+    onChange();
+  };
   if (managePreferences) key.oninput = () => onChange();
 
   function setBusy(busy) {
     for (const control of [request, provider, model, key, login, logout]) control.disabled = busy;
+    if (codexModel) codexModel.select.disabled = busy;
     onBusy?.(busy);
   }
   async function authenticate(command, waiting, complete) {
@@ -109,6 +156,9 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     if (showAccount) {
       ++accountRequest;
       accountStatus.textContent = "";
+      availableModels = undefined;
+      showModels();
+      modelStatus("");
     }
     try {
       await invoke(command);
@@ -133,7 +183,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       key.focus();
       return null;
     }
-    return {provider:selected, model:selected === "codex" ? null : model.value.trim(),
+    return {provider:selected, model:selected === "codex" ? names.codex || null : model.value.trim(),
       apiKey:selected === "claude" ? key.value.trim() : null};
   }
   function preferences() {
@@ -142,6 +192,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       models: {
         ollama: (selected === "ollama" ? model.value : names.ollama).trim(),
         claude: (selected === "claude" ? model.value : names.claude).trim(),
+        codex: names.codex,
       },
       apiKey: (selected === "claude" ? key.value : claudeKey).trim(),
     };
@@ -216,7 +267,7 @@ function field(title, input) {
   return label;
 }
 
-export function createProviderFields(lang) {
+export function createProviderFields(lang, showCodexModel = false) {
   const t = labels[lang] ?? labels.ru;
   const provider = el("select");
   for (const [id, title] of [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"], ["claude", "Anthropic · Claude API"]]) {
@@ -249,8 +300,21 @@ export function createProviderFields(lang) {
   request.type = "button";
   const status = el("p");
   status.setAttribute("role", "status");
+  const fields = [field(t.provider, provider), help, accountStatus, account, modelField, keyField];
+  let codexModel;
+  if (showCodexModel) {
+    const select = el("select");
+    const modelStatus = el("small");
+    modelStatus.id = "settings-codex-model-status";
+    modelStatus.hidden = true;
+    modelStatus.setAttribute("role", "status");
+    select.setAttribute("aria-describedby", modelStatus.id);
+    const pickerField = field(t.codexModel, select);
+    codexModel = {select, field:pickerField, status:modelStatus};
+    fields.push(pickerField, modelStatus);
+  }
   return {provider, model, key, account, login, logout, modelField, keyField, help, request, status, accountStatus,
-    fields:[field(t.provider, provider), help, accountStatus, account, modelField, keyField]};
+    codexModel, fields};
 }
 
 export function createAiDraft(draft, ctx) {

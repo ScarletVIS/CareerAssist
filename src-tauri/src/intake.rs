@@ -9,7 +9,7 @@ pub(crate) fn save_intake(
     original: Option<store::intake::Draft>,
     analysis: Option<String>,
     conditions: Option<store::fit::Requirements>,
-) -> Result<store::catalog::Imported, String> {
+) -> Result<store::intake::Imported, String> {
     with_db(db, |conn| {
         store::intake::save_review(
             conn,

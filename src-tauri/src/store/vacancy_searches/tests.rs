@@ -9,7 +9,6 @@ fn settings(provider: Provider) -> Settings<'static> {
         interval_minutes: 30,
         limit: 20,
         enabled: true,
-        contact: (provider == Provider::Hh).then_some("dev@example.test"),
     }
 }
 
@@ -62,7 +61,7 @@ fn migrates_a_v11_profile_and_reopens_searches_queue_and_provider_cooldown() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        12
+        store::SCHEMA_VERSION
     );
     let hh = save(&conn, None, &settings(Provider::Hh), 10).unwrap();
     let geekjob = save(&conn, None, &settings(Provider::Geekjob), 10).unwrap();
@@ -90,15 +89,11 @@ fn migrates_a_v11_profile_and_reopens_searches_queue_and_provider_cooldown() {
     dismiss(&mut conn, hh.id, std::slice::from_ref(&skipped.url)).unwrap();
     assert_eq!(block_until(&conn, Provider::Hh, 2700).unwrap(), 2700);
     assert_eq!(block_until(&conn, Provider::Hh, 2000).unwrap(), 2700);
-    let json: serde_json::Value = serde_json::to_value(&hh).unwrap();
-    assert_eq!(json["contact"], "dev@example.test");
-    assert!(json.get("token").is_none());
     drop(conn);
 
     let mut conn = store::open(&path).unwrap();
     assert_eq!(blocked_until(&conn, Provider::Hh).unwrap(), 2700);
     assert_eq!(list(&conn, Provider::Hh).unwrap()[0].next_at, 2700);
-    assert_eq!(list(&conn, Provider::Hh).unwrap()[0].contact, hh.contact);
     assert!(due(&conn, Provider::Hh, 2699).unwrap().is_empty());
     assert_eq!(due(&conn, Provider::Geekjob, 2699).unwrap(), [geekjob.id]);
     assert_eq!(due(&conn, Provider::Getmatch, 2699).unwrap(), [getmatch.id]);
@@ -113,6 +108,49 @@ fn migrates_a_v11_profile_and_reopens_searches_queue_and_provider_cooldown() {
         .unwrap()
         .unwrap();
     assert_eq!(result.pending, 1);
+}
+
+#[test]
+fn reopens_and_updates_legacy_hh_search_without_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("profile.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let settings = settings(Provider::Hh);
+    let search = save(&conn, None, &settings, 1).unwrap();
+    conn.execute(
+        "UPDATE vacancy_search SET contact='dev@example.test' WHERE id=?1",
+        [search.id],
+    )
+    .unwrap();
+    let run = claim(&conn, search.id, 2, true).unwrap().unwrap();
+    let pending = post("https://hh.ru/vacancy/7");
+    finish(&mut conn, &run, 3, std::slice::from_ref(&pending), None).unwrap();
+    drop(conn);
+
+    let conn = store::open(&path).unwrap();
+    let legacy = list(&conn, Provider::Hh).unwrap().pop().unwrap();
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json.get("contact").is_none());
+    assert!(json.get("token").is_none());
+    assert_eq!(legacy.id, search.id);
+    assert_eq!(legacy.pending, 1);
+    assert_eq!(
+        claim(&conn, legacy.id, 4, true).unwrap().unwrap().input,
+        "Rust"
+    );
+    assert_eq!(
+        save(&conn, Some(legacy.id), &settings, 4).unwrap().id,
+        legacy.id
+    );
+    assert_eq!(inbox(&conn, legacy.id).unwrap(), [pending]);
+    let contact: String = conn
+        .query_row(
+            "SELECT contact FROM vacancy_search WHERE id=?1",
+            [legacy.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(contact.is_empty());
 }
 
 #[test]

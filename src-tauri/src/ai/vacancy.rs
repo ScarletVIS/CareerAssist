@@ -103,22 +103,22 @@ pub(crate) struct VacancyAnalysis {
     analysis: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TelegramOptions {
+pub(crate) struct AutomaticAnalysisOptions {
     provider: Provider,
     model: Option<String>,
     api_key: Option<String>,
 }
 
-pub(crate) struct TelegramVacancy {
+pub(crate) struct AutomaticVacancy {
     pub(crate) draft: Draft,
     pub(crate) analysis: String,
     pub(crate) requirements: Option<Requirements>,
 }
 
 #[derive(Debug)]
-pub(crate) enum TelegramAnalysisError {
+pub(crate) enum AutomaticAnalysisError {
     Provider(String),
     Post(String),
 }
@@ -256,39 +256,46 @@ fn parse_analysis(answer: &str) -> Result<VacancyAnalysis, String> {
     normalize_analysis(serde_json::from_str(answer_json(answer)?).map_err(|_| INVALID_RESULT)?)
 }
 
-fn parse_telegram(
-    answer: &str,
+fn apply_metadata(original: Option<VacancyDetails>, suggestion: Metadata) -> VacancyDetails {
+    let mut details = original.unwrap_or_default();
+    if details.location.is_empty() {
+        details.location = suggestion.location.unwrap_or_default();
+    }
+    if details.work_format.is_empty() {
+        details.work_format = suggestion.work_format.unwrap_or_default();
+    }
+    details.employment_type = details.employment_type.or(suggestion.employment_type);
+    if details.salary_min.is_none() && details.salary.is_none() {
+        details.salary_min = suggestion.salary_min;
+        details.salary = suggestion.salary;
+        details.currency = suggestion.currency.unwrap_or_default();
+        details.period = suggestion.period.unwrap_or_default();
+        details.salary_net = suggestion.salary_net.unwrap_or_default();
+        details.salary_basis_unknown = (details.salary.is_some() || details.salary_min.is_some())
+            && suggestion.salary_net.is_none();
+    }
+    details
+}
+
+fn enrich_posting(
+    result: VacancyAnalysis,
     original: &Draft,
-) -> Result<Option<TelegramVacancy>, TelegramAnalysisError> {
-    let invalid_result = || TelegramAnalysisError::Post(INVALID_RESULT.into());
-    let json = answer_json(answer).map_err(TelegramAnalysisError::Post)?;
-    let result: TelegramAnalysis = serde_json::from_str(json).map_err(|_| invalid_result())?;
-    let TelegramAnalysis::Vacancy(result) = result else {
-        return Ok(None);
+    title: String,
+    company: String,
+) -> AutomaticVacancy {
+    let metadata = match result.metadata {
+        Some(suggestion) => Some(apply_metadata(original.metadata.clone(), suggestion)),
+        None => original.metadata.clone(),
     };
-    let result = *result;
-    let result = normalize_analysis(result).map_err(TelegramAnalysisError::Post)?;
     let draft = Draft {
-        title: result.title.ok_or_else(invalid_result)?,
-        company: result.company.unwrap_or_else(|| original.company.clone()),
+        title,
+        company,
         skills: clean_skills(original.skills.iter().cloned().chain(result.skills)),
         description: original.description.clone(),
         url: original.url.clone(),
-        metadata: result.metadata.map(|metadata| VacancyDetails {
-            location: metadata.location.unwrap_or_default(),
-            work_format: metadata.work_format.unwrap_or_default(),
-            employment_type: metadata.employment_type,
-            salary_min: metadata.salary_min,
-            salary: metadata.salary,
-            currency: metadata.currency.unwrap_or_default(),
-            period: metadata.period.unwrap_or_default(),
-            salary_net: metadata.salary_net.unwrap_or_default(),
-            salary_basis_unknown: (metadata.salary.is_some() || metadata.salary_min.is_some())
-                && metadata.salary_net.is_none(),
-            ..VacancyDetails::default()
-        }),
+        metadata,
     };
-    Ok(Some(TelegramVacancy {
+    AutomaticVacancy {
         draft,
         analysis: result.analysis,
         requirements: result.conditions.map(|conditions| Requirements {
@@ -296,23 +303,44 @@ fn parse_telegram(
             seniority: conditions.seniority.unwrap_or_default(),
             languages: conditions.languages,
         }),
-    }))
+    }
 }
 
-pub(crate) async fn analyze_telegram(
+fn parse_telegram(
+    answer: &str,
+    original: &Draft,
+) -> Result<Option<AutomaticVacancy>, AutomaticAnalysisError> {
+    let invalid_result = || AutomaticAnalysisError::Post(INVALID_RESULT.into());
+    let json = answer_json(answer).map_err(AutomaticAnalysisError::Post)?;
+    let result: TelegramAnalysis = serde_json::from_str(json).map_err(|_| invalid_result())?;
+    let TelegramAnalysis::Vacancy(result) = result else {
+        return Ok(None);
+    };
+    let mut result = normalize_analysis(*result).map_err(AutomaticAnalysisError::Post)?;
+    let title = result.title.take().ok_or_else(invalid_result)?;
+    let company = result
+        .company
+        .take()
+        .unwrap_or_else(|| original.company.clone());
+    Ok(Some(enrich_posting(result, original, title, company)))
+}
+
+async fn ask_about_posting(
     app: &AppHandle,
-    options: &TelegramOptions,
+    options: &AutomaticAnalysisOptions,
     original: &Draft,
     language: &str,
-) -> Result<Option<TelegramVacancy>, TelegramAnalysisError> {
+    telegram: bool,
+) -> Result<String, AutomaticAnalysisError> {
     let posting = Posting {
         title: original.title.clone(),
         company: original.company.clone(),
         description: original.description.clone(),
         skills: original.skills.clone(),
     };
-    let prompt = analysis_prompt(posting, language, true).map_err(TelegramAnalysisError::Post)?;
-    let answer = generate(
+    let prompt =
+        analysis_prompt(posting, language, telegram).map_err(AutomaticAnalysisError::Post)?;
+    generate(
         app,
         options.provider,
         prompt,
@@ -320,8 +348,38 @@ pub(crate) async fn analyze_telegram(
         options.api_key.clone(),
     )
     .await
-    .map_err(TelegramAnalysisError::Provider)?;
+    .map_err(AutomaticAnalysisError::Provider)
+}
+
+pub(crate) async fn analyze_telegram(
+    app: &AppHandle,
+    options: &AutomaticAnalysisOptions,
+    original: &Draft,
+    language: &str,
+) -> Result<Option<AutomaticVacancy>, AutomaticAnalysisError> {
+    let answer = ask_about_posting(app, options, original, language, true).await?;
     parse_telegram(&answer, original)
+}
+
+pub(crate) async fn analyze_scheduled_posting(
+    app: &AppHandle,
+    options: &AutomaticAnalysisOptions,
+    original: &Draft,
+    language: &str,
+) -> Result<AutomaticVacancy, AutomaticAnalysisError> {
+    let answer = ask_about_posting(app, options, original, language, false).await?;
+    let mut result = parse_analysis(&answer).map_err(AutomaticAnalysisError::Post)?;
+    let company = if original.company.trim().is_empty() {
+        result.company.take().unwrap_or_default()
+    } else {
+        original.company.clone()
+    };
+    Ok(enrich_posting(
+        result,
+        original,
+        original.title.clone(),
+        company,
+    ))
 }
 
 #[tauri::command]
@@ -397,6 +455,48 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_analysis_fills_missing_terms_without_replacing_structured_pay() {
+        let posting = Draft {
+            title: "Platform engineer".into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+            description: "Build tools with Rust and SQL.".into(),
+            url: "https://hh.ru/vacancy/42".into(),
+            metadata: Some(VacancyDetails {
+                location: "Krasnoyarsk".into(),
+                salary_min: Some(100_000),
+                currency: "RUB".into(),
+                period: "month".into(),
+                salary_basis_unknown: true,
+                ..VacancyDetails::default()
+            }),
+        };
+        let analysis = parse_analysis(
+            r#"{"skills":["rust","SQL"], "metadata":{"location":"Moscow","workFormat":"hybrid",
+                 "salary":125000,"currency":"USD","period":"year","salaryNet":true},
+                 "conditions":{"months":12},"analysis":"Build tools."}"#,
+        )
+        .unwrap();
+        let result = enrich_posting(
+            analysis,
+            &posting,
+            posting.title.clone(),
+            posting.company.clone(),
+        );
+        assert_eq!(result.draft.skills, ["Rust", "SQL"]);
+        assert_eq!(result.draft.url, posting.url);
+        assert_eq!(result.analysis, "Build tools.");
+        assert_eq!(result.requirements.unwrap().months, Some(12));
+        assert_eq!(
+            result.draft.metadata,
+            posting.metadata.map(|details| VacancyDetails {
+                work_format: "hybrid".into(),
+                ..details
+            })
+        );
+    }
+
+    #[test]
     fn telegram_vacancy_analysis_keeps_source_and_fills_card_fields() {
         let original = Draft {
             title: "Вакансия недели".into(),
@@ -463,7 +563,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse_telegram(invalid, &original),
-                Err(TelegramAnalysisError::Post(_))
+                Err(AutomaticAnalysisError::Post(_))
             ));
         }
 

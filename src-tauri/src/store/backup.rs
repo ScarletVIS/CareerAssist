@@ -7,7 +7,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +233,7 @@ impl Backup {
         }
         vacancy_analysis::validate(&self.vacancy_analyses, &vacancy_ids)?;
         if let Some(channels) = &self.telegram_channels {
-            telegram_channels::validate(channels)?;
+            telegram_channels::validate(channels, self.version >= 10)?;
         }
         Ok(())
     }

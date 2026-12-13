@@ -1,5 +1,45 @@
 .vacancy-browser { container-type: inline-size; }
 
+.vacancy-add-menu { position: relative; }
+
+.vacancy-add-trigger {
+  display: grid;
+  place-items: center;
+  inline-size: 2.35rem;
+  block-size: 2.35rem;
+  padding: 0;
+  font-size: 1.55rem;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.vacancy-add-options {
+  position: absolute;
+  z-index: 3;
+  inset-block-start: calc(100% + .4rem);
+  inset-inline-end: 0;
+  display: grid;
+  gap: .15rem;
+  inline-size: max-content;
+  min-inline-size: 12rem;
+  max-inline-size: 80vw;
+  padding: .35rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+
+.vacancy-add-options button {
+  min-block-size: 2rem;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+}
+
+.vacancy-add-options button:hover,
+.vacancy-add-options button:focus-visible { background: var(--hover); }
+
 .vacancy-filters {
   display: grid;
   grid-template-columns: minmax(11rem, 1.6fr) repeat(3, minmax(6.5rem, 1fr)) auto;

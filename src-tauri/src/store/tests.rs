@@ -72,13 +72,115 @@ fn failed_edit_rolls_back_record_and_links() {
 #[test]
 fn later_schema_is_preserved() {
     let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch("PRAGMA user_version=13").unwrap();
+    db.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))
+        .unwrap();
     assert!(initialize(&mut db).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        SCHEMA_VERSION + 1
     );
+}
+
+#[test]
+fn deleting_a_vacancy_removes_its_local_records_without_reusing_its_id() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("delete-vacancy.sqlite3");
+    let mut db = open(&file).unwrap();
+    let other = save_job(&mut db, job()).unwrap();
+    let posting = intake::Draft {
+        title: "Backend engineer".into(),
+        company: "Example".into(),
+        skills: vec!["Rust".into()],
+        description: "Build backend services for a test application.".into(),
+        url: "https://www.linkedin.com/jobs/view/123".into(),
+        metadata: None,
+    };
+    let id = intake::save(&mut db, &posting).unwrap().id;
+    let story_id = save_story(&mut db, story()).unwrap();
+    drop_v14_columns(&db);
+    db.execute_batch(&format!(
+        "INSERT INTO application VALUES ({id}, 'applied', 'Follow up');
+         INSERT INTO application_deadline VALUES ({id}, '2030-01-01');
+         INSERT INTO application_event(vacancy_id,status,next_action) VALUES ({id}, 'applied', 'Follow up');
+         INSERT INTO document_version VALUES (1, NULL, 'resume', 'General resume', NULL),
+            (2, {id}, 'resume', 'Vacancy resume', 123);
+         INSERT INTO document_source VALUES (2, 0, {story_id}, 'Experience');
+         INSERT INTO vacancy_chat(vacancy_id) VALUES ({id});
+         INSERT INTO chat_turn VALUES ({id}, 0, 'Question', 'Answer');
+         INSERT INTO vacancy_analysis VALUES ({id}, 'Analysis');
+         INSERT INTO fit_vacancy(vacancy_id,conditions) VALUES ({id}, '{{}}');
+         INSERT INTO catalog_vacancy(site,remote_id,vacancy_id,description) VALUES ('https://jobs.example', 1, {id}, 'Description');
+         INSERT INTO publication_pending(site,vacancy_id) VALUES ('https://other.example', {id});
+         DROP TABLE vacancy_id_floor;
+         PRAGMA user_version=12;"
+    ))
+    .unwrap();
+    drop(db);
+
+    let mut db = open(&file).unwrap();
+    assert!(report(&mut db, id).unwrap().contains("Backend"));
+    db.execute_batch(
+        "CREATE TEMP TRIGGER fail_vacancy_delete BEFORE DELETE ON vacancy
+        BEGIN SELECT RAISE(ABORT, 'Could not delete vacancy'); END;",
+    )
+    .unwrap();
+    assert!(delete_job(&mut db, id).is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM document_version", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM application_event", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.execute_batch("DROP TRIGGER fail_vacancy_delete")
+        .unwrap();
+    delete_job(&mut db, id).unwrap();
+    drop(db);
+
+    let mut db = open(&file).unwrap();
+    assert!(report(&mut db, id).is_err());
+    assert!(delete_job(&mut db, id).is_err());
+    for table in [
+        "vacancy_skill",
+        "application",
+        "application_deadline",
+        "application_event",
+        "document_version",
+        "vacancy_chat",
+        "chat_turn",
+        "vacancy_analysis",
+        "fit_vacancy",
+        "catalog_vacancy",
+        "publication_pending",
+        "vacancy_intake",
+        "vacancy_intake_key",
+    ] {
+        let count: i64 = db
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE vacancy_id=?1"),
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert_eq!(
+        db.query_row("SELECT body FROM document_version", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "General resume"
+    );
+    let state = library(&mut db).unwrap();
+    assert_eq!(state.vacancies[0].id, Some(other));
+    assert_eq!(state.cases[0].id, Some(story_id));
+    assert_eq!(state.skills.len(), 2);
+    assert!(intake::save(&mut db, &posting).unwrap().id > id);
 }
 
 #[test]
@@ -94,7 +196,17 @@ fn v1_database_migrates_with_existing_links_and_tracker_survives_restart() {
     ));
     let mut old = Connection::open(&file).unwrap();
     old.execute_batch(include_str!("../schema.sql")).unwrap();
-    let job_id = save_job(&mut old, job()).unwrap();
+    let tx = old.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO vacancy(title,company) VALUES ('Backend','Example')",
+        [],
+    )
+    .unwrap();
+    let job_id = tx.last_insert_rowid();
+    Owner::Vacancy
+        .replace_skills(&tx, job_id, &job().skills)
+        .unwrap();
+    tx.commit().unwrap();
     save_story(&mut old, story()).unwrap();
     drop(old);
 
@@ -179,10 +291,11 @@ fn migration_from_v2_keeps_existing_application_without_inventing_history() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(include_str!("../schema.sql")).unwrap();
     db.execute_batch(include_str!("../schema-v2.sql")).unwrap();
-    let id = save_job(&mut db, job()).unwrap();
+    db.execute("INSERT INTO vacancy VALUES (1,'Backend','Example')", [])
+        .unwrap();
     db.execute(
-        "INSERT INTO application VALUES(?1,'planned','Ask about salary')",
-        [id],
+        "INSERT INTO application VALUES(1,'planned','Ask about salary')",
+        [],
     )
     .unwrap();
     initialize(&mut db).unwrap();
@@ -199,7 +312,7 @@ fn migration_from_v2_keeps_existing_application_without_inventing_history() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        SCHEMA_VERSION
     );
 }
 

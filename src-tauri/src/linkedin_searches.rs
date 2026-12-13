@@ -1,16 +1,18 @@
 use crate::{
-    Db, linkedin,
+    Db,
+    linkedin::{self, MAX_SCHEDULED_DETAILS},
+    scheduled_sources::Cancellation,
     store::linkedin_searches::{self as searches, Search},
     with_db,
 };
 use reqwest::Url;
 use std::{
     collections::HashSet,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
 
-const BUSY: &str = "Поиск LinkedIn уже выполняется. / A LinkedIn search is already running.";
+const BUSY: &str = "Загрузка LinkedIn уже выполняется. / LinkedIn is already loading.";
 const MISSING: &str = "Сохранённый поиск LinkedIn не найден или был изменён. / The saved LinkedIn search was removed or changed.";
 const RATE_LIMITED: &str = "Во время последней проверки LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429 during the last check.";
 
@@ -52,6 +54,9 @@ async fn fetch(
                 let until = with_db(app.state(), |conn| searches::block_until(conn, until))?;
                 result.message = Some(cooldown_message(until, !result.rows.is_empty()));
             }
+            with_db(app.state(), |conn| {
+                searches::reuse_descriptions(conn, &mut result.rows)
+            })?;
             Ok(result)
         }
         Err(linkedin::SearchError::RateLimited(until)) => {
@@ -68,7 +73,7 @@ pub(crate) async fn linkedin_vacancies(
     input: String,
     limit: u32,
 ) -> Result<linkedin::SearchResult, String> {
-    let url = linkedin::search_url(&input, limit)?;
+    let url = linkedin::import_url(&input, limit)?;
     let runs = app.state::<Runs>();
     let _run = runs.0.try_lock().map_err(|_| BUSY)?;
     let blocked = with_db(app.state(), |conn| searches::blocked_until(conn))?;
@@ -92,7 +97,12 @@ fn newest_first(mut url: Url) -> Url {
     url
 }
 
-async fn run_saved(app: &AppHandle, id: i64, manual: bool) -> Result<Option<Search>, String> {
+pub(crate) async fn run_saved(
+    app: &AppHandle,
+    id: i64,
+    manual: bool,
+    stop: Option<&Cancellation>,
+) -> Result<Option<(Search, Option<usize>)>, String> {
     let state = app.state::<Runs>();
     let Ok(_run) = state.0.try_lock() else {
         return if manual { Err(BUSY.into()) } else { Ok(None) };
@@ -105,52 +115,87 @@ async fn run_saved(app: &AppHandle, id: i64, manual: bool) -> Result<Option<Sear
             Ok(None)
         };
     }
-    let Some(claim) = with_db(app.state(), |conn| searches::claim(conn, id, now(), manual))? else {
+    let Some(claim) = with_db(app.state(), |conn| {
+        if stop.is_some_and(Cancellation::requested) {
+            return Ok(None);
+        }
+        searches::claim(conn, id, now(), manual)
+    })?
+    else {
         return Ok(None);
     };
-    let fetched = match linkedin::search_url(&claim.input, claim.limit) {
-        Ok(url) => {
-            fetch(
-                app,
-                newest_first(url),
-                claim.limit,
-                &claim.checkpoint,
-                &claim.staged,
-            )
-            .await
+    let mut detail_attempts = Vec::new();
+    let fetched: Result<Option<_>, String> = async {
+        let url = newest_first(linkedin::search_url(&claim.input, claim.limit)?);
+        let pending = with_db(app.state(), |conn| {
+            let mut rows = searches::pending_descriptions(conn, id, MAX_SCHEDULED_DETAILS as u32)?;
+            searches::reuse_descriptions(conn, &mut rows)?;
+            Ok(rows)
+        })?;
+        let (cached, mut pending): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|row| !row.description.trim().is_empty());
+        detail_attempts = cached;
+        // Give one queued card a chance before pagination can hit the limit again.
+        let early = usize::from(!pending.is_empty());
+        if early != 0 && !stop.is_some_and(Cancellation::requested) {
+            let first = pending.drain(..early).collect();
+            let (attempts, blocked_until) = linkedin::enrich_scheduled(&mut [], first, early).await;
+            detail_attempts.extend(attempts);
+            if let Some(until) = blocked_until {
+                let until = with_db(app.state(), |conn| searches::block_until(conn, until))?;
+                return Err(cooldown_message(until, false));
+            }
         }
-        Err(message) => Err(message.into()),
+        if stop.is_some_and(Cancellation::requested) {
+            return Ok(None);
+        }
+        let mut result = fetch(app, url, claim.limit, &claim.checkpoint, &claim.staged).await?;
+        if result.retry_at.is_none()
+            && !result.access_restricted
+            && !stop.is_some_and(Cancellation::requested)
+        {
+            let (attempts, blocked_until) = linkedin::enrich_scheduled(
+                &mut result.rows,
+                pending,
+                MAX_SCHEDULED_DETAILS - early,
+            )
+            .await;
+            detail_attempts.extend(attempts);
+            if let Some(until) = blocked_until {
+                with_db(app.state(), |conn| searches::block_until(conn, until))?;
+            }
+        }
+        Ok(Some(result))
+    }
+    .await;
+    let Some(fetched) = fetched.transpose() else {
+        return Ok(None);
     };
     with_db(app.state(), |conn| {
+        if stop.is_some_and(Cancellation::requested) {
+            return Ok(None);
+        }
         let checked = now();
         let limited = (searches::blocked_until(conn)? > checked).then_some(RATE_LIMITED);
-        match &fetched {
-            Ok(result) => searches::finish(
-                conn,
-                &claim,
-                checked,
-                &result.rows,
-                result.complete,
-                limited.or(result.message.as_deref()),
-            ),
-            Err(error) => {
-                searches::finish(conn, &claim, checked, &[], false, limited.or(Some(error)))
-            }
-        }
+        let found = fetched.as_ref().ok().map(|result| result.rows.len());
+        let (rows, complete, error) = match &fetched {
+            Ok(result) => (&result.rows[..], result.complete, result.message.as_deref()),
+            Err(error) => (&[][..], false, Some(error.as_str())),
+        };
+        let saved = searches::finish_scan(
+            conn,
+            &claim,
+            checked,
+            searches::Scan {
+                rows,
+                detail_attempts: &detail_attempts,
+                complete,
+                error: limited.or(error),
+            },
+        )?;
+        Ok(saved.map(|search| (search, found)))
     })
-}
-
-pub(crate) fn start(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            if let Ok(due) = with_db(app.state(), |conn| searches::due(conn, now())) {
-                for id in due {
-                    let _ = run_saved(&app, id, false).await;
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(30)).await;
-        }
-    });
 }
 
 #[tauri::command]
@@ -188,8 +233,9 @@ pub(crate) fn remove_linkedin_search(db: Db<'_>, id: i64) -> Result<(), String> 
 
 #[tauri::command]
 pub(crate) async fn scan_linkedin_search(app: AppHandle, id: i64) -> Result<Search, String> {
-    run_saved(&app, id, true)
+    run_saved(&app, id, true, None)
         .await?
+        .map(|(search, _)| search)
         .ok_or_else(|| MISSING.into())
 }
 
@@ -198,7 +244,11 @@ pub(crate) fn linkedin_search_inbox(
     db: Db<'_>,
     id: i64,
 ) -> Result<Vec<crate::boards::Listing>, String> {
-    with_db(db, |conn| searches::inbox(conn, id))
+    with_db(db, |conn| {
+        let mut rows = searches::inbox(conn, id)?;
+        searches::reuse_descriptions(conn, &mut rows)?;
+        Ok(rows)
+    })
 }
 
 #[tauri::command]

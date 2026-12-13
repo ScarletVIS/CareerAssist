@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {openCvImport} from "../../desktop/components/cv-import.mjs";
-import {openExperienceAi} from "../../desktop/components/experience-ai.mjs";
+import {createExperienceChat} from "../../desktop/components/experience-ai.mjs";
 
 class Element {
   children = [];
   attributes = {};
+  style = {};
   value = "";
   constructor(tag) { this.tag = tag; }
-  append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  append(...nodes) {
+    for (const child of nodes) child.parent = this;
+    this.children.push(...nodes);
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   setAttribute(key, value) { this.attributes[key] = value; }
   focus() { this.focused = true; }
   get valueAsNumber() { return Number(this.value); }
@@ -17,20 +21,20 @@ class Element {
   reportValidity() { return this.validity.valid; }
   showModal() { this.open = true; }
   close() { this.open = false; this.onclose?.(); }
-  remove() {}
+  remove() { this.parent.children = this.parent.children.filter(child => child !== this); }
   *walk() {
     yield this;
     for (const child of this.children) yield* child.walk();
   }
 }
 
-function screen(t, respond, open = openCvImport, inputLabel = "CV text") {
+function screen(t, respond) {
   const documentBefore = globalThis.document;
   const body = new Element("body");
   globalThis.document = {body, createElement: tag => new Element(tag)};
   t.after(() => { globalThis.document = documentBefore; });
   const calls = [], saves = [];
-  open({
+  openCvImport({
     lang:"en",
     aiPreferences:{provider:"ollama", models:{ollama:"test-model"}},
     invoke(command, args) {
@@ -38,17 +42,65 @@ function screen(t, respond, open = openCvImport, inputLabel = "CV text") {
       return respond(command, args);
     },
     afterImport: result => saves.push(result),
-    afterSave: draft => saves.push(draft),
   });
   const [dialog] = body.children;
   const find = text => [...dialog.walk()].find(node => node.textContent === text);
-  const input = find(inputLabel).children[0];
+  const input = find("CV text").children[0];
   const edit = value => { input.value = value; input.oninput(); };
   return {dialog, find, input, edit, calls, saves};
 }
 
-function experienceScreen(t, respond) {
-  return screen(t, respond, openExperienceAi, "What experience would you like to add?");
+function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, projects:{}}, resolveSavedQuestion) {
+  const documentBefore = globalThis.document;
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { globalThis.document = documentBefore; });
+  const stored = new Map();
+  let nextId = 1;
+  const list = () => Array.from(stored, ([id, {chat}]) => ({id, title:chat.source})).reverse();
+  function persist(id, chat, revision) {
+    if (stored.get(id)?.revision !== revision) throw new Error("Chat changed. Reopen the conversation.");
+    stored.delete(id);
+    stored.set(id, {chat, revision:(revision ?? 0) + 1});
+    return {id, revision:stored.get(id).revision, chats:list()};
+  }
+  function open() {
+    const calls = [], opened = [];
+    const chat = createExperienceChat({
+      getAiPreferences: () => ({provider:"ollama", models:{ollama:"test-model"}}),
+      async invoke(command, args) {
+        calls.push([command, args]);
+        if (command === "experience_chat_list") return list();
+        if (command === "experience_chat_get") return stored.get(args.id);
+        if (command === "experience_chat_matches") return matched;
+        if (command === "experience_chat_resolve_saved_question") {
+          const chat = resolveSavedQuestion?.(stored.get(args.id).chat);
+          return chat ? {...persist(args.id, chat, args.revision), chat} : null;
+        }
+        if (command === "experience_chat_save") {
+          beforeChatSave?.();
+          return persist(args.id ?? nextId++, args.chat, args.revision);
+        }
+        if (command === "experience_chat_apply") {
+          const {added, existing = 0} = await respond(command, args);
+          const chat = {...stored.get(args.id).chat, draft:null, saved:{tab:args.tab, added, existing}};
+          return {...persist(args.id, chat, args.revision), chat};
+        }
+        return respond(command, args);
+      },
+      openExperience: tab => opened.push(tab),
+    });
+    const ready = chat.activate("en");
+    const {element} = chat;
+    const find = text => [...element.walk()].find(node => node.tag !== "option" && node.textContent === text);
+    const form = [...element.walk()].find(node => node.tag === "form");
+    const input = form.children[0];
+    const history = [...element.walk()].find(node => node.attributes["aria-label"] === "Chat history");
+    const edit = value => { input.value = value; input.oninput(); };
+    const submit = () => form.onsubmit({preventDefault() {}});
+    const choose = value => { history.value = String(value); return history.onchange(); };
+    return {element, activate:chat.activate, find, input, edit, submit, history, choose, calls, opened, ready, reopen:open};
+  }
+  return open();
 }
 
 test("loads a file locally and imports only explicitly reviewed data with usable links", async t => {
@@ -150,70 +202,106 @@ test("provider failure clears the progress message and allows a retry", async t 
   assert.ok(view.find("Review the fields and select what to import."));
 });
 
-test("asks for missing details, preserves the answer on failure, and saves only reviewed experience", async t => {
+test("continues the conversation, keeps an unsent answer on failure, and saves only reviewed experience", async t => {
   const question = "How did you measure the outcome?";
   let attempts = 0;
   const view = experienceScreen(t, (command, args) => {
-    if (command === "apply_cv_import") return {added:args.draft.cases.length};
-    if (args.clarifications.length === 0) return {draft:{}, questions:[question]};
+    if (command === "experience_chat_apply") return {added:args.draft.cases.length};
+    if (args.clarifications.length === 0) return {draft:{}, questions:["Which project was this?", question]};
     if (++attempts === 1) throw Error("Provider unavailable");
     return {draft:{profile:{name:"Ignored"}, cases:[{title:"Search latency", result:"20% faster"}]}, questions:[]};
   });
-  const generate = view.find("Prepare draft");
-  const save = view.find("Save selected");
-  await generate.onclick();
-  assert.equal(view.calls.length, 0);
+  assert.ok(view.find("AI chat"));
+  assert.equal([...view.element.walk()].some(node => node.tag === "dialog"), false);
+  await view.submit();
+  assert.deepEqual(view.calls, [["experience_chat_list", undefined]]);
   view.edit("I improved search latency");
-  await generate.onclick();
-  assert.equal(save.hidden, true);
-  assert.equal(view.find("Review draft"), undefined);
-  const answer = view.find(question).children[0];
-  const refine = view.find("Send answers");
-  assert.equal(refine.disabled, true);
-  answer.value = "  p95 fell by 20%.  ";
-  answer.oninput();
-  await refine.onclick();
+  await view.submit();
+  assert.equal(view.input.value, "");
+  assert.equal(view.find("Review draft").hidden, true);
+  assert.ok(view.find("I improved search latency"));
+  assert.ok(view.find("Which project was this?"));
+  assert.equal(view.find(question), undefined);
+  await view.find("Next question").onclick();
+  assert.ok(view.find(question));
+  view.edit("  p95 fell by 20%.  ");
+  await view.submit();
   assert.ok(view.find("Provider unavailable"));
-  assert.equal(view.input.value, "I improved search latency");
-  assert.equal(answer.value, "  p95 fell by 20%.  ");
-  await refine.onclick();
-  assert.deepEqual(view.calls.slice(1, 3), Array(2).fill(["ai_draft_experience", {
+  assert.equal(view.input.value, "  p95 fell by 20%.  ");
+  assert.equal(view.find("p95 fell by 20%."), undefined);
+  await view.submit();
+  assert.deepEqual(view.calls.filter(([command]) => command === "ai_draft_experience").slice(1), Array(2).fill(["ai_draft_experience", {
     provider:"ollama", model:"test-model", text:"I improved search latency", language:"en",
     clarifications:[{question, answer:"p95 fell by 20%."}],
   }]));
+  assert.ok(view.find("p95 fell by 20%."));
+  const save = view.find("Save selected");
+  assert.equal(save.hidden, true);
+  await view.find("Review draft").onclick();
   assert.equal(save.hidden, false);
   view.find("Outcome").children[0].value = "p95 latency fell by 20%.";
   await save.onclick();
-  assert.equal(view.calls[3][0], "apply_cv_import");
-  const [{cases, profile}] = view.saves;
+  const [command, {id, revision, tab, draft:{cases, profile}}] = view.calls.at(-1);
+  assert.equal(command, "experience_chat_apply");
+  assert.equal(id, 1);
+  assert.equal(revision, 3);
+  assert.equal(tab, "cases");
   assert.deepEqual(profile, {});
   assert.equal(cases[0].result, "p95 latency fell by 20%.");
-  assert.equal(view.dialog.open, false);
+  assert.ok(view.find("Records added — 1."));
+  view.find("Open experience").onclick();
+  assert.deepEqual(view.opened, ["cases"]);
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(id);
+  assert.ok(reopened.find("Records added — 1."));
+  assert.equal(reopened.find("Save selected").hidden, true);
+  assert.equal(reopened.find("Send").parent.hidden, true);
+  reopened.find("Open experience").onclick();
+  assert.deepEqual(reopened.opened, ["cases"]);
 });
 
-test("can skip optional questions and retains selected edits if saving fails", async t => {
+test("can review without answering and retains edits through screen changes and a failed save", async t => {
+  let finish;
   const view = experienceScreen(t, command => {
-    if (command === "apply_cv_import") throw Error("Could not save");
-    return {draft:{projects:[{key:"p1", title:"Search"}]}, questions:["How large was the team?"]};
+    if (command === "experience_chat_apply") throw Error("Could not save");
+    return new Promise(resolve => { finish = resolve; });
   });
   view.edit("I worked on Search");
-  await view.find("Prepare draft").onclick();
-  const save = view.find("Save selected");
-  assert.equal(save.hidden, true);
-  view.find("Review draft").onclick();
+  const pending = view.submit();
+  assert.equal(view.input.value, "");
+  assert.ok(view.find("I worked on Search"));
+  await view.submit();
+  assert.equal(view.calls.filter(([command]) => command === "ai_draft_experience").length, 1);
+  assert.equal(view.find("Send").disabled, true);
+  assert.ok(view.find("Waiting for the AI…"));
+  finish({draft:{projects:[{key:"p1", title:"Search"}]}, questions:["How large was the team?"]});
+  await pending;
+  await view.activate("en");
+  assert.ok(view.find("How large was the team?"));
+  await view.find("Review draft").onclick();
   const title = view.find("Title").children[0];
   title.value = "Search project";
+  [...view.element.walk()].find(node => node.attributes["aria-label"] === "Experience records").oninput();
+  view.find("Back to chat").onclick();
+  await view.find("Review draft").onclick();
+  const save = view.find("Save selected");
   await save.onclick();
-  assert.equal(view.calls.length, 2);
-  assert.equal(view.dialog.open, true);
+  assert.equal(view.calls.filter(([command]) => command === "experience_chat_apply").length, 1);
   assert.equal(title.value, "Search project");
+  assert.equal(save.hidden, false);
   assert.equal(save.disabled, false);
   assert.ok(view.find("Could not save"));
+  view.find("New chat").onclick();
+  assert.ok(view.find("I worked on Search"));
+  await view.find("Continue").onclick();
+  assert.equal(view.find("I worked on Search"), undefined);
+  assert.equal(view.find("Review draft").hidden, true);
 });
 
 test("a case inherits the workplace of the project selected in the review", async t => {
   const view = experienceScreen(t, command => {
-    if (command === "apply_cv_import") return {added:5};
+    if (command === "experience_chat_apply") return {added:5};
     return {draft:{
       workplaces:[{key:"w1", title:"Engineer", company:"Studio"}, {key:"w2", title:"Lead", company:"Lab"}],
       projects:[{key:"p1", title:"Old project", workplaceKey:"w1"}, {key:"p2", title:"New project", workplaceKey:"w2"}],
@@ -221,15 +309,241 @@ test("a case inherits the workplace of the project selected in the review", asyn
     }, questions:[]};
   });
   view.edit("My migration project");
-  await view.find("Prepare draft").onclick();
+  await view.submit();
+  await view.find("Review draft").onclick();
   const project = view.find("Project").children[0];
-  const workplaces = [...view.dialog.walk()].filter(node => node.textContent === "Workplace");
+  const workplaces = [...view.element.walk()].filter(node => node.textContent === "Workplace");
   const workplace = workplaces.at(-1).children[0];
   assert.equal(workplace.disabled, true);
   project.value = "p2";
   project.onchange();
   await view.find("Save selected").onclick();
-  const [{cases}] = view.saves;
+  const [, {draft:{cases}}] = view.calls.at(-1);
   assert.equal(cases[0].projectKey, "p2");
   assert.equal(cases[0].workplaceKey, undefined);
+});
+
+test("the chat marks existing experience and keeps the project owner when saving a new case", async t => {
+  const workplace = {key:"w1", title:"Engineer", company:"Studio", description:"AI phrasing"};
+  const project = {key:"p1", title:"Search", workplaceKey:"w1"};
+  const matches = {workplaces:{w1:11}, projects:{p1:12}};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:1, existing:2}
+    : {draft:{workplaces:[workplace], projects:[project], cases:[{title:"Faster releases", projectKey:"p1"}]}, questions:[]},
+  undefined, matches);
+  view.edit("I automated deployments for the Search project at Studio.");
+  await view.submit();
+  await view.find("Review draft").onclick();
+  assert.deepEqual(view.calls.at(-1), ["experience_chat_matches", {id:1, revision:1}]);
+  const reused = [...view.element.walk()].filter(node => node.textContent === "Already in experience");
+  assert.equal(reused.length, 2);
+  assert.equal([...view.element.walk()].filter(node => node.textContent === "Review and edit").length, 1);
+  const workplaceCheckbox = reused[0].parent.children[0];
+  workplaceCheckbox.checked = false;
+  workplaceCheckbox.onchange();
+  await view.find("Save selected").onclick();
+  const [command, args] = view.calls.at(-1);
+  assert.equal(command, "experience_chat_apply");
+  assert.equal(args.tab, "cases");
+  assert.equal(args.matches, matches);
+  assert.deepEqual(args.draft.workplaces, [workplace]);
+  assert.deepEqual(args.draft.projects, [project]);
+  assert.equal(args.draft.cases[0].projectKey, "p1");
+  assert.ok(view.find("Records added — 1. Already present — 2."));
+});
+
+test("reopens an earlier chat after restart and continues after a skipped question", async t => {
+  const view = experienceScreen(t, (_, {clarifications}) => clarifications.length
+    ? {draft:{}, questions:["What else did you do?"]}
+    : {draft:{projects:[{key:"p1", title:"Queue"}]}, questions:["What was the project?", "What was the outcome?"]});
+  view.edit("I improved the queue");
+  await view.submit();
+  await view.find("Next question").onclick();
+  await view.find("New chat").onclick();
+  assert.equal(view.find("What was the outcome?"), undefined);
+  view.edit("I wrote a performance report");
+  await view.submit();
+
+  const reopened = view.reopen();
+  await reopened.ready;
+  assert.deepEqual(reopened.history.children.map(option => option.textContent),
+    ["Choose a chat", "I wrote a performance report", "I improved the queue"]);
+  await reopened.choose(1);
+  assert.ok(reopened.find("What was the project?"));
+  assert.ok(reopened.find("What was the outcome?"));
+  assert.equal(reopened.find("Review draft").hidden, false);
+  assert.equal([...reopened.element.walk()].filter(node => node.textContent === "I wrote a performance report").length, 1);
+  reopened.edit("Wait times fell");
+  await reopened.choose(2);
+  assert.equal(reopened.history.value, "1");
+  reopened.find("Cancel").onclick();
+  await reopened.submit();
+  assert.deepEqual(reopened.calls.find(([command]) => command === "ai_draft_experience")?.[1], {
+    provider:"ollama", model:"test-model", text:"I improved the queue", language:"en",
+    clarifications:[{question:"What was the outcome?", answer:"Wait times fell"}],
+  });
+  assert.ok(reopened.find("What else did you do?"));
+  assert.equal(reopened.history.children[1].value, "1");
+});
+
+const roleQuestion = "What was your role at Studio?";
+const outcomeQuestion = "What changed after your work?";
+const savedRole = {question:roleQuestion, answer:"Backend engineer", fromExperience:true};
+
+function resolveStudioRole(chat) {
+  if (chat.questions[0] !== roleQuestion) return null;
+  const questions = chat.questions.slice(1);
+  const messages = [...chat.messages, {role:"savedExperience", text:savedRole.answer}];
+  if (questions.length) messages.push({role:"assistant", text:questions[0]});
+  return {...chat, questions, messages, clarifications:[...chat.clarifications, savedRole]};
+}
+
+test("advances an earlier saved chat locally and sends its profile answer with the next reply", async t => {
+  const view = experienceScreen(t, (_, {clarifications}) => clarifications.length
+    ? {draft:{}, questions:["Did you track release frequency?"]}
+    : {draft:{}, questions:[roleQuestion, outcomeQuestion]}, undefined, undefined, resolveStudioRole);
+  const description = "I automated deployments for Search at Studio.";
+  view.edit(description);
+  await view.submit();
+  assert.ok(view.find(roleQuestion));
+
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(1);
+  assert.deepEqual(reopened.calls.slice(1), [
+    ["experience_chat_get", {id:1}],
+    ["experience_chat_resolve_saved_question", {id:1, revision:1}],
+  ]);
+  assert.equal(reopened.history.value, "1");
+  assert.equal(reopened.find("From saved experience").parent.children[1].textContent, savedRole.answer);
+  assert.ok(reopened.find(outcomeQuestion));
+  assert.equal(reopened.find("Continue with AI").hidden, true);
+  reopened.edit("We released to dev more often.");
+  await reopened.submit();
+  assert.deepEqual(reopened.calls.find(([command]) => command === "ai_draft_experience")[1], {
+    provider:"ollama", model:"test-model", text:description, language:"en",
+    clarifications:[savedRole, {question:outcomeQuestion, answer:"We released to dev more often."}],
+  });
+  assert.equal(reopened.calls.at(-1)[1].id, 1);
+  assert.equal(reopened.calls.at(-1)[1].revision, 2);
+});
+
+test("leaves the pending question alone while the current chat has an unsent answer or edited draft", async t => {
+  const view = experienceScreen(t, () => ({
+    draft:{projects:[{key:"p1", title:"Search"}]}, questions:[roleQuestion, outcomeQuestion],
+  }), undefined, undefined, resolveStudioRole);
+  view.edit("I automated deployments for Search at Studio.");
+  await view.submit();
+  view.edit("  I wanted to add some context.  ");
+  await view.activate("en");
+  assert.equal(view.input.value, "  I wanted to add some context.  ");
+  assert.equal(view.find(outcomeQuestion), undefined);
+  assert.equal(view.calls.some(([command]) => command === "experience_chat_resolve_saved_question"), false);
+
+  view.edit("");
+  await view.find("Review draft").onclick();
+  const title = view.find("Title").children[0];
+  title.value = "Search service";
+  [...view.element.walk()].find(node => node.attributes["aria-label"] === "Experience records").oninput();
+  await view.activate("en");
+  assert.equal(title.value, "Search service");
+  assert.equal(view.find(outcomeQuestion), undefined);
+  assert.equal(view.calls.some(([command]) => command === "experience_chat_resolve_saved_question"), false);
+
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(1);
+  assert.ok(reopened.find(outcomeQuestion));
+});
+
+test("can reopen the same chat after a stale revision during saved-role lookup", async t => {
+  let firstLookup = true;
+  const view = experienceScreen(t, () => ({draft:{}, questions:[roleQuestion, outcomeQuestion]}),
+    undefined, undefined, chat => {
+      if (!firstLookup) return resolveStudioRole(chat);
+      firstLookup = false;
+      throw Error("Chat changed. Reopen the conversation.");
+    });
+  view.edit("I automated deployments for Search at Studio.");
+  await view.submit();
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(1);
+  assert.ok(reopened.find("Chat changed. Reopen the conversation."));
+  assert.equal(reopened.history.value, "");
+  await reopened.choose(1);
+  assert.ok(reopened.find(outcomeQuestion));
+  assert.equal(reopened.history.value, "1");
+  assert.equal(reopened.calls.some(([command]) => command === "ai_draft_experience"), false);
+});
+
+test("continues the current chat locally and retries an explicit AI continuation without a duplicate request", async t => {
+  let failSave = false;
+  const view = experienceScreen(t, (_, {clarifications}) => clarifications.length
+    ? {draft:{}, questions:[outcomeQuestion]}
+    : {draft:{projects:[{key:"p1", title:"Search"}]}, questions:[roleQuestion]}, () => {
+      if (failSave) throw Error("Could not save chat");
+    }, undefined, resolveStudioRole);
+  const description = "I automated deployments for Search at Studio.";
+  view.edit(description);
+  await view.submit();
+  await view.activate("en");
+  const providerCalls = () => view.calls.filter(([command]) => command === "ai_draft_experience");
+  assert.equal(providerCalls().length, 1);
+  assert.equal(view.find("Review draft").hidden, false);
+  assert.equal(view.find("Continue with AI").hidden, false);
+  const continueWithAi = view.find("Continue with AI");
+  failSave = true;
+  await continueWithAi.onclick();
+  assert.ok(view.find("Could not save chat"));
+  assert.equal(continueWithAi.disabled, false);
+  assert.deepEqual(providerCalls()[1][1], {
+    provider:"ollama", model:"test-model", text:description, language:"en", clarifications:[savedRole],
+  });
+  failSave = false;
+  await continueWithAi.onclick();
+  assert.equal(providerCalls().length, 2);
+  assert.equal(view.history.value, "1");
+  assert.deepEqual(view.calls.at(-1)[1].chat.messages.map(message => message.role),
+    ["user", "assistant", "savedExperience", "assistant"]);
+  assert.ok(view.find(outcomeQuestion));
+  assert.equal(view.find("Review draft").hidden, false);
+  assert.equal(continueWithAi.hidden, true);
+});
+
+test("retries saving a model reply without sending the message to the model again", async t => {
+  let attempts = 0;
+  const view = experienceScreen(t, () => ({draft:{}, questions:["What was your role?"]}), () => {
+    if (++attempts === 1) throw Error("Could not save chat");
+  });
+  view.edit("I improved a search engine");
+  await view.submit();
+  assert.ok(view.find("Could not save chat"));
+  assert.equal(view.input.value, "I improved a search engine");
+  assert.equal(view.history.children.length, 1);
+  assert.equal(view.find("What was your role?"), undefined);
+  await view.submit();
+  assert.ok(view.find("What was your role?"));
+  assert.equal(view.input.value, "");
+  assert.equal(view.history.children.length, 2);
+  assert.equal(view.calls.filter(([command]) => command === "ai_draft_experience").length, 1);
+});
+
+test("reloading a changed chat keeps the unsent answer and uses the latest question", async t => {
+  const view = experienceScreen(t, () => ({draft:{}, questions:["Which project?", "What was the outcome?"]}));
+  view.edit("I improved a queue");
+  await view.submit();
+  const other = view.reopen();
+  await other.ready;
+  await other.choose(1);
+  await other.find("Next question").onclick();
+
+  view.edit("It was twice as fast");
+  await view.submit();
+  assert.ok(view.find("Chat changed. Reopen the conversation."));
+  assert.equal(view.history.value, "");
+  await view.choose(1);
+  assert.equal(view.input.value, "It was twice as fast");
+  await view.submit();
+  assert.deepEqual(view.calls.filter(([command]) => command === "ai_draft_experience").at(-1)?.[1].clarifications,
+    [{question:"What was the outcome?", answer:"It was twice as fast"}]);
 });

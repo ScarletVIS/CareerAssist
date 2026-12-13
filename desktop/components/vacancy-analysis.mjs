@@ -4,8 +4,8 @@ import {formatEmploymentType, formatPayBasis, formatVacancyPay, formatWorkArrang
 
 export function vacancyAnalysisOptions(preferences) {
   const provider = preferences?.provider;
-  if (provider === "codex") return {provider};
   const model = preferences?.models?.[provider]?.trim();
+  if (provider === "codex") return model ? {provider, model} : {provider};
   if (provider === "ollama" && model) return {provider, model};
   const apiKey = preferences?.apiKey?.trim();
   if (provider === "claude" && model && apiKey) return {provider, model, apiKey};

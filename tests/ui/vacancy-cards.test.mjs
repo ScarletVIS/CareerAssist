@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {editVacancyDetails, formatVacancyPay} from "../../desktop/components/fit.mjs";
-import {vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
-import {createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
+import {createVacancyRemoval, vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
+import {createVacancyAddMenu, createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
 class Element {
   children = [];
@@ -16,9 +16,89 @@ class Element {
   add(option) { this.append(option); }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   focus() { document.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   setAttribute(name, value) { this.attributes[name] = value; }
   descendants() { return this.children.flatMap(node => [node, ...node.descendants()]); }
+  contains(node) { return this === node || this.descendants().includes(node); }
 }
+
+test("the add button opens and dismisses all four existing vacancy actions", t => {
+  globalThis.document = Object.assign(new EventTarget(), {createElement: tag => new Element(tag)});
+  t.after(() => { delete globalThis.document; });
+  const actions = [];
+  const {element, close} = createVacancyAddMenu({lang:"en",
+    add: () => actions.push("manual"), paste: () => actions.push("paste"),
+    importFile: () => actions.push("file"), openCatalog: () => actions.push("catalog")});
+  const [trigger, options] = element.children;
+  assert.equal(trigger.textContent, "+");
+  assert.equal(trigger.attributes["aria-label"], "Add vacancy");
+  assert.equal(options.hidden, true);
+
+  trigger.onclick();
+  assert.equal(trigger.attributes["aria-expanded"], "true");
+  assert.equal(options.hidden, false);
+  const escape = Object.assign(new Event("keydown", {cancelable:true}), {key:"Escape"});
+  document.dispatchEvent(escape);
+  assert.equal(escape.defaultPrevented, true);
+  assert.equal(options.hidden, true);
+  assert.equal(document.activeElement, trigger);
+
+  trigger.onclick();
+  document.dispatchEvent(new Event("pointerdown"));
+  assert.equal(trigger.attributes["aria-expanded"], "false");
+
+  for (const option of options.children) {
+    trigger.onclick();
+    option.onclick();
+    assert.equal(options.hidden, true);
+  }
+  assert.deepEqual(actions, ["manual", "paste", "file", "catalog"]);
+
+  trigger.onclick();
+  close();
+  assert.equal(options.hidden, true);
+  const afterClose = Object.assign(new Event("keydown", {cancelable:true}), {key:"Escape"});
+  document.dispatchEvent(afterClose);
+  assert.equal(afterClose.defaultPrevented, false);
+});
+
+test("vacancy removal requires confirmation and can be retried after failure", async () => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  const calls = [];
+  let deleted = 0;
+  try {
+    const {trigger, dialog} = createVacancyRemoval({item: {id: 37, title: "Backend developer"}, lang: "en",
+      async invoke(...args) {
+        calls.push(args);
+        if (calls.length === 1) throw new Error("Database unavailable");
+      },
+      onDeleted: () => deleted++});
+    const [cancel, confirm] = dialog.children.at(-1).children;
+    const error = dialog.children.find(node => node.attributes.role === "alert");
+    trigger.onclick();
+    assert.equal(document.activeElement, cancel);
+    cancel.onclick();
+    assert.deepEqual(calls, []);
+    assert.equal(dialog.open, false);
+
+    trigger.onclick();
+    await confirm.onclick();
+    assert.deepEqual(calls, [["delete_vacancy", {id: 37}]]);
+    assert.match(error.textContent, /Database unavailable/);
+    assert.equal(dialog.open, true);
+    assert.equal(deleted, 0);
+
+    const pending = confirm.onclick();
+    await confirm.onclick();
+    await pending;
+    assert.equal(calls.length, 2);
+    assert.equal(dialog.open, false);
+    assert.equal(deleted, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
 
 test("vacancy pay distinguishes a range, one bound, and an exact amount", () => {
   assert.equal(formatVacancyPay({salaryMin: 150000, salary: 230000, currency: "USD", period: "year"}, "en"), "150,000–230,000 USD / year");

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {renderIntake} from "../../desktop/components/intake.mjs";
+import {renderIntake, renderLinkedInInbox} from "../../desktop/components/intake.mjs";
+import {renderScheduledSources} from "../../desktop/components/scheduled-sources.mjs";
 import {renderTelegramChannels} from "../../desktop/components/telegram-channels.mjs";
 import {openSettings} from "../../desktop/components/settings.mjs";
 
@@ -9,6 +10,7 @@ class Element {
     this.tag = tag;
     this.textContent = text;
     this.children = [];
+    this.dataset = {};
     this.value = "";
   }
   get valueAsNumber() { return Number(this.value); }
@@ -18,7 +20,20 @@ class Element {
       this.children.push(element);
     }
   }
+  prepend(...elements) {
+    for (const element of elements) element.parentElement = this;
+    this.children.unshift(...elements);
+  }
   replaceChildren(...elements) { this.children = []; this.append(...elements); }
+  contains(element) { return tree(this).includes(element); }
+  querySelectorAll(selector) {
+    if (selector === "button:not(:disabled)") return tree(this).filter(el => el.tag === "button" && !el.disabled);
+    return [];
+  }
+  querySelector(selector) {
+    if (selector === "button.primary") return tree(this).find(el => el.tag === "button" && el.className === "primary");
+    return this.querySelectorAll(selector)[0];
+  }
   add(option) { if (!this.children.length) this.value = option.value; this.append(option); }
   setAttribute(key, value) { this[key] = value; }
   removeAttribute(key) { delete this[key]; }
@@ -49,10 +64,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences) {
+function setup(respond, aiPreferences, view) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", aiPreferences, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang: "en", aiPreferences, view, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -101,6 +116,23 @@ test("AI enriches pasted vacancies before confirmation and keeps the source stab
   }]);
 });
 
+test("manual intake rejects a results page and imports a single posting with the existing adapter", async t => {
+  installDom(t);
+  const url = "https://job-boards.greenhouse.io/example/jobs/42";
+  const ui = setup(() => [{title: "Example role", company: "Example", description: "Build APIs.", skills: [], url}],
+    undefined, "manual");
+  ui.provider("greenhouse");
+  const link = ui.field("Link to a single vacancy");
+  link.value = "https://job-boards.greenhouse.io/example";
+  await ui.submit();
+  assert.match(ui.status(), /individual vacancy/);
+  assert.deepEqual(ui.calls, []);
+  link.value = url;
+  await ui.submit();
+  assert.deepEqual(ui.calls, [["board_vacancies", {provider: "greenhouse", input: url, filter: "", limit: 1}]]);
+  assert.equal(ui.cards().length, 1);
+});
+
 test("source preview keeps structured fields and can retry a failed AI analysis", async t => {
   installDom(t);
   const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salary: 5000, currency: "USD", period: "month", salaryNet: true};
@@ -117,8 +149,7 @@ test("source preview keeps structured fields and can retry a failed AI analysis"
       analysis: "Build tools."};
   }, {provider: "ollama", models: {ollama: "fixture"}});
   ui.provider("hh");
-  ui.field("Search terms or an hh.ru vacancy URL").value = "https://hh.ru/vacancy/7";
-  ui.field("hh.ru application developer email").value = "dev@example.com";
+  ui.field("Keywords or an hh.ru search or vacancy URL").value = "https://hh.ru/vacancy/7";
   await ui.submit();
   ui.find(el => el.textContent === "Provider offline");
   assert.equal(ui.field("City or region").value, "Krasnoyarsk");
@@ -200,7 +231,7 @@ test("an unknown skill list can be saved as empty", async t => {
     description: "Data analyst\nCreate monthly reports.", url: ""}}]]);
 });
 
-test("HeadHunter conditions are retained with an edited vacancy after confirmation", async t => {
+test("HeadHunter imports a vacancy without credentials and keeps its conditions after editing", async t => {
   installDom(t);
   const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salaryMin: 100_000,
     salary: 150_000, currency: "RUB", period: "month", salaryNet: true};
@@ -209,10 +240,11 @@ test("HeadHunter conditions are retained with an edited vacancy after confirmati
         url: "https://hh.ru/vacancy/6", metadata}]
     : {id: 6, existing: false});
   ui.provider("hh");
-  ui.field("Search terms or an hh.ru vacancy URL").value = "https://hh.ru/vacancy/6";
-  ui.field("hh.ru application developer email").value = "dev@example.com";
+  const query = ui.field("Keywords or an hh.ru search or vacancy URL");
+  assert.equal(tree(query.closest("form")).some(el => el.type === "email" || el.type === "password"), false);
+  query.value = "https://hh.ru/vacancy/6";
   await ui.submit();
-  assert.equal(ui.calls.length, 1);
+  assert.deepEqual(ui.calls, [["headhunter_vacancies", {input: query.value, limit: 20}]]);
   ui.field("Vacancy title", ui.cards()[0]).value = "Edited engineer";
   await ui.click("Save selected");
   assert.deepEqual(ui.calls[1], ["save_intake", {
@@ -228,7 +260,8 @@ test("adding a Telegram channel starts analysis immediately and shows progress o
   const content = new Element("section"), toolbar = new Element("div");
   const calls = [];
   const storage = new Map();
-  const settings = openSettings({getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)}, {dataset:{}});
+  const profile = {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)};
+  const settings = await openSettings(profile, {dataset:{}}, () => null);
   let rows = [], finishSave, finishScan, refreshed = 0;
   let scanStarted;
   const scanning = new Promise(resolve => { scanStarted = resolve; });
@@ -260,7 +293,8 @@ test("adding a Telegram channel starts analysis immediately and shows progress o
   finishSave(rows[0]);
   await scanning;
   assert.deepEqual(settings.telegramAnalysisChannels, [12]);
-  assert.deepEqual(openSettings({getItem: key => storage.get(key)}, {dataset:{}}).telegramAnalysisChannels, [12]);
+  const reopened = await openSettings(profile, {dataset:{}}, () => null);
+  assert.deepEqual(reopened.telegramAnalysisChannels, [12]);
   assert.deepEqual(calls[2], ["scan_telegram_channel", {channel:"example_jobs", options:{provider:"codex"}, language:"en"}]);
   await poll();
   assert.equal(find("progress", "").hidden, false);
@@ -286,7 +320,7 @@ test("a saved Telegram channel keeps posts waiting for a configured provider", a
   t.mock.method(globalThis, "setTimeout", () => {});
   const content = new Element("section"), toolbar = new Element("div");
   const channel = {id:2, channel:"example_jobs", intervalMinutes:60, filter:"", enabled:true, pending:3};
-  const settings = openSettings({getItem: () => null, setItem() {}}, {dataset:{}});
+  const settings = await openSettings({getItem: () => null, setItem() {}}, {dataset:{}}, () => null);
   let rows = [], settingsOpened = false;
   await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true,
     back() {}, settings, openSettings: () => { settingsOpened = true; },
@@ -312,7 +346,7 @@ test("a legacy Telegram channel requires an explicit action to enable AI analysi
   t.mock.method(globalThis, "setTimeout", () => {});
   const content = new Element("section"), toolbar = new Element("div");
   const channel = {id:2, channel:"example_jobs", intervalMinutes:60, filter:"", enabled:true, pending:3};
-  const settings = openSettings({getItem: () => null, setItem() {}}, {dataset:{}});
+  const settings = await openSettings({getItem: () => null, setItem() {}}, {dataset:{}}, () => null);
   let scans = 0;
   await renderTelegramChannels({content, toolbar, lang:"en", isCurrent: () => true, settings,
     back() {}, aiPreferences: {provider:"codex"}, invoke: async (name, args) => {
@@ -391,7 +425,7 @@ test("LinkedIn searches without credentials and saves only selected vacancies af
   const source = ui.field("Source");
   assert.ok(source.children.some(option => option.value === "linkedin" && option.textContent === "LinkedIn"));
   assert.ok(!tree(source.closest("form")).some(el => el.type === "password"));
-  const query = ui.field("Keywords or LinkedIn jobs search URL");
+  const query = ui.field("Keywords or a LinkedIn posting or search URL");
   query.value = "https://www.linkedin.com/jobs/search/?keywords=Rust&f_WT=2";
   ui.field("Maximum results").value = "4";
   assert.deepEqual(ui.calls, []);
@@ -412,6 +446,253 @@ test("LinkedIn searches without credentials and saves only selected vacancies af
   await ui.click("Save selected");
   assert.deepEqual(ui.calls, [search, search, ["save_intake", {item: vacancies[1]}]]);
   assert.equal(ui.refreshes(), 1);
+});
+
+test("a LinkedIn posting link can update a vacancy with a missing description", async t => {
+  installDom(t);
+  const url = "https://www.linkedin.com/jobs/view/123";
+  const posting = {title: "Developer", company: "Example", skills: [],
+    url, description: "Build web services.\n\nRequirements\nExperience with PostgreSQL."};
+  const ui = setup(command => command === "linkedin_vacancies"
+    ? {rows: [posting]}
+    : {id: 1, existing: true, descriptionUpdated: true});
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = url;
+  await ui.submit();
+  assert.equal(ui.field("Description", ui.cards()[0]).value, posting.description);
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls, [
+    ["linkedin_vacancies", {input: url, limit: 20}],
+    ["save_intake", {item: posting}],
+  ]);
+  ui.find(el => el.textContent === "Description updated");
+  assert.equal(ui.refreshes(), 1);
+});
+
+test("pasting a LinkedIn posting works in both import views while LinkedIn is rate limiting", async t => {
+  installDom(t);
+  const description = "Platform engineer\nCompany: Sample\nBuild APIs.\n---\nRust and PostgreSQL are required.";
+  const url = "https://www.linkedin.com/jobs/view/123";
+  for (const [view, linkLabel] of [
+    ["manual", "Link to a single vacancy"],
+    [undefined, "Keywords or a LinkedIn posting or search URL"],
+  ]) {
+    const ui = setup(command => {
+      if (command === "linkedin_vacancies") throw new Error("LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429.");
+      assert.equal(command, "save_intake");
+      return {id: 1, existing: true, descriptionUpdated: true};
+    }, undefined, view);
+    ui.provider("linkedin");
+    const link = ui.field(linkLabel);
+    link.value = "https://de.linkedin.com/jobs/view/platform-engineer-123/?trackingId=example#details";
+    await ui.submit();
+    assert.match(ui.status(), /429/);
+    const fallback = ui.find(el => el.tag === "summary" && el.textContent === "Paste a LinkedIn posting").parentElement;
+    assert.equal(fallback.open, true);
+    await ui.click("Preview pasted vacancy");
+    assert.match(ui.status(), /Paste vacancy text/);
+    const paste = ui.field("LinkedIn vacancy text");
+    paste.value = description;
+    const originalInput = link.value;
+    link.value = "https://www.linkedin.com.example.org/jobs/view/123";
+    await ui.click("Preview pasted vacancy");
+    assert.match(ui.status(), /individual LinkedIn vacancy/);
+    assert.equal(paste.value, description);
+    link.value = originalInput;
+    await ui.click("Preview pasted vacancy");
+    assert.equal(ui.cards().length, 1);
+    const card = ui.cards()[0];
+    assert.equal(ui.field("Description", card).value, description);
+    assert.equal(ui.field("Source link", card).value, url);
+    await ui.click("Save selected");
+    assert.deepEqual(ui.calls, [
+      ["linkedin_vacancies", {input: originalInput, limit: view === "manual" ? 1 : 20}],
+      ["save_intake", {item: {title: "Platform engineer", company: "Sample", description, url, skills: []}}],
+    ]);
+  }
+});
+
+test("a blank LinkedIn result can be completed in place while AI analyzes other selected postings", async t => {
+  installDom(t);
+  const brief = {title: "Platform engineer", company: "Sample", description: "", skills: [],
+    url: "https://www.linkedin.com/jobs/view/123"};
+  const full = {...brief, title: "Backend engineer", description: "Improve backend performance.",
+    url: "https://www.linkedin.com/jobs/view/456"};
+  const ui = setup((command, {input, posting}) => {
+    if (command === "linkedin_vacancies" && input === "Rust") return {rows: [brief, full]};
+    if (command === "linkedin_vacancies") throw new Error("LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429.");
+    if (command === "ai_analyze_vacancy") {
+      assert.ok(posting.description);
+      return {analysis: "Analysis", skills: []};
+    }
+    assert.equal(command, "save_intake");
+    return {id: 1, existing: true, descriptionUpdated: true};
+  }, {provider: "codex"});
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
+  await ui.submit();
+  assert.deepEqual(ui.calls.map(([command]) => command), ["linkedin_vacancies", "ai_analyze_vacancy"]);
+  const [first, second] = ui.cards();
+  ui.field("Company", second).value = "Edited company";
+  await ui.click("Load description");
+  assert.deepEqual(ui.calls.at(-1), ["linkedin_vacancies", {input: brief.url, limit: 1}]);
+  ui.find(el => el.textContent === "LinkedIn returned HTTP 429.", first);
+  assert.equal(ui.field("Company", second).value, "Edited company");
+  ui.click("Paste description");
+  const description = ui.field("Description", first);
+  assert.equal(description.closest("details").open, true);
+  assert.equal(description.focused, true);
+  description.value = "Maintain platform infrastructure.";
+  description.oninput();
+  await ui.click("Analyze selected");
+  assert.equal(ui.calls.at(-1)[1].posting.description, description.value);
+  ui.click("Clear selection");
+  ui.find(el => el.type === "checkbox", first).checked = true;
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.at(-1), ["save_intake", {
+    item: {...brief, description: description.value}, original: brief, analysis: "Analysis",
+  }]);
+});
+
+test("loading one LinkedIn description preserves the rest of the preview and reviewed fields", async t => {
+  installDom(t);
+  const brief = {title: "Platform engineer", company: "Sample", description: "", skills: ["SQL"],
+    url: "https://www.linkedin.com/jobs/view/123", metadata: {location: "Krasnoyarsk"}};
+  const other = {...brief, title: "Backend engineer", url: "https://www.linkedin.com/jobs/view/456"};
+  const posting = {...brief, description: "Maintain our infrastructure.", skills: ["sql", "Rust"],
+    metadata: {location: "Remote", employmentType: "fullTime"}};
+  const ui = setup((command, {input}) => {
+    if (command === "linkedin_vacancies") return {rows: input === "Rust" ? [brief, other] : [posting]};
+    assert.equal(command, "save_intake");
+    return {id: 1, existing: false};
+  });
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
+  await ui.submit();
+  const [first, second] = ui.cards();
+  ui.find(el => el.type === "checkbox", second).checked = false;
+  ui.field("Company", first).value = "Reviewed company";
+  await ui.click("Load description");
+  const description = ui.field("Description", first);
+  assert.equal(description.value, posting.description);
+  assert.equal(description.closest("details").open, true);
+  assert.equal(ui.field("Description", second).value, "");
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.at(-1), ["save_intake", {
+    item: {...brief, company: "Reviewed company", description: posting.description, skills: ["SQL", "Rust"],
+      metadata: {location: "Krasnoyarsk", employmentType: "fullTime"}}, original: brief,
+  }]);
+});
+
+test("the scheduled source opens its pending LinkedIn postings for manual recovery", async t => {
+  installDom(t);
+  const content = new Element("section"), toolbar = new Element("div"), calls = [];
+  const source = {provider: "linkedin", id: 7, query: "Rust", limit: 20, interval: 30,
+    mode: "active", pending: 2, blockedUntil: Math.floor(Date.now() / 1000) + 3600};
+  const posting = {title: "Platform engineer", company: "Sample", description: "", skills: [],
+    url: "https://www.linkedin.com/jobs/view/123"};
+  const other = {...posting, title: "Another platform engineer", url: "https://www.linkedin.com/jobs/view/124"};
+  const context = {content, toolbar, lang: "en", isCurrent: () => true, refresh() {}, back() {},
+    async invoke(command, args) {
+      calls.push([command, args]);
+      if (command === "scheduled_sources") return [source, {...source, provider: "hh", id: 8}];
+      if (command === "linkedin_search_inbox") return [posting, other];
+      if (command === "save_intake") return {id: 2, existing: false};
+      assert.equal(command, "dismiss_linkedin_posts");
+    }};
+  const dispose = renderScheduledSources({...context, openLinkedInInbox: id => {
+    dispose();
+    return renderLinkedInInbox(context, id);
+  }});
+  t.after(dispose);
+  await Promise.resolve();
+  const buttons = tree(content).filter(el => el.tag === "button" && el.textContent === "Review vacancies");
+  assert.equal(buttons.length, 1);
+  await buttons[0].onclick();
+  assert.equal(toolbar.children[0].textContent, "LinkedIn queue");
+  const choices = tree(content).filter(el => el.tag === "input" && el.type === "checkbox");
+  assert.deepEqual(choices.map(el => el.checked), [false, false]);
+  tree(content).find(el => el.textContent === "Paste description").onclick();
+  const description = tree(content).find(el => el.tag === "label" && el.textContent === "Description").children[0];
+  description.value = "Maintain infrastructure.";
+  description.oninput();
+  assert.deepEqual(choices.map(el => el.checked), [true, false]);
+  await tree(content).find(el => el.textContent === "Save selected").onclick();
+  assert.deepEqual(calls, [
+    ["scheduled_sources", undefined],
+    ["linkedin_search_inbox", {id: 7}],
+    ["save_intake", {item: {...posting, description: description.value}, original: posting}],
+    ["dismiss_linkedin_posts", {id: 7, urls: [posting.url]}],
+  ]);
+});
+
+test("Telegram source analysis preserves the previous choice and updates it only after saving", async t => {
+  installDom(t);
+  const content = new Element("section"), toolbar = new Element("div"), calls = [];
+  const channels = new Set([8]);
+  const changed = [];
+  let rows = [
+    {provider: "telegram", id: 7, query: "https://t.me/existing", limit: 20, interval: 30, mode: "active"},
+    {provider: "telegram", id: 8, query: "https://t.me/enabled", limit: 20, interval: 30, mode: "active"},
+  ];
+  t.after(renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    aiPreferences: {provider: "codex"},
+    settings: {
+      telegramAnalysisEnabled: id => channels.has(id),
+      setTelegramAnalysis(id, enabled) { if (enabled) channels.add(id); else channels.delete(id); },
+    },
+    onAnalysisChanged: () => changed.push([...channels]),
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return rows;
+      calls.push([command, args]);
+      if (command === "save_scheduled_source") {
+        const row = {...args.source, id: args.source.id ?? 9, mode: "active"};
+        rows = [...rows.filter(existing => existing.id !== row.id), row];
+        return row;
+      }
+      if (command === "remove_scheduled_source") {
+        rows = rows.filter(row => row.id !== args.id);
+        return;
+      }
+      assert.equal(command, "scan_scheduled_source");
+    }}));
+  await Promise.resolve();
+  const card = id => tree(content).find(el => el.dataset.sourceKey === "telegram-" + id);
+  const button = (root, title) => tree(root).find(el => el.tag === "button" && el.textContent === title);
+  const checkbox = () => tree(content).find(el => el.type === "checkbox");
+  const form = () => tree(content).find(el => el.tag === "form");
+  const submit = () => form().onsubmit({preventDefault() {}});
+
+  await button(card(7), "Run now").onclick();
+  assert.equal(calls.at(-1)[1].analyzeTelegram, false);
+  await button(card(8), "Run now").onclick();
+  assert.equal(calls.at(-1)[1].analyzeTelegram, true);
+  assert.deepEqual(calls.at(-1)[1].options, {provider: "codex"});
+  assert.deepEqual(changed, []);
+
+  button(card(7), "Settings").onclick();
+  assert.equal(checkbox().checked, false);
+  checkbox().checked = true;
+  assert.equal(channels.has(7), false);
+  await submit();
+  assert.deepEqual(changed, [[8, 7]]);
+  await button(card(7), "Run now").onclick();
+  assert.equal(calls.at(-1)[1].analyzeTelegram, true);
+
+  button(toolbar, "Add source").onclick();
+  assert.equal(checkbox().parentElement.hidden, true);
+  const source = tree(content).find(el => el.tag === "select");
+  source.value = "telegram";
+  source.onchange();
+  assert.equal(checkbox().parentElement.hidden, false);
+  assert.equal(checkbox().checked, true);
+  tree(content).find(el => el.type === "url").value = "https://t.me/new_jobs";
+  await submit();
+  assert.deepEqual(changed, [[8, 7], [8, 7, 9]]);
+
+  button(card(7), "Remove source").onclick();
+  await button(card(7), "Remove").onclick();
+  assert.deepEqual(changed, [[8, 7], [8, 7, 9], [8, 9]]);
 });
 
 test("LinkedIn schedules persist settings and review queued vacancies before storing them", async t => {
@@ -454,7 +735,7 @@ test("LinkedIn schedules persist settings and review queued vacancies before sto
     assert.fail(`Unexpected command ${command}`);
   }, {provider: "codex"});
   ui.provider("linkedin");
-  ui.field("Keywords or LinkedIn jobs search URL").value = "Rust";
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
   ui.field("Maximum results").value = "100";
   const section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
   assert.deepEqual(ui.calls, []);
@@ -549,7 +830,7 @@ test("new source schedules use a provider-specific list and acknowledge original
   assert.deepEqual(ui.calls.slice(0, 2), [
     ["vacancy_searches", {provider: "geekjob"}],
     ["save_vacancy_search", {provider: "geekjob", id: null, input: "", intervalMinutes: 60, limit: 20,
-      enabled: true, contact: null, token: null}],
+      enabled: true}],
   ]);
   ui.find(el => el.tag === "h3" && el.textContent === "Latest vacancies");
   await ui.click("Check now");
@@ -571,50 +852,42 @@ test("new source schedules use a provider-specific list and acknowledge original
   assert.equal(tree(section).some(el => el.tag === "h3"), false);
 });
 
-test("hh.ru schedules retain the contact and send the session token only when requested", async t => {
+test("hh.ru searches and schedules work without credentials and preserve the query after an error", async t => {
   installDom(t);
   let search;
   let attempts = 0;
   const ui = setup((command, args) => {
+    if (command === "headhunter_vacancies") return [];
     if (command === "vacancy_searches") return search ? [search] : [];
     assert.equal(command, "save_vacancy_search");
-    if (++attempts === 1) throw new Error("Неверный контакт / Invalid contact");
-    search = {id: 40, contact: args.contact, input: args.input,
-      limit: args.limit, intervalMinutes: args.intervalMinutes, enabled: args.enabled, pending: 0};
+    if (++attempts === 1) throw new Error("Недоступна база данных / Database unavailable");
+    search = {...args, id: 40, pending: 0};
     return search;
   });
   ui.provider("hh");
-  ui.field("Search terms or an hh.ru vacancy URL").value = "Rust";
-  ui.field("hh.ru application developer email").value = "dev@example.test";
+  const input = "https://hh.ru/search/vacancy?text=Rust&area=1";
+  ui.field("Keywords or an hh.ru search or vacancy URL").value = input;
+  await ui.submit();
+  assert.deepEqual(ui.calls, [["headhunter_vacancies", {input, limit: 20}]]);
   const section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
   section.open = true;
   await section.ontoggle();
   const query = ui.field("Scheduled search query");
-  const contact = ui.field("hh.ru developer email for this schedule");
-  const token = ui.field("hh.ru token for this schedule");
   const submit = () => query.closest("form").onsubmit({preventDefault() {}});
-  assert.equal(query.value, "Rust");
-  assert.equal(contact.value, "dev@example.test");
-  assert.equal(token.type, "password");
-  token.value = "fixture-session-token";
+  assert.equal(tree(section).some(el => el.type === "email" || el.type === "password"), false);
+  assert.equal(query.value, input);
   await submit();
-  ui.find(el => el.textContent === "Invalid contact");
-  assert.equal(token.value, "fixture-session-token");
+  ui.find(el => el.textContent === "Database unavailable");
+  assert.equal(query.value, input);
   await submit();
-  assert.deepEqual(ui.calls.at(-2), ["save_vacancy_search", {provider: "hh", id: null, input: "Rust",
-    intervalMinutes: 60, limit: 20, enabled: true, contact: "dev@example.test", token: "fixture-session-token"}]);
-  assert.equal(token.value, "");
+  assert.deepEqual(ui.calls.at(-2), ["save_vacancy_search", {provider: "hh", id: null, input,
+    intervalMinutes: 60, limit: 20, enabled: true}]);
   ui.click("Edit settings");
-  assert.equal(contact.value, "dev@example.test");
+  assert.equal(query.value, input);
+  ui.field("Check interval in minutes").value = "90";
   await submit();
-  assert.equal(ui.calls.at(-2)[1].token, null);
-  ui.click("Edit settings");
-  const remove = ui.find(el => el.tag === "span" && el.textContent === "Remove the current session token").parentElement.children[0];
-  remove.checked = true;
-  remove.onchange();
-  assert.equal(token.disabled, true);
-  await submit();
-  assert.equal(ui.calls.at(-2)[1].token, "");
+  assert.deepEqual(ui.calls.at(-2), ["save_vacancy_search", {provider: "hh", id: 40, input,
+    intervalMinutes: 90, limit: 20, enabled: true}]);
 });
 
 test("switching source discards an unfinished CSV read and permits a new preview", async t => {

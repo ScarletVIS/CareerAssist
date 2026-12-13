@@ -350,3 +350,7 @@ button.vacancy-skill-chip[data-matched]:hover,
 #vacancy-details label { margin: 0; min-width: 0; }
 .vacancy-description-field { grid-column: 1 / -1; }
 .vacancy-report-description p { white-space: pre-wrap; }
+
+.vacancy-delete { color: var(--error); }
+.vacancy-delete-dialog p { margin: .85rem 0; overflow-wrap: anywhere; }
+.vacancy-delete-dialog footer { justify-content: flex-end; margin-top: 1.25rem; }

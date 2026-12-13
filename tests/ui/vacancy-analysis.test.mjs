@@ -44,10 +44,10 @@ function screen(t, respond, changes = {}) {
 test("rerun submits the full posting and keeps existing fields unless a change is checked", async t => {
   const view = screen(t, command => command === "ai_analyze_vacancy" ? {
     analysis:"New overview", title:"Data engineer", skills:["Rust"], conditions:{months:24},
-  } : undefined);
+  } : undefined, {aiPreferences: {provider:"codex", models:{codex:"demo-model"}}});
   assert.ok(view.find("Legacy analysis"));
   await view.find("Run analysis again").onclick();
-  assert.deepEqual(view.calls, [["ai_analyze_vacancy", {provider:"codex", language:"en",
+  assert.deepEqual(view.calls, [["ai_analyze_vacancy", {provider:"codex", model:"demo-model", language:"en",
     posting:{title:"Engineer", company:"Studio", description:`Reviewed notes\n\n${description.trim()}`, skills:["SQL"]}}]]);
   assert.equal(view.draft().value, "New overview");
   assert.ok(view.draft().focused);

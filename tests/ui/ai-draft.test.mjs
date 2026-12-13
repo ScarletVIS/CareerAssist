@@ -71,11 +71,19 @@ test("rewrite starts with shared defaults and applies provider overrides to the 
   assert.equal(aiPreferences.models.ollama, "local-model");
 });
 
+test("rewrite sends the Codex model selected in Settings without looking up the list", async () => {
+  const {nodes, calls} = editor(() => "Example result", "en", {provider: "codex", models: {codex: "test-codex-model"}});
+  await nodes.request.onclick();
+  assert.deepEqual(calls, [["ai_rewrite", {
+    provider: "codex", model: "test-codex-model", apiKey: null, language: "en", text: nodes.draft.value,
+  }]]);
+});
+
 test("managing providers retains both model names and the session key when switching", () => {
   const nodes = controls();
   nodes.request.textContent = "Check connection";
   const updates = [];
-  const aiPreferences = {provider: "ollama", models: {claude: "cloud-model", ollama: "local-model"}, apiKey: ""};
+  const aiPreferences = {provider: "ollama", models: {claude: "cloud-model", ollama: "local-model", codex: "codex-model"}, apiKey: ""};
   const settings = bindProvider(nodes, {lang: "en", aiPreferences, managePreferences: true},
     () => updates.push(settings.preferences()));
   assert.deepEqual(updates, []);

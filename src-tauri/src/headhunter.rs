@@ -1,25 +1,27 @@
-//! HH search yields requirement/responsibility snippets. A vacancy URL requests the
-//! detail resource, which supplies the full description and structured key skills.
+//! Reads vacancy data embedded in the public hh.ru search and posting pages.
 use crate::boards::{Listing, plain, response_bytes};
 use crate::store::intake::Metadata;
+use dom_query::Document;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect, retry};
 use serde::Deserialize;
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use tauri::AppHandle;
 
-const API: &str = "https://api.hh.ru/vacancies";
+const SEARCH: &str = "https://hh.ru/search/vacancy";
 const INPUT: &str = "Введите запрос или HTTPS-ссылку hh.ru на вакансию или поиск. / Enter search terms or an HTTPS hh.ru vacancy or search URL.";
-const CONTACT: &str = "Укажите контактную почту разработчика приложения hh.ru. / Enter the hh.ru application developer’s contact email.";
-const FORMAT: &str = "Не удалось прочитать ответ hh.ru. / Unexpected hh.ru response.";
-const NETWORK: &str = "Не удалось связаться с api.hh.ru. / Could not connect to api.hh.ru.";
+const FILTER: &str = "В ссылке hh.ru есть неподдерживаемый фильтр. Введите запрос или измените ссылку. / Unsupported hh.ru search filter. Enter search terms or edit the URL.";
+const FORMAT: &str =
+    "Не удалось прочитать публичную страницу hh.ru. / Could not read the public hh.ru page.";
+const NETWORK: &str = "Не удалось связаться с hh.ru. / Could not connect to hh.ru.";
+const ACCESS: &str = "hh.ru ограничил доступ к публичной странице. Откройте её на hh.ru или повторите позже. / hh.ru restricted access to the public page. Open it on hh.ru or try again later.";
 
 struct Query {
-    endpoint: Url,
-    vacancy: Option<String>,
+    url: Url,
+    vacancy: Option<u64>,
 }
 
-fn numeric_id(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 20 && value.bytes().all(|b| b.is_ascii_digit())
+fn vacancy_url(id: u64) -> String {
+    format!("https://hh.ru/vacancy/{id}")
 }
 
 fn endpoint(input: &str, limit: u32) -> Result<Query, String> {
@@ -31,13 +33,14 @@ fn endpoint(input: &str, limit: u32) -> Result<Query, String> {
     {
         return Err(INPUT.into());
     }
-    let mut endpoint = Url::parse(API).expect("fixed HTTPS API URL");
+    let mut url = Url::parse(SEARCH).expect("fixed HTTPS search URL");
     if input.contains("://") || input.starts_with("//") {
         let link = Url::parse(input).map_err(|_| INPUT)?;
+        let host = link
+            .domain()
+            .filter(|host| *host == "hh.ru" || host.ends_with(".hh.ru"))
+            .ok_or(INPUT)?;
         if link.scheme() != "https"
-            || !link
-                .domain()
-                .is_some_and(|h| h == "hh.ru" || h.ends_with(".hh.ru"))
             || link.port().is_some()
             || !link.username().is_empty()
             || link.password().is_some()
@@ -46,43 +49,84 @@ fn endpoint(input: &str, limit: u32) -> Result<Query, String> {
             return Err(INPUT.into());
         }
         let path = link.path().trim_end_matches('/');
-        if let Some(id) = path.strip_prefix("/vacancy/").filter(|id| numeric_id(id)) {
-            endpoint.set_path(&format!("/vacancies/{id}"));
+        if let Some(id) = path
+            .strip_prefix("/vacancy/")
+            .filter(|id| id.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0)
+        {
             return Ok(Query {
-                endpoint,
-                vacancy: Some(id.into()),
+                url: Url::parse(&vacancy_url(id)).expect("fixed HTTPS vacancy URL"),
+                vacancy: Some(id),
             });
         }
         if path != "/search/vacancy" {
             return Err(INPUT.into());
         }
+        let host = if host == "www.hh.ru" { "hh.ru" } else { host };
+        url.set_host(Some(host)).map_err(|_| INPUT)?;
         for (key, value) in link.query_pairs() {
             let name = match key.as_ref() {
-                "text" | "area" | "metro" | "search_field" | "experience" | "employment" | "schedule"
-                | "professional_role" | "industry" | "employer_id" | "currency" | "salary" | "only_with_salary"
-                | "period" | "date_from" | "date_to" | "order_by" | "page" | "label" | "work_format"
-                | "employment_form" | "working_hours" | "work_schedule_by_days" | "excluded_text" | "no_magic" => key.as_ref(),
-                "search_period" if value == "0" => continue,
-                "search_period" => "period",
-                "items_on_page" | "per_page" | "from" | "hhtmFrom" | "hhtmFromLabel" | "enable_snippets"
-                | "ored_clusters" | "clusters" | "L_save_area" | "customDomain" => continue,
+                "text"
+                | "area"
+                | "metro"
+                | "search_field"
+                | "experience"
+                | "employment"
+                | "schedule"
+                | "professional_role"
+                | "industry"
+                | "employer_id"
+                | "currency_code"
+                | "salary"
+                | "only_with_salary"
+                | "search_period"
+                | "date_from"
+                | "date_to"
+                | "order_by"
+                | "page"
+                | "label"
+                | "work_format"
+                | "employment_form"
+                | "working_hours"
+                | "work_schedule_by_days"
+                | "excluded_text"
+                | "no_magic"
+                | "district"
+                | "education"
+                | "part_time"
+                | "salary_mode"
+                | "salary_frequency"
+                | "exclude_archived"
+                | "exclude_closed"
+                | "driver_license_types"
+                | "accept_temporary"
+                | "items_on_page" => key.as_ref(),
+                "currency" => "currency_code",
+                "period" => "search_period",
+                "per_page" | "from" | "hhtmFrom" | "hhtmFromLabel" | "enable_snippets"
+                | "ored_clusters" | "clusters" | "L_save_area" | "customDomain"
+                | "search_session_id" => continue,
                 k if k.starts_with("utm_") => continue,
-                _ => return Err("В ссылке hh.ru есть неподдерживаемый фильтр. Введите запрос или измените ссылку. / Unsupported hh.ru search filter. Enter search terms or edit the URL.".into()),
+                _ => return Err(FILTER.into()),
             };
             if !value.is_empty() {
-                endpoint.query_pairs_mut().append_pair(name, &value);
+                url.query_pairs_mut().append_pair(name, &value);
             }
         }
     } else {
-        endpoint.query_pairs_mut().append_pair("text", input);
+        url.query_pairs_mut().append_pair("text", input);
     }
-    endpoint
-        .query_pairs_mut()
-        .append_pair("per_page", &limit.to_string());
-    Ok(Query {
-        endpoint,
-        vacancy: None,
-    })
+    // Changing page size also changes the starting position of a copied page.
+    if !url.query_pairs().any(|(name, value)| {
+        name == "items_on_page"
+            || (name == "page" && value.parse::<u32>().is_ok_and(|page| page > 0))
+    }) {
+        url.query_pairs_mut()
+            .append_pair("items_on_page", &limit.max(20).to_string());
+    }
+    url.query_pairs_mut().append_pair("enable_snippets", "true");
+    Ok(Query { url, vacancy: None })
 }
 
 fn scheduled_query(input: &str, limit: u32) -> Result<Query, String> {
@@ -91,90 +135,47 @@ fn scheduled_query(input: &str, limit: u32) -> Result<Query, String> {
         return Err("Для расписания введите запрос или ссылку на выдачу hh.ru. / Enter search terms or an hh.ru search URL for a schedule.".into());
     }
     let filters: Vec<_> = query
-        .endpoint
+        .url
         .query_pairs()
         .into_owned()
-        .filter(|(name, _)| !matches!(name.as_str(), "page" | "order_by"))
+        .filter(|(name, _)| !matches!(name.as_str(), "page" | "order_by" | "items_on_page"))
         .collect();
     query
-        .endpoint
+        .url
         .query_pairs_mut()
         .clear()
         .extend_pairs(filters)
+        .append_pair("items_on_page", &limit.max(20).to_string())
         .append_pair("order_by", "publication_time");
     Ok(query)
 }
 
-fn validate_credentials(contact: &str, token: &str) -> Result<(), String> {
-    let contact = contact.trim();
-    let (local, domain) = contact.split_once('@').ok_or(CONTACT)?;
-    if local.is_empty()
-        || domain.is_empty()
-        || domain.contains('@')
-        || contact.len() > 254
-        || !contact
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && !matches!(b, b'(' | b')' | b'\\'))
-    {
-        return Err(CONTACT.into());
-    }
-    let token = token.trim();
-    if token.len() > 4096 || !token.bytes().all(|ch| ch.is_ascii_graphic()) {
-        return Err(
-            "Проверьте токен приложения hh.ru. / Check the hh.ru application token.".into(),
-        );
-    }
-    Ok(())
+pub(crate) fn validate_scheduled_search(input: &str, limit: u32) -> Result<(), String> {
+    scheduled_query(input, limit).map(|_| ())
 }
 
-pub(crate) fn validate_scheduled_search(
-    input: &str,
-    contact: &str,
-    token: &str,
-    limit: u32,
-) -> Result<(), String> {
-    scheduled_query(input, limit)?;
-    validate_credentials(contact, token)
-}
-
-fn request(query: &Query, contact: &str, token: &str) -> Result<RequestBuilder, String> {
-    validate_credentials(contact, token)?;
-    let contact = contact.trim();
+fn request(query: &Query) -> Result<RequestBuilder, String> {
     let client = Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
         .retry(retry::never())
+        .user_agent(concat!("CareerAssist/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|_| NETWORK)?;
-    let request = client
-        .get(query.endpoint.clone())
-        .header(
-            "HH-User-Agent",
-            format!("CareerAssist/{} ({contact})", env!("CARGO_PKG_VERSION")),
-        )
-        .header("Accept", "application/json");
-    let token = token.trim();
-    Ok(if token.is_empty() {
-        request
-    } else {
-        request.bearer_auth(token)
-    })
+    Ok(client.get(query.url.clone()).header("Accept", "text/html"))
 }
 
 fn response_error(status: StatusCode) -> String {
-    let detail = match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-            "Доступ отклонён. Проверьте токен приложения и контакт разработчика. При запросе CAPTCHA откройте hh.ru. / Access denied. Check the application token and developer contact. Open hh.ru if CAPTCHA is required."
-        }
-        StatusCode::TOO_MANY_REQUESTS => {
-            "Достигнут лимит запросов. Попробуйте позже. / Rate limit reached. Try again later."
-        }
-        StatusCode::NOT_FOUND => {
-            "Вакансия не найдена или недоступна. / Vacancy unavailable or not found."
-        }
-        _ => "Не удалось получить вакансии. / Could not load vacancies.",
+    let detail = if status.is_redirection()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    {
+        ACCESS
+    } else if status == StatusCode::NOT_FOUND {
+        "Вакансия не найдена или недоступна. / Vacancy unavailable or not found."
+    } else {
+        "Не удалось получить вакансии. / Could not load vacancies."
     };
     format!("hh.ru HTTP {}. {detail}", status.as_u16())
 }
@@ -185,29 +186,31 @@ struct Name {
 }
 
 #[derive(Deserialize)]
-struct Id {
-    id: String,
-}
-
-#[derive(Deserialize)]
-struct Salary {
-    from: Option<i64>,
-    to: Option<i64>,
-    currency: Option<String>,
+#[serde(rename_all = "camelCase")]
+struct Compensation {
+    from: Option<u32>,
+    to: Option<u32>,
+    per_mode_from: Option<u32>,
+    per_mode_to: Option<u32>,
+    currency_code: Option<String>,
     gross: Option<bool>,
-    mode: Option<Id>,
+    mode: Option<String>,
 }
 
-impl Salary {
+impl Compensation {
     fn apply(&self, metadata: &mut Metadata) {
-        let (Some(gross), Some(currency)) = (self.gross, self.currency.as_deref()) else {
+        let (Some(gross), Some(currency)) = (self.gross, self.currency_code.as_deref()) else {
             return;
         };
-        let (Ok(from), Ok(to)) = (
-            self.from.map(u32::try_from).transpose(),
-            self.to.map(u32::try_from).transpose(),
-        ) else {
-            return;
+        let (from, to, period) = match self.mode.as_deref() {
+            Some("MONTH") => (
+                self.per_mode_from.or(self.from),
+                self.per_mode_to.or(self.to),
+                "month",
+            ),
+            Some("HOUR") => (self.per_mode_from, self.per_mode_to, "hour"),
+            None => (self.from, self.to, ""),
+            Some(_) => return,
         };
         if (from.is_none() && to.is_none()) || from.zip(to).is_some_and(|(from, to)| from > to) {
             return;
@@ -215,12 +218,6 @@ impl Salary {
         if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) {
             return;
         }
-        let period = match self.mode.as_ref().map(|mode| mode.id.as_str()) {
-            Some("MONTH") => "month",
-            Some("HOUR") => "hour",
-            None => "",
-            Some(_) => return,
-        };
         metadata.salary_min = from;
         metadata.salary = to;
         metadata.currency = if currency == "RUR" { "RUB" } else { currency }.into();
@@ -231,56 +228,79 @@ impl Salary {
 
 #[derive(Deserialize, Default)]
 struct Snippet {
-    requirement: Option<String>,
-    responsibility: Option<String>,
+    req: Option<String>,
+    resp: Option<String>,
 }
 
 #[derive(Deserialize)]
+struct Employment {
+    #[serde(rename = "@type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WorkFormat {
+    Single(String),
+    Group {
+        #[serde(rename = "workFormatsElement")]
+        formats: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct Status {
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    disabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Vacancy {
-    id: String,
+    vacancy_id: u64,
     name: String,
-    employer: Option<Name>,
+    company: Option<Name>,
     area: Option<Name>,
-    employment: Option<Id>,
-    employment_form: Option<Id>,
+    employment: Option<Employment>,
+    employment_form: Option<String>,
     internship: Option<bool>,
-    work_format: Option<Vec<Id>>,
-    schedule: Option<Id>,
-    salary_range: Option<Salary>,
-    salary: Option<Salary>,
+    #[serde(default)]
+    work_formats: Vec<WorkFormat>,
+    #[serde(rename = "@workSchedule")]
+    schedule: Option<String>,
+    compensation: Option<Compensation>,
+    #[serde(default)]
     closed_for_applicants: bool,
-    archived: Option<bool>,
+    status: Option<Status>,
     description: Option<String>,
     snippet: Option<Snippet>,
     #[serde(default)]
-    key_skills: Vec<Name>,
+    key_skills: Vec<String>,
 }
 
 impl Vacancy {
-    fn employment_type(&self) -> Option<&'static str> {
-        let legacy = self.employment.as_ref().map(|value| value.id.as_str());
-        if self.internship.unwrap_or(legacy == Some("probation")) {
-            return Some("internship");
-        }
-        match (
-            self.employment_form.as_ref().map(|value| value.id.as_str()),
-            legacy,
-        ) {
-            (Some("FULL"), _) | (None, Some("full")) => Some("fullTime"),
-            (Some("PART"), _) | (None, Some("part")) => Some("partTime"),
-            _ => None,
-        }
-    }
-
     fn metadata(&self) -> Option<Metadata> {
-        let format = match self.work_format.as_deref() {
-            Some([format]) => match format.id.as_str() {
-                "ON_SITE" => "office",
-                "REMOTE" => "remote",
-                "HYBRID" => "hybrid",
-                _ => "",
-            },
-            None | Some([]) if self.schedule.as_ref().is_some_and(|s| s.id == "remote") => "remote",
+        let legacy = self.employment.as_ref().map(|value| value.kind.as_str());
+        let employment_type = if self.internship.unwrap_or(legacy == Some("PROBATION")) {
+            Some("internship")
+        } else {
+            match self.employment_form.as_deref().or(legacy) {
+                Some("FULL") => Some("fullTime"),
+                Some("PART") => Some("partTime"),
+                _ => None,
+            }
+        };
+        let mut formats = self.work_formats.iter().flat_map(|format| match format {
+            WorkFormat::Single(value) => std::slice::from_ref(value),
+            WorkFormat::Group { formats } => formats.as_slice(),
+        });
+        let work_format = match (formats.next().map(String::as_str), formats.next()) {
+            (Some("ON_SITE"), None) => "office",
+            (Some("REMOTE"), None) => "remote",
+            (Some("HYBRID"), None) => "hybrid",
+            (None, _) if self.schedule.as_deref() == Some("remote") => "remote",
             _ => "",
         };
         let mut metadata = Metadata {
@@ -289,12 +309,12 @@ impl Vacancy {
                 .as_ref()
                 .map_or("", |area| area.name.trim())
                 .into(),
-            work_format: format.into(),
-            employment_type: self.employment_type().map(str::to_owned),
+            work_format: work_format.into(),
+            employment_type: employment_type.map(str::to_owned),
             ..Default::default()
         };
-        if let Some(salary) = self.salary_range.as_ref().or(self.salary.as_ref()) {
-            salary.apply(&mut metadata);
+        if let Some(compensation) = &self.compensation {
+            compensation.apply(&mut metadata);
         }
         (!metadata.location.is_empty()
             || !metadata.work_format.is_empty()
@@ -304,19 +324,23 @@ impl Vacancy {
         .then_some(metadata)
     }
 
-    fn listing(self) -> Result<Option<Listing>, String> {
-        if self.closed_for_applicants || self.archived == Some(true) {
-            return Ok(None);
-        }
-        if !numeric_id(&self.id) || self.name.trim().is_empty() {
-            return Err(FORMAT.into());
+    fn listing(self) -> Option<Listing> {
+        if self.closed_for_applicants
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|status| status.archived || status.disabled)
+            || self.vacancy_id == 0
+            || self.name.trim().is_empty()
+        {
+            return None;
         }
         let metadata = self.metadata();
         let description = match self.description {
             Some(full) => plain(&full),
             None => {
                 let snippet = self.snippet.unwrap_or_default();
-                [snippet.requirement, snippet.responsibility]
+                [snippet.req, snippet.resp]
                     .into_iter()
                     .flatten()
                     .map(|part| plain(&part))
@@ -325,45 +349,80 @@ impl Vacancy {
                     .join("\n\n")
             }
         };
-        Ok(Some(Listing {
+        Some(Listing {
             title: self.name,
-            company: self.employer.map(|e| e.name).unwrap_or_default(),
+            company: self.company.map(|company| company.name).unwrap_or_default(),
             description,
-            url: format!("https://hh.ru/vacancy/{}", self.id),
-            skills: self.key_skills.into_iter().map(|s| s.name).collect(),
+            url: vacancy_url(self.vacancy_id),
+            skills: self.key_skills,
             metadata,
-        }))
+        })
     }
 }
 
 fn listings(query: &Query, bytes: &[u8], limit: usize) -> Result<Vec<Listing>, String> {
-    if let Some(id) = &query.vacancy {
-        let row: Vacancy = serde_json::from_slice(bytes).map_err(|_| FORMAT)?;
-        if row.id != *id {
+    let html = std::str::from_utf8(bytes).map_err(|_| FORMAT)?;
+    let doc = Document::from(html);
+    // HTML template content is in a separate fragment. Decode its HTML entities once
+    // before parsing the embedded JSON, keeping descriptions encoded for plain().
+    let template = doc.select("template#HH-Lux-InitialState").html();
+    let Some((_, body)) = template.split_once('>') else {
+        return Err(if doc
+            .select("form[action*='captcha'], input[name='captchaText']")
+            .exists()
+        {
+            ACCESS
+        } else {
+            FORMAT
+        }
+        .into());
+    };
+    let json = Document::fragment(body.strip_suffix("</template>").ok_or(FORMAT)?).text();
+    if let Some(id) = query.vacancy {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Detail {
+            vacancy_view: View,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct View {
+            vacancy_full: Full,
+        }
+        #[derive(Deserialize)]
+        struct Full {
+            vacancy: Vacancy,
+        }
+        let detail: Detail = serde_json::from_str(&json).map_err(|_| FORMAT)?;
+        let row = detail.vacancy_view.vacancy_full.vacancy;
+        if row.vacancy_id != id || row.description.is_none() {
             return Err(FORMAT.into());
         }
-        return Ok(row.listing()?.into_iter().collect());
+        return Ok(row.listing().into_iter().collect());
     }
     #[derive(Deserialize)]
-    struct Page {
-        items: Vec<Vacancy>,
+    #[serde(rename_all = "camelCase")]
+    struct Search {
+        vacancy_search_result: Results,
     }
-    let page: Page = serde_json::from_slice(bytes).map_err(|_| FORMAT)?;
-    page.items
+    #[derive(Deserialize)]
+    struct Results {
+        vacancies: Vec<Vacancy>,
+    }
+    let search: Search = serde_json::from_str(&json).map_err(|_| FORMAT)?;
+    let mut seen = HashSet::new();
+    Ok(search
+        .vacancy_search_result
+        .vacancies
         .into_iter()
-        .filter_map(|row| row.listing().transpose())
+        .filter_map(Vacancy::listing)
+        .filter(|row| seen.insert(row.url.clone()))
         .take(limit)
-        .collect()
+        .collect())
 }
 
-async fn fetch(
-    app: &AppHandle,
-    query: Query,
-    contact: &str,
-    token: &str,
-    limit: u32,
-) -> Result<Vec<Listing>, String> {
-    let request = request(&query, contact, token)?;
+async fn fetch(app: &AppHandle, query: Query, limit: u32) -> Result<Vec<Listing>, String> {
+    let request = request(&query)?;
     let permit = crate::source_requests::HH.acquire().await?;
     let response = request.send().await.map_err(|_| NETWORK)?;
     permit.check(&response, app)?;
@@ -376,22 +435,18 @@ async fn fetch(
 pub(crate) async fn scheduled_vacancies(
     app: &AppHandle,
     input: &str,
-    contact: &str,
-    token: &str,
     limit: u32,
 ) -> Result<Vec<Listing>, String> {
-    fetch(app, scheduled_query(input, limit)?, contact, token, limit).await
+    fetch(app, scheduled_query(input, limit)?, limit).await
 }
 
 #[tauri::command]
 pub(crate) async fn headhunter_vacancies(
     app: AppHandle,
     input: String,
-    token: String,
-    contact: String,
     limit: u32,
 ) -> Result<Vec<Listing>, String> {
-    fetch(&app, endpoint(&input, limit)?, &contact, &token, limit).await
+    fetch(&app, endpoint(&input, limit)?, limit).await
 }
 
 #[cfg(test)]

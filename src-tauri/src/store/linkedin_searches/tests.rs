@@ -49,7 +49,7 @@ fn migrates_version_ten_and_keeps_the_report_and_cooldown_after_restart() {
     let schema: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(schema, 12);
+    assert_eq!(schema, store::SCHEMA_VERSION);
     assert_eq!(store::report(&mut conn, id).unwrap(), report);
     let saved = save(&conn, None, "Rust", 30, 100, true, 10).unwrap();
     assert_eq!(saved.next_at, 1810);
@@ -240,4 +240,197 @@ fn staged_urls_survive_restart_and_review_dismissals_do_not_lose_discovery_histo
         ])
     );
     assert_eq!(inbox(&conn, id).unwrap(), [visible, baseline]);
+}
+
+#[test]
+fn reuses_exact_posting_descriptions_across_searches_without_overwriting_fresh_data() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let first = save(&conn, None, "Rust", 30, 20, true, 1).unwrap().id;
+    let first_claim = claim(&conn, first, 1, true).unwrap().unwrap();
+    let mut queued = post(1);
+    queued.description = "Description from another search.".into();
+    let mut imported = post(2);
+    imported.description = "Older description.".into();
+    finish(
+        &mut conn,
+        &first_claim,
+        2,
+        &[queued.clone(), imported.clone()],
+        true,
+        None,
+    )
+    .unwrap();
+
+    imported.description = "Description saved to the collection.".into();
+    store::intake::save(&mut conn, &imported).unwrap();
+    let local = post(3);
+    let mut reviewed = local.clone();
+    reviewed.description = "Description pasted into the collection.".into();
+    store::intake::save_review(
+        &mut conn,
+        &reviewed,
+        store::intake::Review {
+            original: Some(&local),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let second = save(&conn, None, "Python", 30, 20, true, 3).unwrap().id;
+    let second_claim = claim(&conn, second, 3, true).unwrap().unwrap();
+    let mut row = post(1);
+    row.title = "Title from the current search".into();
+    row.skills = vec!["Rust".into()];
+    let fresh = Draft {
+        description: "Fresh description from the current response.".into(),
+        ..row.clone()
+    };
+    let foreign = Draft {
+        url: "https://example.com/jobs/view/1".into(),
+        ..row.clone()
+    };
+    let slug = Draft {
+        url: "https://www.linkedin.com/jobs/view/example-1".into(),
+        ..row.clone()
+    };
+    let absent = post(4);
+
+    let mut rows = [
+        row.clone(),
+        post(2),
+        post(3),
+        fresh.clone(),
+        foreign.clone(),
+        slug.clone(),
+        absent.clone(),
+    ];
+    reuse_descriptions(&conn, &mut rows).unwrap();
+    assert_eq!(
+        rows[0],
+        Draft {
+            description: queued.description,
+            ..row
+        }
+    );
+    assert_eq!(rows[1].description, imported.description);
+    assert_eq!(rows[2].description, reviewed.description);
+    assert_eq!(&rows[3..], &[fresh, foreign, slug, absent]);
+
+    finish(&mut conn, &second_claim, 4, &rows[..1], true, None).unwrap();
+    assert_eq!(inbox(&conn, second).unwrap(), rows[..1]);
+}
+
+#[test]
+fn scheduled_checks_retry_missing_descriptions_after_the_discovery_checkpoint() {
+    use store::scheduled_sources::{Provider, pending_board, queued};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("linkedin.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let id = save(&conn, None, "Rust", 30, 20, true, 1).unwrap().id;
+    let first = claim(&conn, id, 1, true).unwrap().unwrap();
+    let oldest = post(1);
+    let next = post(2);
+    let newest = post(3);
+    finish(
+        &mut conn,
+        &first,
+        2,
+        &[newest.clone(), next.clone(), oldest.clone()],
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(queued(&conn).unwrap().is_empty());
+    assert!(
+        pending_board(&conn, Provider::Linkedin, id, 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        pending_descriptions(&conn, id, 2).unwrap(),
+        [oldest.clone(), next.clone()]
+    );
+
+    let second = claim(&conn, id, 3, true).unwrap().unwrap();
+    let mut no_description = oldest.clone();
+    no_description.title = "Keep the title from the search page".into();
+    let mut described = next;
+    described.description = "Build reliable tooling for the engineering team.".into();
+    finish_scan(
+        &mut conn,
+        &second,
+        4,
+        Scan {
+            rows: &[],
+            detail_attempts: &[no_description, described.clone()],
+            complete: true,
+            error: None,
+        },
+    )
+    .unwrap();
+    drop(conn);
+
+    let conn = store::open(&path).unwrap();
+    let third = claim(&conn, id, 5, true).unwrap().unwrap();
+    assert_eq!(third.checkpoint_order, second.checkpoint_order);
+    assert_eq!(
+        inbox(&conn, id).unwrap(),
+        [newest.clone(), described.clone(), oldest.clone()]
+    );
+    assert_eq!(
+        pending_descriptions(&conn, id, 2).unwrap(),
+        [newest, oldest]
+    );
+    assert_eq!(queued(&conn).unwrap(), [(Provider::Linkedin, id)]);
+    assert_eq!(
+        pending_board(&conn, Provider::Linkedin, id, 20).unwrap(),
+        [described]
+    );
+}
+
+#[test]
+fn a_detail_response_does_not_restore_a_dismissed_or_imported_card() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = save(&conn, None, "Rust", 30, 20, true, 1).unwrap().id;
+    let first = claim(&conn, id, 1, true).unwrap().unwrap();
+    let dismissed = post(1);
+    let imported = post(2);
+    finish(
+        &mut conn,
+        &first,
+        2,
+        &[imported.clone(), dismissed.clone()],
+        true,
+        None,
+    )
+    .unwrap();
+    let second = claim(&conn, id, 3, true).unwrap().unwrap();
+    let mut attempts = pending_descriptions(&conn, id, 4).unwrap();
+    assert_eq!(attempts.len(), 2);
+    dismiss(&mut conn, id, &[dismissed.url]).unwrap();
+    store::intake::save(&mut conn, &imported).unwrap();
+    for draft in &mut attempts {
+        draft.description = "Response arrived after review.".into();
+    }
+    finish_scan(
+        &mut conn,
+        &second,
+        4,
+        Scan {
+            rows: &[],
+            detail_attempts: &attempts,
+            complete: true,
+            error: None,
+        },
+    )
+    .unwrap();
+    let updated: i64 = conn.query_row(
+        "SELECT count(*) FROM linkedin_search_post WHERE has_description=1 OR attempted_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(updated, 0);
+    assert!(inbox(&conn, id).unwrap().is_empty());
+    assert!(pending_descriptions(&conn, id, 4).unwrap().is_empty());
 }

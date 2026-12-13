@@ -16,6 +16,65 @@ fn draft(url: &str) -> Draft {
 
 const POSTING: &str = "Maintain and improve the internal developer platform for a distributed team in Berlin. +    The role includes reviewing operational changes, designing release safeguards and writing service documentation. +    Applicants need production experience with Rust, Linux and PostgreSQL. Work with the product support team.";
 
+#[test]
+fn linkedin_reimport_fills_an_empty_description_without_replacing_the_saved_vacancy() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("library");
+    let mut db = store::open(&path).unwrap();
+    let mut posting = draft("https://www.linkedin.com/jobs/view/123");
+    posting.description.clear();
+    let id = save_review(
+        &mut db,
+        &posting,
+        Review {
+            analysis: Some("Only the title is available."),
+            ..Review::default()
+        },
+    )
+    .unwrap()
+    .id;
+    store::save_job(
+        &mut db,
+        Job {
+            id: Some(id),
+            title: "Edited title".into(),
+            company: posting.company.clone(),
+            skills: vec!["MySQL".into()],
+        },
+    )
+    .unwrap();
+    let card_without_description = posting.clone();
+    posting.description = POSTING.into();
+    let result = save_review(
+        &mut db,
+        &posting,
+        Review {
+            original: Some(&card_without_description),
+            ..Review::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(result.id, id);
+    assert!(result.existing && result.description_updated);
+    assert!(!save(&mut db, &posting).unwrap().description_updated);
+    let other_posting = Draft {
+        url: "https://example.org/job/123".into(),
+        ..posting
+    };
+    assert_eq!(find_duplicate(&db, &other_posting).unwrap(), Some(id));
+    drop(db);
+    let db = store::open(&path).unwrap();
+    let source = source(&db, id).unwrap().unwrap();
+    assert_eq!(source.description, POSTING);
+    assert!(source.analysis.is_none());
+    let title: String = db
+        .query_row("SELECT title FROM vacancy WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(title, "Edited title");
+}
+
 fn drop_v10_tables(conn: &Connection) {
     store::drop_v11_tables(conn);
     conn.execute_batch(
@@ -44,16 +103,17 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     ] {
         old.execute_batch(ddl).unwrap();
     }
-    let id = store::save_job(
-        &mut old,
-        Job {
-            id: None,
-            title: "Existing".into(),
-            company: String::new(),
-            skills: vec!["Rust".into()],
-        },
+    let tx = old.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO vacancy(title,company) VALUES ('Existing','')",
+        [],
     )
     .unwrap();
+    let id = tx.last_insert_rowid();
+    store::Owner::Vacancy
+        .replace_skills(&tx, id, &["Rust".into()])
+        .unwrap();
+    tx.commit().unwrap();
     store::save_story(
         &mut old,
         Story {
@@ -81,7 +141,7 @@ fn migrate_v4_and_reopen_without_changing_existing_matches() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        12
+        store::SCHEMA_VERSION
     );
 }
 

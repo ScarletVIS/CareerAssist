@@ -2,6 +2,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env, io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -19,9 +20,14 @@ const START: &str = "Не удалось запустить Codex. / Could not s
 const ISOLATION: &str = "Codex не подтвердил изоляцию текстового сеанса. Обновите CLI и проверьте его настройки. / Codex could not confirm a text-only session. Update the CLI and check its configuration.";
 const RESPONSE: &str = "Не удалось получить текст из Codex. Проверьте подключение и доступ к модели. / Could not obtain a response from Codex. Check your connection and model access.";
 const ACCOUNT: &str = "Не удалось проверить аккаунт Codex. / Could not check the Codex account.";
+const MODELS: &str =
+    "Не удалось загрузить список моделей Codex. / Could not load the Codex model list.";
+const MODEL_MISMATCH: &str = "Codex не подтвердил выбранную модель. Выберите другую модель или автоматический выбор в настройках. / Codex did not confirm the selected model. Choose a different model or automatic selection in Settings.";
 const LIMIT: &str = "Время ожидания Codex истекло. / Codex timed out.";
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 128 * 1024;
+const MODEL_PAGE_SIZE: usize = 40;
+const MAX_MODEL_PAGES: u32 = 8;
 
 fn executable(path: PathBuf) -> Option<PathBuf> {
     if !path.is_absolute() || !path.is_file() {
@@ -187,6 +193,40 @@ pub(crate) struct CodexAccount {
     email: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexModel {
+    id: String,
+    display_name: String,
+}
+
+fn model_for_picker(value: &Value) -> Option<CodexModel> {
+    if value["hidden"] == true
+        || value["inputModalities"]
+            .as_array()
+            .is_some_and(|modalities| !modalities.iter().any(|mode| mode == "text"))
+    {
+        return None;
+    }
+    // The protocol's `model` slug is accepted by `thread/start`; `id` is catalog metadata.
+    let id = value["model"].as_str()?;
+    if id.is_empty() || id.len() > 200 || id.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let display_name = value["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|label| {
+            !label.is_empty() && label.len() <= 200 && !label.chars().any(char::is_control)
+        })
+        .unwrap_or(id);
+    Some(CodexModel {
+        id: id.into(),
+        display_name: display_name.into(),
+    })
+}
+
 fn chatgpt_account(result: &Value) -> CodexAccount {
     let account = &result["account"];
     let signed_in = account["type"] == "chatgpt";
@@ -266,23 +306,78 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
         Ok(chatgpt_account(&result))
     }
 
-    async fn run(&mut self, prompt: String, cwd: &Path) -> Result<String, String> {
+    async fn initialize_signed_in(&mut self) -> Result<(), String> {
         self.initialize().await?;
         if !self.read_account().await?.signed_in {
             return Err(LOGIN.into());
         }
+        Ok(())
+    }
+
+    async fn list_models(&mut self) -> Result<Vec<CodexModel>, String> {
+        self.initialize_signed_in().await?;
+        let mut models = Vec::new();
+        let mut model_ids = HashSet::new();
+        let mut cursors = HashSet::new();
+        let mut cursor = None;
+        for id in 3..3 + MAX_MODEL_PAGES {
+            let page = self
+                .request(
+                    id,
+                    "model/list",
+                    json!({"modelProvider":"openai","limit":MODEL_PAGE_SIZE,"cursor":cursor,"includeHidden":false}),
+                )
+                .await
+                .map_err(|_| MODELS)?;
+            let rows = page["data"]
+                .as_array()
+                .filter(|rows| rows.len() <= MODEL_PAGE_SIZE)
+                .ok_or(MODELS)?;
+            models.extend(
+                rows.iter()
+                    .filter_map(model_for_picker)
+                    .filter(|model| model_ids.insert(model.id.clone())),
+            );
+            if page["nextCursor"].is_null() {
+                return Ok(models);
+            }
+            let next = page["nextCursor"]
+                .as_str()
+                .filter(|next| {
+                    !next.is_empty() && next.len() <= 4096 && cursors.insert(next.to_string())
+                })
+                .ok_or(MODELS)?;
+            cursor = Some(next.to_owned());
+        }
+        Err(MODELS.into())
+    }
+
+    async fn run(
+        &mut self,
+        prompt: String,
+        cwd: &Path,
+        model: Option<&str>,
+    ) -> Result<String, String> {
+        self.initialize_signed_in().await?;
         let servers = self
             .request(3, "mcpServerStatus/list", json!({"limit":1}))
             .await?;
         if servers["data"] != json!([]) || !servers["nextCursor"].is_null() {
             return Err(ISOLATION.into());
         }
-        let session = self.request(4,"thread/start",json!({
+        let mut thread = json!({
             "cwd":cwd,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never",
             "ephemeral":true,"environments":[],"selectedCapabilityRoots":[],"dynamicTools":[],
             "baseInstructions":"You are a text editor. Work only with the text supplied in the user's message.",
-        })).await?;
+        });
+        if let Some(model) = model {
+            thread["model"] = json!(model);
+        }
+        let session = self.request(4, "thread/start", thread).await?;
         let thread_id = isolated_thread(&session)?;
+        if model.is_some_and(|selected| session["model"].as_str() != Some(selected)) {
+            return Err(MODEL_MISMATCH.into());
+        }
         self.send(json!({"id":5,"method":"turn/start","params":{
             "threadId":thread_id,"environments":[],
             "input":[{"type":"text","text":prompt}]
@@ -400,10 +495,27 @@ pub(super) async fn account(state_dir: &Path) -> Result<CodexAccount, String> {
         .map_err(|_| ACCOUNT.into())
 }
 
-pub(super) async fn generate(prompt: String, state_dir: &Path) -> Result<String, String> {
+pub(super) async fn models(state_dir: &Path) -> Result<Vec<CodexModel>, String> {
     let cwd = tempfile::tempdir().map_err(|_| START)?;
     let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
-    let result = timeout(Duration::from_secs(120), protocol.run(prompt, cwd.path())).await;
+    let result = timeout(Duration::from_secs(15), protocol.list_models()).await;
+    drop(protocol);
+    let _ = child.kill().await;
+    result.map_err(|_| LIMIT.to_owned())?
+}
+
+pub(super) async fn generate(
+    prompt: String,
+    state_dir: &Path,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let cwd = tempfile::tempdir().map_err(|_| START)?;
+    let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
+    let result = timeout(
+        Duration::from_secs(120),
+        protocol.run(prompt, cwd.path(), model),
+    )
+    .await;
     drop(protocol);
     let _ = child.kill().await;
     result.map_err(|_| LIMIT.to_owned())?
@@ -437,7 +549,7 @@ mod tests {
 
     #[tokio::test]
     async fn stdio_protocol_releases_only_the_final_answer_after_isolated_handshake() {
-        let session = json!({"thread":{"id":"t","ephemeral":true,"environments":[]},
+        let session = json!({"thread":{"id":"t","ephemeral":true,"environments":[]},"model":"demo-model",
             "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
             "instructionSources":[]});
         let messages = [
@@ -456,30 +568,103 @@ mod tests {
             .map(Value::to_string)
             .collect::<Vec<_>>()
             .join("\n");
+        for model in [None, Some("demo-model"), Some("unavailable-model")] {
+            let mut requests = Vec::new();
+            let mut protocol = Protocol {
+                input: &mut requests,
+                output: BufReader::new(wire.as_bytes()),
+            };
+            let answer = protocol
+                .run("Synthetic application".into(), Path::new("empty"), model)
+                .await;
+            let lines: Vec<Value> = String::from_utf8(requests)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            let start = lines
+                .iter()
+                .find(|line| line["method"] == "thread/start")
+                .unwrap();
+            assert_eq!(start["params"].get("model").and_then(Value::as_str), model);
+            if model == Some("unavailable-model") {
+                assert_eq!(answer.unwrap_err(), MODEL_MISMATCH);
+                assert!(lines.iter().all(|line| line["method"] != "turn/start"));
+                assert!(
+                    lines
+                        .iter()
+                        .all(|line| !line.to_string().contains("Synthetic application"))
+                );
+                continue;
+            }
+            assert_eq!(answer.unwrap(), "Revised résumé");
+            assert_eq!(
+                lines.last().unwrap()["params"]["input"][0]["text"],
+                "Synthetic application"
+            );
+            assert!(
+                lines[..lines.len() - 1]
+                    .iter()
+                    .all(|m| !m.to_string().contains("Synthetic application"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_reads_public_catalog_slugs_without_starting_a_thread() {
+        let messages = [
+            json!({"id":1,"result":{}}),
+            json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
+            json!({"id":3,"result":{"data":[
+                {"id":"catalog-first", "model":"first", "displayName":"First"},
+                {"id":"catalog-hidden", "model":"hidden", "displayName":"Hidden", "hidden":true},
+                {"id":"catalog-image", "model":"image-only", "displayName":"Image only", "inputModalities":["image"]},
+                {"id":"malformed", "model":"bad value", "displayName":"Malformed"}
+            ],"nextCursor":"next-page"}}),
+            json!({"id":4,"result":{"data":[
+                {"id":"catalog-first-duplicate", "model":"first", "displayName":"Duplicate"},
+                {"id":"catalog-second", "model":"second", "displayName":" "}
+            ],"nextCursor":null}}),
+        ];
+        let wire = messages
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut requests = Vec::new();
         let mut protocol = Protocol {
             input: &mut requests,
             output: BufReader::new(wire.as_bytes()),
         };
-        let answer = protocol
-            .run("Synthetic application".into(), Path::new("empty"))
-            .await
-            .unwrap();
-        assert_eq!(answer, "Revised résumé");
-        let lines: Vec<Value> = String::from_utf8(requests)
+        let models = protocol.list_models().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(models).unwrap(),
+            json!([{"id":"first","displayName":"First"},{"id":"second","displayName":"second"}])
+        );
+        let requests: Vec<Value> = String::from_utf8(requests)
             .unwrap()
             .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+            .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(
-            lines.last().unwrap()["params"]["input"][0]["text"],
-            "Synthetic application"
-        );
-        assert!(
-            lines[..lines.len() - 1]
-                .iter()
-                .all(|m| !m.to_string().contains("Synthetic application"))
-        );
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3]["method"], "model/list");
+        assert_eq!(requests[3]["params"]["modelProvider"], "openai");
+        assert_eq!(requests[3]["params"]["includeHidden"], false);
+        assert_eq!(requests[4]["method"], "model/list");
+        assert_eq!(requests[4]["params"]["cursor"], "next-page");
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_needs_a_chatgpt_account() {
+        let wire =
+            "{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"}}}\n";
+        let mut requests = Vec::new();
+        let mut protocol = Protocol {
+            input: &mut requests,
+            output: BufReader::new(wire.as_bytes()),
+        };
+        assert_eq!(protocol.list_models().await.err().as_deref(), Some(LOGIN));
+        assert!(!String::from_utf8(requests).unwrap().contains("model/list"));
     }
 
     #[tokio::test]

@@ -1,20 +1,34 @@
 //! Search of public LinkedIn Jobs pages.
 use crate::{
-    boards::{Listing, plain, response_bytes},
+    boards::{Listing, job_postings, plain, response_bytes},
     linkedin_searches,
+    store::intake::Metadata,
 };
 use dom_query::Document;
-use reqwest::{Client, Url, header::RETRY_AFTER, redirect, retry};
+use reqwest::{
+    Client, Url,
+    header::{LOCATION, RETRY_AFTER},
+    redirect, retry,
+};
 use serde::Serialize;
 use std::{
     collections::HashSet,
     time::{Duration, UNIX_EPOCH},
 };
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep_until},
+};
 
 const SEARCH: &str = "https://www.linkedin.com/jobs/search/";
 const MORE: &str = "/jobs-guest/jobs/api/seeMoreJobPostings/search";
+const GUEST_POSTING: &str = "/jobs-guest/jobs/api/jobPosting/";
 const MAX_PAGES: usize = 12;
+const MAX_REDIRECTS: usize = 3;
+pub(crate) const MAX_SCHEDULED_DETAILS: usize = 4;
+const REQUEST_SPACING: Duration = Duration::from_secs(60);
 const DEFAULT_COOLDOWN_SECS: i64 = 30 * 60;
+static NEXT_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
 const INPUT: &str = "Введите ключевые слова или ссылку на поиск LinkedIn Jobs с параметром keywords. / Enter keywords or a LinkedIn Jobs search URL containing keywords.";
 const FILTER: &str = "Фильтр ссылки не поддерживается. Упростите поиск LinkedIn или введите ключевые слова. / Unsupported search filter. Simplify the LinkedIn search or enter keywords.";
 const ACCESS: &str = "LinkedIn ограничил доступ к публичному поиску. Откройте поиск на LinkedIn или повторите позже. / LinkedIn restricted access to public search. Open the search on LinkedIn or try again later.";
@@ -22,7 +36,7 @@ const NETWORK: &str = "Не удалось загрузить публичный
 const FORMAT: &str = "Не удалось прочитать публичную выдачу LinkedIn. Откройте поиск на LinkedIn. / Could not read the public LinkedIn results. Open the search on LinkedIn.";
 const PARTIAL: &str = "Показаны полученные вакансии. Не удалось загрузить остальные результаты LinkedIn. / Showing the vacancies received so far. The remaining LinkedIn results could not be loaded.";
 const CONTINUE: &str = "Найдено больше вакансий, чем задано на одну проверку. Поиск продолжится при следующей проверке. / There are more vacancies than the per-check limit. The search will continue on the next check.";
-const DETAILS: &str = "Часть описаний LinkedIn загрузить не удалось. / Some LinkedIn descriptions could not be loaded.";
+const POSTING_UNAVAILABLE: &str = "Полное описание вакансии недоступно в публичной версии LinkedIn. Откройте вакансию, разверните описание и вставьте текст в CareerAssist. / The full description is unavailable on public LinkedIn. Open the posting, expand the description, and paste the text into CareerAssist.";
 
 fn linkedin_url(url: &Url) -> bool {
     url.domain().is_some_and(|name| {
@@ -94,6 +108,21 @@ fn job_id(url: &Url) -> Option<&str> {
     .then_some(id)
 }
 
+pub(crate) fn import_url(input: &str, limit: u32) -> Result<Url, &'static str> {
+    let input = input.trim();
+    if (1..=100).contains(&limit)
+        && input.len() <= 4096
+        && !input.chars().any(char::is_control)
+        && let Ok(mut url) = Url::parse(input)
+        && job_id(&url).is_some()
+    {
+        url.set_query(None);
+        url.set_fragment(None);
+        return Ok(url);
+    }
+    search_url(input, limit)
+}
+
 fn public_path(url: &Url) -> bool {
     let path = url.path().trim_end_matches('/');
     linkedin_url(url)
@@ -107,13 +136,7 @@ fn public_path(url: &Url) -> bool {
 fn client() -> Result<Client, String> {
     Client::builder()
         .no_proxy()
-        .redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() < 4 && public_path(attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
+        .redirect(redirect::Policy::none())
         .retry(retry::never())
         .user_agent(concat!("CareerAssist/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(5))
@@ -127,15 +150,50 @@ enum LoadError {
     Access,
     RateLimited(i64),
     Missing,
+    Gone,
     Network,
 }
 
-async fn load(client: Client, url: Url) -> Result<Vec<u8>, LoadError> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| LoadError::Network)?;
+async fn wait_for_request(next: &mut Option<Instant>) {
+    if let Some(due) = *next {
+        sleep_until(due).await;
+    }
+    *next = Some(Instant::now() + REQUEST_SPACING);
+}
+
+fn redirect_target(url: &Url, location: &str, original_job: Option<&str>) -> Option<Url> {
+    let target = url.join(location).ok()?;
+    (public_path(&target) && original_job.is_none_or(|id| job_id(&target) == Some(id)))
+        .then_some(target)
+}
+
+async fn load(client: Client, mut url: Url) -> Result<Vec<u8>, LoadError> {
+    let original_job = job_id(&url)
+        .or_else(|| url.path().strip_prefix(GUEST_POSTING))
+        .map(str::to_owned);
+    let mut next = NEXT_REQUEST.lock().await;
+    let mut remaining_redirects = MAX_REDIRECTS;
+    let response = loop {
+        wait_for_request(&mut next).await;
+        let response = client
+            .get(url.clone())
+            .send()
+            .await
+            .map_err(|_| LoadError::Network)?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break response;
+        }
+        if remaining_redirects == 0 {
+            return Err(LoadError::Access);
+        }
+        remaining_redirects -= 1;
+        url = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| redirect_target(&url, location, original_job.as_deref()))
+            .ok_or(LoadError::Access)?;
+    };
     match response.status().as_u16() {
         200..=299 => response_bytes(response)
             .await
@@ -148,7 +206,8 @@ async fn load(client: Client, url: Url) -> Result<Vec<u8>, LoadError> {
             linkedin_searches::now(),
         ))),
         300..=399 | 401 | 403 | 999 => Err(LoadError::Access),
-        404 | 410 => Err(LoadError::Missing),
+        404 => Err(LoadError::Missing),
+        410 => Err(LoadError::Gone),
         _ => Err(LoadError::Network),
     }
 }
@@ -166,13 +225,8 @@ fn retry_at(header: Option<&str>, now: i64) -> i64 {
         .max(now.saturating_add(60))
 }
 
-struct Card {
-    listing: Listing,
-    detail: Url,
-}
-
 struct SearchPage {
-    cards: Vec<Card>,
+    cards: Vec<Listing>,
     count: usize,
     has_more: bool,
 }
@@ -186,6 +240,8 @@ pub(crate) struct SearchResult {
     pub(crate) complete: bool,
     #[serde(skip)]
     pub(crate) retry_at: Option<i64>,
+    #[serde(skip)]
+    pub(crate) access_restricted: bool,
 }
 
 #[derive(Debug)]
@@ -204,38 +260,56 @@ fn search_page(url: &Url, bytes: &[u8], first: bool) -> Result<SearchPage, &'sta
     let html = std::str::from_utf8(bytes).map_err(|_| FORMAT)?;
     let doc = Document::from(html);
     let nodes = doc.select(".job-search-card");
-    let cards: Vec<_> = nodes
+    let count = nodes.length();
+    let mut cards: Vec<_> = nodes
         .iter()
         .filter_map(|node| {
             let href = node.select("a.base-card__full-link").attr("href")?;
-            let mut detail = url.join(&href).ok()?;
+            let detail = url.join(&href).ok()?;
             let id = job_id(&detail)?;
-            let canonical = format!("https://www.linkedin.com/jobs/view/{id}");
+            let canonical = canonical_posting(id);
             let title = node.select(".base-search-card__title").formatted_text();
             if title.trim().is_empty() {
                 return None;
             }
-            detail.set_query(None);
-            detail.set_fragment(None);
-            Some(Card {
-                listing: Listing {
-                    title: title.trim().into(),
-                    company: node
-                        .select(".base-search-card__subtitle")
+            Some(Listing {
+                title: title.trim().into(),
+                company: node
+                    .select(".base-search-card__subtitle")
+                    .formatted_text()
+                    .trim()
+                    .into(),
+                url: canonical,
+                description: plain(&node.select(".show-more-less-html__markup").html()),
+                skills: vec![],
+                metadata: metadata(
+                    node.select(".job-search-card__location")
                         .formatted_text()
-                        .trim()
-                        .into(),
-                    url: canonical,
-                    description: String::new(),
-                    skills: vec![],
-                    metadata: None,
-                },
-                detail,
+                        .trim(),
+                    None,
+                ),
             })
         })
         .collect();
 
-    let count = nodes.length();
+    if !cards.is_empty()
+        && html.contains("application/ld+json")
+        && let Some(postings) = job_postings(url, html, "", count)
+    {
+        for posting in postings {
+            let Ok(address) = Url::parse(&posting.url) else {
+                continue;
+            };
+            let Some(id) = job_id(&address) else { continue };
+            let canonical = canonical_posting(id);
+            if let Some(card) = cards
+                .iter_mut()
+                .find(|card| card.url == canonical && card.description.is_empty())
+            {
+                apply_details(card, posting);
+            }
+        }
+    }
     if cards.is_empty() {
         let no_results = doc.select(".no-results, .jobs-search__no-results").length() > 0
             || doc
@@ -256,13 +330,213 @@ fn search_page(url: &Url, bytes: &[u8], first: bool) -> Result<SearchPage, &'sta
     })
 }
 
-fn description(bytes: &[u8]) -> String {
-    let Ok(html) = std::str::from_utf8(bytes) else {
-        return String::new();
+fn canonical_posting(id: &str) -> String {
+    format!("https://www.linkedin.com/jobs/view/{id}")
+}
+
+pub(crate) fn is_canonical_posting(input: &str) -> bool {
+    let Ok(url) = Url::parse(input) else {
+        return false;
     };
+    job_id(&url).is_some_and(|id| canonical_posting(id) == input)
+}
+
+fn metadata(location: &str, employment: Option<&str>) -> Option<Metadata> {
+    let employment_type = employment.and_then(|value| match value {
+        "Full-time" => Some("fullTime"),
+        "Part-time" => Some("partTime"),
+        "Internship" => Some("internship"),
+        _ => None,
+    });
+    (!location.is_empty() || employment_type.is_some()).then(|| Metadata {
+        location: location.into(),
+        employment_type: employment_type.map(String::from),
+        ..Default::default()
+    })
+}
+
+fn read_posting(url: &Url, bytes: &[u8]) -> Option<Listing> {
+    let html = std::str::from_utf8(bytes).ok()?;
+    let id = job_id(url)?;
     let doc = Document::from(html);
-    let section = doc.select(".show-more-less-html__markup");
-    plain(section.html().as_ref())
+    let description = [
+        ".show-more-less-html__markup",
+        ".jobs-description-content__text",
+    ]
+    .into_iter()
+    .map(|selector| plain(&doc.select(selector).html()))
+    .find(|text| !text.is_empty())
+    .unwrap_or_default();
+    let structured = || {
+        job_postings(url, html, "", 2)?
+            .into_iter()
+            .find(|posting| Url::parse(&posting.url).ok().as_ref().and_then(job_id) == Some(id))
+    };
+    let title = doc
+        .select(".top-card-layout__title, .job-details-jobs-unified-top-card__job-title")
+        .formatted_text();
+    let company = doc
+        .select(".topcard__org-name-link, .job-details-jobs-unified-top-card__company-name")
+        .formatted_text();
+    let location = doc.select(".topcard__flavor--bullet").formatted_text();
+    let employment = doc
+        .select(".description__job-criteria-item")
+        .iter()
+        .find_map(|item| {
+            (item
+                .select(".description__job-criteria-subheader")
+                .formatted_text()
+                .trim()
+                == "Employment type")
+                .then(|| {
+                    item.select(".description__job-criteria-text")
+                        .formatted_text()
+                })
+        });
+    let mut posting = Listing {
+        title: title.trim().into(),
+        company: company.trim().into(),
+        description,
+        skills: vec![],
+        url: canonical_posting(id),
+        metadata: metadata(location.trim(), employment.as_deref().map(str::trim)),
+    };
+    if (posting.description.is_empty() || posting.title.is_empty() || posting.company.is_empty())
+        && let Some(data) = structured()
+    {
+        if posting.description.is_empty() {
+            posting.description = data.description;
+        }
+        if posting.title.is_empty() {
+            posting.title = data.title;
+        }
+        if posting.company.is_empty() {
+            posting.company = data.company;
+        }
+        posting.skills = data.skills;
+    }
+    (!posting.title.is_empty() || !posting.description.is_empty()).then_some(posting)
+}
+
+async fn load_posting(
+    url: &Url,
+    require_title: bool,
+    fetch: &mut impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
+) -> Result<Option<Listing>, LoadError> {
+    let primary = match fetch(url.clone()).await {
+        Ok(bytes) => read_posting(url, &bytes),
+        Err(LoadError::Missing) => None,
+        Err(error) => return Err(error),
+    };
+    let complete = |posting: &Listing| {
+        !posting.description.is_empty() && (!require_title || !posting.title.is_empty())
+    };
+    if primary.as_ref().is_some_and(complete) {
+        return Ok(primary);
+    }
+    let mut guest = Url::parse(SEARCH).expect("valid LinkedIn host");
+    let id = job_id(url).expect("validated LinkedIn job URL");
+    guest.set_path(&format!("{GUEST_POSTING}{id}"));
+    let bytes = fetch(guest).await?;
+    let secondary = read_posting(url, &bytes);
+    let combined = match (primary, secondary) {
+        (Some(mut posting), Some(other)) => {
+            if posting.title.is_empty() {
+                posting.title = other.title;
+            }
+            if posting.company.is_empty() {
+                posting.company = other.company;
+            }
+            if posting.description.is_empty() {
+                posting.description = other.description;
+                posting.skills = other.skills;
+            }
+            posting.metadata = posting.metadata.or(other.metadata);
+            Some(posting)
+        }
+        (primary, secondary) => primary.or(secondary),
+    };
+    Ok(combined.filter(complete))
+}
+
+fn apply_details(card: &mut Listing, posting: Listing) {
+    card.description = posting.description;
+    card.skills = posting.skills;
+    if let Some(mut details) = posting.metadata {
+        if details.location.is_empty()
+            && let Some(previous) = &card.metadata
+        {
+            details.location.clone_from(&previous.location);
+        }
+        card.metadata = Some(details);
+    }
+}
+
+pub(crate) async fn enrich_scheduled(
+    rows: &mut [Listing],
+    pending: Vec<Listing>,
+    limit: usize,
+) -> (Vec<Listing>, Option<i64>) {
+    let Ok(client) = client() else {
+        return (Vec::new(), None);
+    };
+    let fetch = move |url| load(client.clone(), url);
+    enrich(rows, pending, limit, fetch).await
+}
+
+async fn enrich(
+    rows: &mut [Listing],
+    mut pending: Vec<Listing>,
+    limit: usize,
+    mut fetch: impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
+) -> (Vec<Listing>, Option<i64>) {
+    let mut attempted = 0;
+    let mut retry_at = None;
+    let mut rechecked = Vec::new();
+    pending.retain(|old| !rows.iter().any(|row| row.url == old.url));
+    let reserve_for_new = limit / 2;
+    let older_first = pending.len().min(limit - reserve_for_new);
+    let (older, remaining) = pending.split_at_mut(older_first);
+    let candidates = older
+        .iter_mut()
+        .map(|row| (row, true))
+        .chain(
+            rows.iter_mut()
+                .filter(|row| row.description.is_empty())
+                .map(|row| (row, false)),
+        )
+        .chain(remaining.iter_mut().map(|row| (row, true)));
+    for (card, from_queue) in candidates {
+        if attempted == limit {
+            break;
+        }
+        let Ok(url) = Url::parse(&card.url) else {
+            continue;
+        };
+        if !is_canonical_posting(&card.url) {
+            continue;
+        }
+        let stop = match load_posting(&url, false, &mut fetch).await {
+            Ok(Some(posting)) => {
+                apply_details(card, posting);
+                false
+            }
+            Ok(None) | Err(LoadError::Missing | LoadError::Gone | LoadError::Network) => false,
+            Err(LoadError::RateLimited(until)) => {
+                retry_at = Some(until);
+                true
+            }
+            Err(LoadError::Access) => true,
+        };
+        if from_queue {
+            rechecked.push(card.clone());
+        }
+        attempted += 1;
+        if stop {
+            break;
+        }
+    }
+    (rechecked, retry_at)
 }
 
 async fn collect(
@@ -280,7 +554,7 @@ async fn collect(
     let mut complete = true;
     let mut more_next = false;
     let mut cooldown = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut access_restricted = false;
     for page in 0..MAX_PAGES {
         let mut url = search.clone();
         if page != 0 {
@@ -288,20 +562,21 @@ async fn collect(
             url.query_pairs_mut()
                 .append_pair("start", &offset.to_string());
         }
-        let response = tokio::time::timeout_at(deadline, fetch(url.clone()))
-            .await
-            .unwrap_or(Err(LoadError::Network));
-        let results = match response {
+        let results = match fetch(url.clone()).await {
             Ok(bytes) => search_page(&url, &bytes, page == 0),
-            Err(LoadError::Missing) if page != 0 => break,
+            Err(LoadError::Missing | LoadError::Gone) if page != 0 => break,
             Err(LoadError::RateLimited(until)) if items.is_empty() => {
                 return Err(SearchError::RateLimited(until));
             }
             Err(LoadError::RateLimited(until)) => {
                 cooldown = Some(until);
+                access_restricted = true;
                 Err(ACCESS)
             }
-            Err(LoadError::Access) => Err(ACCESS),
+            Err(LoadError::Access) => {
+                access_restricted = true;
+                Err(ACCESS)
+            }
             Err(_) => Err(NETWORK),
         };
         let results = match results {
@@ -317,10 +592,10 @@ async fn collect(
         let at_checkpoint = results
             .cards
             .iter()
-            .any(|card| checkpoint.contains(&card.listing.url));
+            .any(|card| checkpoint.contains(&card.url));
         let mut overflow = false;
         for card in results.cards {
-            let url = &card.listing.url;
+            let url = &card.url;
             if !seen.insert(url.clone()) || checkpoint.contains(url) || staged.contains(url) {
                 continue;
             }
@@ -352,34 +627,15 @@ async fn collect(
         }
         offset += results.count;
     }
-    if message.is_none() {
-        // Descriptions are optional when a posting expires or LinkedIn limits public access.
-        let loaded = tokio::time::timeout(Duration::from_secs(20), async {
-            for card in &mut items {
-                match fetch(card.detail.clone()).await {
-                    Ok(bytes) => card.listing.description = description(&bytes),
-                    Err(LoadError::Missing) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Ok(())
-        })
-        .await;
-        if let Ok(Err(LoadError::RateLimited(until))) = &loaded {
-            cooldown = Some(*until);
-        }
-        if !matches!(loaded, Ok(Ok(()))) {
-            message = Some(DETAILS.to_owned());
-        }
-    }
     if more_next && message.is_none() {
         message = Some(CONTINUE.to_owned());
     }
     Ok(SearchResult {
-        rows: items.into_iter().map(|card| card.listing).collect(),
+        rows: items,
         message,
         complete,
         retry_at: cooldown,
+        access_restricted,
     })
 }
 
@@ -390,10 +646,29 @@ pub(crate) async fn search(
     staged: &HashSet<String>,
 ) -> Result<SearchResult, SearchError> {
     let client = client().map_err(|_| SearchError::Failure(NETWORK))?;
-    collect(url, limit as usize, checkpoint, staged, move |url| {
-        load(client.clone(), url)
-    })
-    .await
+    let mut fetch = move |url| load(client.clone(), url);
+    if job_id(&url).is_some() {
+        return single_posting(url, &mut fetch).await;
+    }
+    collect(url, limit as usize, checkpoint, staged, fetch).await
+}
+
+async fn single_posting(
+    url: Url,
+    fetch: &mut impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
+) -> Result<SearchResult, SearchError> {
+    match load_posting(&url, true, fetch).await {
+        Ok(Some(posting)) => Ok(SearchResult {
+            rows: vec![posting],
+            message: None,
+            complete: true,
+            retry_at: None,
+            access_restricted: false,
+        }),
+        Err(LoadError::RateLimited(until)) => Err(SearchError::RateLimited(until)),
+        Err(LoadError::Network) => Err(NETWORK.into()),
+        _ => Err(POSTING_UNAVAILABLE.into()),
+    }
 }
 
 #[cfg(test)]
@@ -439,28 +714,173 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn redirects_are_limited_to_public_linkedin_pages_and_the_original_job() {
+        let url = Url::parse("https://www.linkedin.com/jobs/view/123").unwrap();
+        assert_eq!(
+            redirect_target(
+                &url,
+                "https://de.linkedin.com/jobs/view/engineer-123",
+                Some("123")
+            )
+            .unwrap()
+            .path(),
+            "/jobs/view/engineer-123"
+        );
+        for location in [
+            "/jobs/view/456",
+            "/authwall",
+            "https://example.org/jobs/view/123",
+        ] {
+            assert!(redirect_target(&url, location, Some("123")).is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_wait_preserves_the_next_request_time() {
+        let mut next = None;
+        wait_for_request(&mut next).await;
+        let expected = next;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wait_for_request(&mut next))
+                .await
+                .is_err()
+        );
+        assert_eq!(next, expected);
+    }
+
     #[tokio::test]
-    async fn paginates_deduplicates_enriches_and_obeys_the_limit() {
+    async fn imports_the_full_collapsed_description_from_a_public_posting() {
+        let url = import_url(
+            "https://www.linkedin.com/jobs/view/software-developer-123/?trackingId=example#fragment",
+            20,
+        )
+        .unwrap();
+        let result = single_posting(url.clone(), &mut async |request| {
+            assert_eq!(request, url);
+            assert!(request.query().is_none() && request.fragment().is_none());
+            Ok(br#"
+              <h1 class="top-card-layout__title">Software developer</h1>
+              <a class="topcard__org-name-link">Example</a>
+              <span class="topcard__flavor--bullet">Montclair, NJ</span>
+              <section>
+                <div class="show-more-less-html__markup show-more-less-html__markup--clamp-after-5">
+                  <p>Build web services.</p>
+                  <strong>Required qualifications</strong>
+                  <ul><li>PHP &amp; JavaScript</li><li>Experience with MySQL</li></ul>
+                </div>
+                <button aria-expanded="false">Show more</button>
+              </section>
+              <li class="description__job-criteria-item">
+                <h3 class="description__job-criteria-subheader">Employment type</h3>
+                <span class="description__job-criteria-text">Full-time</span>
+              </li>
+            "#
+            .to_vec())
+        })
+        .await
+        .unwrap();
+        let posting = &result.rows[0];
+        assert_eq!(posting.url, "https://www.linkedin.com/jobs/view/123");
+        assert_eq!(posting.title, "Software developer");
+        assert_eq!(posting.company, "Example");
+        assert!(posting.description.contains("Required qualifications"));
+        assert!(posting.description.contains("PHP & JavaScript"));
+        assert!(posting.description.contains("Experience with MySQL"));
+        assert!(!posting.description.contains("Show more"));
+        let metadata = posting.metadata.as_ref().unwrap();
+        assert_eq!(metadata.location, "Montclair, NJ");
+        assert_eq!(metadata.employment_type.as_deref(), Some("fullTime"));
+    }
+
+    #[tokio::test]
+    async fn can_use_structured_data_or_public_fragment_without_retrying_rate_limits() {
+        let url = import_url("https://www.linkedin.com/jobs/view/123", 1).unwrap();
+        let mut calls = Vec::new();
+        let result = single_posting(url.clone(), &mut async |request: Url| {
+            calls.push(request.path().to_owned());
+            Ok(if request.path() == "/jobs/view/123" {
+                return Err(LoadError::Missing);
+            } else {
+                br#"<script type="application/ld+json">
+                {"@type":"JobPosting","title":"Software developer",
+                 "description":"<p>Design software.</p><p>Maintain it.</p>",
+                 "hiringOrganization":{"name":"Example"}}</script>"#
+                    .to_vec()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            calls,
+            ["/jobs/view/123", "/jobs-guest/jobs/api/jobPosting/123"]
+        );
+        assert!(result.rows[0].description.contains("Maintain it."));
+        assert_eq!(result.rows[0].company, "Example");
+        let mut calls = 0;
+        let result = single_posting(url, &mut async |_| {
+            calls += 1;
+            Err(LoadError::RateLimited(1900))
+        })
+        .await;
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(SearchError::RateLimited(1900))));
+    }
+
+    #[tokio::test]
+    async fn combines_posting_fields_from_a_page_and_its_public_fragment() {
+        let url = import_url("https://www.linkedin.com/jobs/view/123", 1).unwrap();
+        let result = single_posting(url, &mut async |request: Url| {
+            Ok(if request.path() == "/jobs/view/123" {
+                b"<main><div class='jobs-description-content__text'>Build tools.</div></main>"
+                    .to_vec()
+            } else {
+                b"<h1 class='top-card-layout__title'>Rust Engineer</h1>".to_vec()
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.rows[0].title, "Rust Engineer");
+        assert_eq!(result.rows[0].description, "Build tools.");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paginates_and_deduplicates_without_requesting_posting_pages() {
         let mut requests = vec![];
-        let result = collect(search_url("Rust", 3).unwrap(), 3, &HashSet::new(), &HashSet::new(), async |url| {
-            requests.push(url.to_string());
-            Ok(match url.path() {
-                "/jobs/search/" => format!(
-                    "{}{}<button class='infinite-scroller__show-more-button'></button>",
-                    card(123, "Rust Engineer"), card(456, "Software Developer")
-                ),
-                MORE => match url.query() {
-                    Some("keywords=Rust&start=2") => card(456, "Duplicate"),
-                    Some("keywords=Rust&start=3") => format!("{}{}", card(789, "C &amp; Rust"), card(999, "Over the limit")),
-                    _ => panic!("unexpected search offset {url}"),
-                },
-                "/jobs/view/456" => return Err(LoadError::Missing),
-                "/jobs/view/123" | "/jobs/view/789" =>
-                    "<div class='show-more-less-html__markup'><p>Build tools.</p><script>ignore()</script></div>".into(),
-                _ => panic!("unexpected public request {url}"),
-            }.into_bytes())
-        }).await.unwrap();
-        assert_eq!(requests.len(), 6);
+        let mut next = None;
+        let started = Instant::now();
+        let result = collect(
+            search_url("Rust", 3).unwrap(),
+            3,
+            &HashSet::new(),
+            &HashSet::new(),
+            async |url| {
+                wait_for_request(&mut next).await;
+                requests.push(url.to_string());
+                Ok(match url.path() {
+                    "/jobs/search/" => format!(
+                        "{}{}<button class='infinite-scroller__show-more-button'></button>",
+                        card(123, "Rust Engineer"),
+                        card(456, "Software Developer")
+                    ),
+                    MORE => match url.query() {
+                        Some("keywords=Rust&start=2") => card(456, "Duplicate"),
+                        Some("keywords=Rust&start=3") => format!(
+                            "{}{}",
+                            card(789, "C &amp; Rust"),
+                            card(999, "Over the limit")
+                        ),
+                        _ => panic!("unexpected search offset {url}"),
+                    },
+                    _ => panic!("unexpected public request {url}"),
+                }
+                .into_bytes())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!((Duration::from_secs(120)..Duration::from_secs(121)).contains(&started.elapsed()));
         assert_eq!(result.message, None);
         let jobs = result.rows;
         assert_eq!(
@@ -471,8 +891,7 @@ mod tests {
         );
         assert_eq!(jobs[0].company, "Example Company");
         assert_eq!(jobs[0].url, "https://www.linkedin.com/jobs/view/123");
-        assert_eq!(jobs[0].description, "Build tools.");
-        assert!(jobs[1].description.is_empty());
+        assert!(jobs.iter().all(|job| job.description.is_empty()));
     }
 
     #[tokio::test]
@@ -547,6 +966,92 @@ mod tests {
             .rows
             .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn keeps_an_embedded_description_when_the_next_page_is_rate_limited() {
+        let result = collect(
+            search_url("Rust", 4).unwrap(),
+            4,
+            &HashSet::new(),
+            &HashSet::new(),
+            async |url| match url.path() {
+                "/jobs/search/" => Ok(format!(r#"{}{}
+                    <script type="application/ld+json">[
+                      {{"@type":"JobPosting","url":"/jobs/view/999","title":"Unrelated","description":"Other job"}},
+                      {{"@type":"JobPosting","url":"/jobs/view/123","title":"Rust Engineer","description":"<p>Build tools.</p>"}}
+                    ]</script>
+                    <button class='infinite-scroller__show-more-button'></button>"#,
+                    card(123, "Rust Engineer"), card(456, "Other role")
+                ).into_bytes()),
+                MORE => Err(LoadError::RateLimited(1900)),
+                _ => panic!("unexpected public request {url}"),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.message.as_deref(), Some(PARTIAL));
+        assert_eq!(result.retry_at, Some(1900));
+        assert_eq!(result.rows[0].description, "Build tools.");
+        assert!(result.rows[1].description.is_empty());
+    }
+
+    #[test]
+    fn the_guest_search_item_list_describes_locations() {
+        let html = format!(
+            r#"{}
+            <script type="application/ld+json">
+            {{"@type":"ItemList","itemListElement":[
+              {{"@type":"ListItem","position":1,"url":"/jobs/view/123","name":"Engineer",
+               "disambiguatingDescription":"Example Company","description":"Berlin"}}
+            ]}}
+            </script>
+            <div class="details-pane__content"></div>"#,
+            card(123, "Engineer")
+        );
+        let url = search_url("Rust", 20).unwrap();
+        let page = search_page(&url, html.as_bytes(), true).unwrap();
+        assert_eq!(page.cards.len(), 1);
+        assert!(page.cards[0].description.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduled_details_reserve_capacity_for_new_cards_and_stop_on_429() {
+        let rows_from = |ids: &[u32]| {
+            let html: String = ids.iter().map(|&id| card(id, "Engineer")).collect();
+            search_page(&search_url("Rust", 10).unwrap(), html.as_bytes(), true)
+                .unwrap()
+                .cards
+        };
+        let mut rows = rows_from(&[1, 2, 3, 4]);
+        let pending = rows_from(&[20, 21, 22, 23]);
+        let mut calls = Vec::new();
+        let mut next = None;
+        let started = Instant::now();
+        let (rechecked, until) = enrich(&mut rows, pending, MAX_SCHEDULED_DETAILS, async |url| {
+            wait_for_request(&mut next).await;
+            let id = job_id(&url)
+                .expect("canonical posting")
+                .parse::<u32>()
+                .unwrap();
+            calls.push(id);
+            match id {
+                20 | 1 => {
+                    Ok(b"<div class='show-more-less-html__markup'>Build tools.</div>".to_vec())
+                }
+                21 => Err(LoadError::Gone),
+                2 => Err(LoadError::RateLimited(1900)),
+                _ => panic!("unexpected detail request {id}"),
+            }
+        })
+        .await;
+        assert_eq!(calls, [20, 21, 1, 2]);
+        assert!((Duration::from_secs(180)..Duration::from_secs(181)).contains(&started.elapsed()));
+        assert_eq!(until, Some(1900));
+        assert_eq!(rechecked[0].description, "Build tools.");
+        assert!(rechecked[1].description.is_empty());
+        assert_eq!(rows[0].description, "Build tools.");
+        assert!(rows[1].description.is_empty());
     }
 
     #[test]

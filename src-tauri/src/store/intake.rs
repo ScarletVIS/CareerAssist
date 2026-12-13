@@ -1,5 +1,5 @@
 use super::fit::{self, Requirements};
-use super::{Job, Result, catalog::Imported, write_job};
+use super::{Job, Result, write_job};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -433,6 +433,15 @@ pub(crate) struct Review<'a> {
     pub requirements: Option<&'a Requirements>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Imported {
+    pub id: i64,
+    pub existing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub description_updated: bool,
+}
+
 #[cfg(test)]
 pub(crate) fn save(conn: &mut Connection, draft: &Draft) -> Result<Imported> {
     save_review(conn, draft, Review::default())
@@ -464,12 +473,49 @@ pub(super) fn save_review_in_transaction(
         return Err("Нет исходного объявления. / Missing source posting.".into());
     }
     if let Some(id) = find_duplicate_normalized(tx, identity, &normalized)? {
+        let mut description_updated = false;
+        if identity.url == normalized.url
+            && !normalized.description.is_empty()
+            && crate::linkedin::is_canonical_posting(&identity.url)
+        {
+            let description = if identity.description.is_empty() {
+                &normalized.description
+            } else {
+                &identity.description
+            };
+            let reviewed_description =
+                (description != &normalized.description).then_some(normalized.description.as_str());
+            description_updated = tx.execute(
+                "UPDATE vacancy_intake SET description=?3, reviewed_description=?4, analysis=?5
+                 WHERE vacancy_id=?1 AND url=?2 AND description='' AND COALESCE(reviewed_description,'')=''",
+                params![
+                    id,
+                    identity.url,
+                    description,
+                    reviewed_description,
+                    normalized_analysis(review.analysis)?
+                ],
+            )? != 0;
+            if description_updated {
+                insert_dedup_keys(
+                    tx,
+                    id,
+                    [&identity.url, &normalized.url],
+                    [description, &normalized.description],
+                    &[],
+                )?;
+            }
+        }
         remember_duplicate_link(tx, id, identity)?;
         if identity != &normalized {
             remember_duplicate_link(tx, id, &normalized)?;
         }
         super::telegram_channels::resolve_import(tx, identity, &normalized)?;
-        return Ok(Imported { id, existing: true });
+        return Ok(Imported {
+            id,
+            existing: true,
+            description_updated,
+        });
     }
     let job = Job {
         id: None,
@@ -500,6 +546,7 @@ pub(super) fn save_review_in_transaction(
     Ok(Imported {
         id,
         existing: false,
+        description_updated: false,
     })
 }
 

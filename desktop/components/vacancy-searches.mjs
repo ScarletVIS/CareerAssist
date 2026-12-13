@@ -42,22 +42,6 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
   limit.min = "1";
   limit.max = "100";
   limit.required = true;
-  let contact, token, clearToken;
-  if (provider === "hh") {
-    contact = field(fields, tr("Почта разработчика для расписания hh.ru", "hh.ru developer email for this schedule"), "email");
-    contact.required = true;
-    token = field(fields, tr("Токен для расписания hh.ru", "hh.ru token for this schedule"), "password");
-    token.autocomplete = "off";
-    const clearTokenLabel = node("label", null, "intake-choice");
-    clearToken = node("input");
-    clearToken.type = "checkbox";
-    clearToken.onchange = () => { token.disabled = clearToken.checked; };
-    clearTokenLabel.append(clearToken, node("span", tr("Удалить токен текущего сеанса", "Remove the current session token")));
-    form.append(fields, node("small", tr("Почта сохраняется с поиском. Токен из этой формы действует до закрытия CareerAssist.",
-      "The search stores the email. A token entered here lasts until CareerAssist closes.")), clearTokenLabel);
-  } else {
-    form.append(fields);
-  }
   const enabledLabel = node("label", null, "intake-choice");
   const enabled = node("input");
   enabled.type = "checkbox";
@@ -67,7 +51,7 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
   save.type = "submit";
   actions.append(save);
   const cancel = button(actions, tr("Отмена", "Cancel"), () => edit());
-  form.append(enabledLabel, actions);
+  form.append(fields, enabledLabel, actions);
   const status = node("p");
   status.setAttribute("role", "status");
   const listActions = node("div", null, "actions");
@@ -94,13 +78,6 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
     interval.value = search?.intervalMinutes ?? 60;
     limit.value = search?.limit ?? (defaults.limit || 20);
     enabled.checked = search?.enabled ?? true;
-    if (contact) {
-      contact.value = search?.contact ?? defaults.contact;
-      token.value = search ? "" : defaults.token;
-      token.disabled = false;
-      clearToken.checked = false;
-      clearToken.parentElement.hidden = !search;
-    }
     save.textContent = search ? tr("Сохранить настройки", "Save search settings") : tr("Добавить поиск", "Add saved search");
     cancel.hidden = !search;
     status.textContent = "";
@@ -179,8 +156,7 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
       if (linkedIn) {
         await invoke("save_linkedin_search", settings);
       } else {
-        await invoke("save_vacancy_search", {...settings, provider, contact: contact?.value ?? null,
-          token: clearToken?.checked ? "" : (token?.value.trim() || null)});
+        await invoke("save_vacancy_search", {...settings, provider});
       }
       if (!isCurrent()) return;
       edit();

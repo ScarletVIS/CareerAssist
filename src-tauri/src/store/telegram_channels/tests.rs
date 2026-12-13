@@ -20,6 +20,35 @@ fn open() -> Connection {
 }
 
 #[test]
+fn scheduled_channel_retry_leaves_a_post_pending_and_yields_to_untried_posts() {
+    let mut conn = open();
+    save(&conn, "@engineering_jobs", 5, "", true).unwrap();
+    let check = begin(&conn, "engineering_jobs", 1_000, true)
+        .unwrap()
+        .unwrap();
+    let first = listing("engineering_jobs", 11, "Build infrastructure in Rust.");
+    let second = listing("engineering_jobs", 12, "Design media software with C++.");
+    complete(
+        &mut conn,
+        &check,
+        1_000,
+        Ok(&[second.clone(), first.clone()]),
+    )
+    .unwrap();
+    assert_eq!(
+        pending_for_source(&conn, &check, 1).unwrap(),
+        std::slice::from_ref(&first)
+    );
+
+    mark_schedule_attempt(&conn, &check, &first.url, 1_001).unwrap();
+    assert_eq!(
+        pending_for_source(&conn, &check, 1).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert!(is_pending(&conn, &check, &first.url).unwrap());
+}
+
+#[test]
 fn channels_reopen_with_their_filter_status_and_pending_items() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("channels.sqlite3");
@@ -148,7 +177,7 @@ fn pause_error_and_stale_checks_do_not_lose_data_or_submit_old_results() {
     assert!(complete(&mut conn, &paused, 52, Ok(std::slice::from_ref(&entry))).is_err());
     let current = begin(&conn, channel, 53, false).unwrap().unwrap();
     let before = snapshot(&conn).unwrap();
-    validate(&before).unwrap();
+    validate(&before, true).unwrap();
     let tx = conn.transaction().unwrap();
     restore(&tx, &before).unwrap();
     tx.commit().unwrap();

@@ -4,11 +4,14 @@ pub(crate) mod chat;
 pub(crate) mod cv_import;
 pub(crate) mod documents;
 pub(crate) mod experience;
+pub(crate) mod experience_chat;
+pub(crate) mod experience_context;
 pub(crate) mod fit;
 pub(crate) mod import;
 pub(crate) mod intake;
 pub(crate) mod linkedin_searches;
 mod report;
+pub(crate) mod scheduled_sources;
 mod skills;
 pub(crate) mod telegram_channels;
 #[cfg(test)]
@@ -28,6 +31,12 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
+const SCHEMA_VERSION: i64 = 16;
+const SCHEDULE_POST_TABLES: [&str; 3] = [
+    "linkedin_search_post",
+    "vacancy_search_post",
+    "telegram_channel_post",
+];
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -42,7 +51,7 @@ pub fn open(path: &Path) -> Result<Connection> {
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if !(0..=12).contains(&version) {
+    if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
@@ -89,14 +98,72 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 12 {
         tx.execute_batch(include_str!("schema-v12.sql"))?;
     }
+    if version < 13 {
+        tx.execute_batch(include_str!("schema-v13.sql"))?;
+    }
+    if version < 14 {
+        tx.execute_batch(include_str!("schema-v14.sql"))?;
+    }
+    if version < 15 {
+        // Early builds of v14 created the queues without recording retry timestamps.
+        for table in SCHEDULE_POST_TABLES {
+            let has_attempts: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='attempted_at')",
+                [table],
+                |row| row.get(0),
+            )?;
+            if !has_attempts {
+                tx.execute(
+                    &format!("ALTER TABLE {table} ADD COLUMN attempted_at INTEGER"),
+                    [],
+                )?;
+            }
+        }
+        tx.execute_batch(include_str!("schema-v15.sql"))?;
+    }
+    if version < 16 {
+        tx.execute_batch(include_str!("schema-v16.sql"))?;
+    }
     tx.commit()?;
     Ok(())
 }
 
 #[cfg(test)]
+fn drop_v16_tables(conn: &Connection) {
+    conn.execute_batch("DROP TABLE experience_chat").unwrap();
+}
+
+#[cfg(test)]
+fn drop_v15_columns(conn: &Connection) {
+    drop_v16_tables(conn);
+    for table in ["linkedin_search", "vacancy_search", "telegram_channel"] {
+        conn.execute(&format!("ALTER TABLE {table} DROP COLUMN last_found"), [])
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+fn drop_v14_columns(conn: &Connection) {
+    drop_v15_columns(conn);
+    for table in ["linkedin_search", "vacancy_search", "telegram_channel"] {
+        for column in ["name", "stopped", "last_run", "last_added"] {
+            conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                .unwrap();
+        }
+    }
+    conn.execute("ALTER TABLE telegram_channel DROP COLUMN result_limit", [])
+        .unwrap();
+    for table in SCHEDULE_POST_TABLES {
+        conn.execute(&format!("ALTER TABLE {table} DROP COLUMN attempted_at"), [])
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 fn drop_v12_tables(conn: &Connection) {
+    drop_v14_columns(conn);
     conn.execute_batch(
-        "DROP TABLE vacancy_search_post; DROP TABLE vacancy_search; DROP TABLE vacancy_source_cooldown;",
+        "DROP TABLE vacancy_id_floor; DROP TABLE vacancy_search_post; DROP TABLE vacancy_search; DROP TABLE vacancy_source_cooldown;",
     )
     .unwrap();
 }
@@ -163,6 +230,22 @@ pub fn save_job_with_details(
     Ok(id)
 }
 
+pub fn delete_job(conn: &mut Connection, id: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM document_version WHERE vacancy_id=?1", [id])?;
+    tx.execute("DELETE FROM application WHERE vacancy_id=?1", [id])?;
+    tx.execute("DELETE FROM vacancy_skill WHERE vacancy_id=?1", [id])?;
+    if tx.execute("DELETE FROM vacancy WHERE id=?1", [id])? == 0 {
+        return Err("Вакансия не найдена. / Vacancy not found.".into());
+    }
+    tx.execute(
+        "UPDATE vacancy_id_floor SET last_deleted_id=MAX(last_deleted_id, ?1) WHERE singleton=1",
+        [id],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn write_job(tx: &rusqlite::Transaction, job: &Job, allow_unknown_skills: bool) -> Result<i64> {
     let title = job.title.trim();
     if job.skills.is_empty() && !allow_unknown_skills {
@@ -181,11 +264,13 @@ fn write_job(tx: &rusqlite::Transaction, job: &Job, allow_unknown_skills: bool) 
         }
         id
     } else {
-        tx.execute(
-            "INSERT INTO vacancy(title,company) VALUES (?1,?2)",
+        tx.query_row(
+            "INSERT INTO vacancy(id,title,company)
+             SELECT MAX(COALESCE((SELECT MAX(id) FROM vacancy), 0), last_deleted_id)+1, ?1, ?2
+             FROM vacancy_id_floor WHERE singleton=1 RETURNING id",
             params![title, job.company.trim()],
-        )?;
-        tx.last_insert_rowid()
+            |row| row.get(0),
+        )?
     };
     Owner::Vacancy.replace_skills(tx, id, &job.skills)?;
     Ok(id)

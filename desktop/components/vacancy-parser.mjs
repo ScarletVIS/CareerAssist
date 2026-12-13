@@ -90,7 +90,7 @@ function csvVacancies(text) {
   });
 }
 
-function textVacancy(block, index) {
+function textVacancy(block, index, source) {
   const lines = block.split(/\r\n|[\r\n]/u).map(line => line.trim());
   const titleLine = lines.find(line => /^(?:title|должность|вакансия|название)\s*:/iu.test(line)) ?? lines[0];
   const title = titleLine.replace(/^(?:title|должность|вакансия|название)\s*:\s*/iu, "").replace(/^#{1,6}\s+/u, "");
@@ -100,10 +100,10 @@ function textVacancy(block, index) {
   const url = urlLine ? urlLine.slice(urlLine.indexOf(":") + 1) : lines.find(line => /^https?:\/\/\S+$/iu.test(line));
   return {title, company: company ? company.slice(company.indexOf(":") + 1).trim() : "",
     skills: skills(skillLines.map(line => line.slice(line.indexOf(":") + 1)).join("\n")),
-    description: block, url: sourceUrl(url ?? "", index + 1)};
+    description: block, url: source ?? sourceUrl(url ?? "", index + 1)};
 }
 
-export function parseVacancies(text) {
+export function parseVacancies(text, {source} = {}) {
   if (typeof text !== "string") fail("Вставьте текст вакансии.", "Paste vacancy text.");
   if (text.length > maxBytes || new TextEncoder().encode(text).length > maxBytes) {
     fail("Размер вставки превышает 1 МиБ.", "The pasted text exceeds 1 MiB.");
@@ -111,6 +111,7 @@ export function parseVacancies(text) {
   // Trim around records only after parsing CSV to retain the original description.
   const input = text.trimStart();
   if (!input) fail("Вставьте текст вакансии.", "Paste vacancy text.");
+  if (source) return [textVacancy(input.trimEnd(), 0, sourceUrl(source, 1))];
   const firstLine = input.split(/[\r\n]/u, 1)[0];
   const keys = firstLine.split(",").map(key => key.trim().replace(/^"(.*)"$/u, "$1").toLowerCase());
   if (keys.length > 1 && (keys.includes("title") || keys.filter(key => csvFields.has(key)).length >= 2)) {
@@ -129,5 +130,5 @@ export function parseVacancies(text) {
   const blocks = input.split(/^[\t ]*---[\t ]*$/mu).map(block => block.trim()).filter(Boolean);
   if (!blocks.length) fail("Вставьте текст вакансии.", "Paste vacancy text.");
   checkCount(blocks.length);
-  return blocks.map(textVacancy);
+  return blocks.map((block, index) => textVacancy(block, index));
 }

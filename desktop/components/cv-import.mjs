@@ -155,20 +155,25 @@ function field(parent, key, value, tr, links = [], compact = false) {
   return {name, input, read};
 }
 
-function record(parent, item, keys, title, required, tr, {links = {}, expanded = false, projectSelected} = {}) {
+function record(parent, item, keys, title, required, tr, {links = {}, expanded = false, projectSelected, existing} = {}) {
   const container = node("article", null, "cv-import-record");
   const {control, checkbox} = choice(title);
+  container.append(control);
+  parent.append(container);
+  if (existing) {
+    control.append(node("small", tr("Уже есть в опыте", "Already in experience"), "cv-import-existing"));
+    return {checkbox, read: () => checkbox.checked ? {...item} : null};
+  }
   const details = node("details");
   details.open = expanded;
-  details.append(node("summary", tr("Просмотреть и исправить", "Review and edit")));
+  details.append(node("summary", tr("Просмотреть и исправить", "Review and edit"), "cv-import-disclosure"));
   const inputs = keys.map(key => field(details, key, item[key === "languageLevel" ? "level" : key], tr, links[key]));
   for (const binding of inputs) binding.input.required = required.includes(binding.name);
   const project = inputs.find(({name}) => name === "projectKey")?.input;
   const workplace = inputs.find(({name}) => name === "workplaceKey")?.input;
   const syncLink = project && workplace ? () => { workplace.disabled = projectSelected(project.value); } : undefined;
   if (syncLink) project.onchange = syncLink;
-  container.append(control, details);
-  parent.append(container);
+  container.append(details);
   return {
     checkbox, syncLink, read() {
       if (!checkbox.checked) return null;
@@ -189,10 +194,11 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
   };
 }
 
-export function buildImportReview(parent, draft, tr, onSelectionChange, expandSingle = false) {
+export function buildImportReview(parent, draft, tr, onSelectionChange, expandSingle = false, matches = null) {
   const profile = draft.profile ?? {};
   const settings = Object.keys(profile).some(key => Array.isArray(profile[key]) ? profile[key].length : profile[key] != null && profile[key] !== "");
   const links = {workplaceKey:draft.workplaces ?? [], projectKey:draft.projects ?? []};
+  const isExisting = (kind, key) => Object.hasOwn(matches?.[kind] ?? {}, key);
   const checks = [];
   const linkedRecords = [];
   const projects = new Map();
@@ -240,6 +246,7 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
     const records = items.map(item => {
       const entry = bind(record(section, item, keys, recordName(item), required, tr, {
         links, expanded:expand, projectSelected: key => Boolean(projects.get(key)?.checked),
+        existing: isExisting(key, item.key),
       }));
       if (key === "projects") projects.set(item.key, entry.checkbox);
       return entry;
@@ -266,7 +273,20 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
         }
       }
       const workplaces = new Set(result.workplaces.map(({key}) => String(key)));
-      for (const item of [...result.projects, ...result.achievements, ...result.cases]) {
+      const projectOwners = new Set();
+      for (const item of result.projects) {
+        if (workplaces.has(item.workplaceKey)) continue;
+        // A saved project keeps its existing owner even if that workplace was not selected directly.
+        if (isExisting("projects", item.key) && isExisting("workplaces", item.workplaceKey)) {
+          projectOwners.add(item.workplaceKey);
+        } else {
+          delete item.workplaceKey;
+        }
+      }
+      for (const workplace of links.workplaceKey) {
+        if (projectOwners.has(workplace.key)) result.workplaces.push({...workplace});
+      }
+      for (const item of [...result.achievements, ...result.cases]) {
         if (!projects.get(item.projectKey)?.checked) delete item.projectKey;
         if (item.projectKey || !workplaces.has(item.workplaceKey)) delete item.workplaceKey;
       }

@@ -19,6 +19,17 @@ const providers = {
   custom: ["Свой источник", "Custom source"],
 };
 
+const postingPaths = {
+  hh: /^\/vacancy\/[1-9]\d*\/?$/,
+  telegram: /^\/(?:s\/)?[a-z][\w]{4,31}\/[1-9]\d*\/?$/i,
+  linkedin: /^\/jobs\/view\/(?:[^/]+-)?(\d{1,20})\/?$/,
+  geekjob: /^\/vacancy\/[0-9a-f]{24}\/?$/i,
+  getmatch: /^\/vacancies\/[1-9]\d*(?:-[\w-]+)?\/?$/,
+  greenhouse: /^\/[^/]+\/jobs\/[^/]+\/?$/,
+  lever: /^\/[^/]+\/[^/]+\/?$/,
+  ashby: /^\/[^/]+\/[^/]+\/?$/,
+};
+
 function node(tag, text, className) {
   const element = document.createElement(tag);
   if (text) element.textContent = text;
@@ -46,6 +57,17 @@ function errorText(cause, lang) {
   const message = cause instanceof Error ? cause.message : String(cause);
   const [ru,en] = message.split(" / ");
   return en && /[а-яё]/iu.test(ru) ? (lang === "en" ? en : ru) : message;
+}
+
+function linkedInPostingUrl(value) {
+  const input = value.trim();
+  if (input.length > 4096 || /[\s\\\x00-\x1f\x7f]/u.test(input)) return "";
+  let url;
+  try { url = new URL(input); } catch { return ""; }
+  const posting = postingPaths.linkedin.exec(url.pathname);
+  if (url.protocol !== "https:" || url.port || url.username || url.password ||
+      !/^(?:(?:www|[a-z]{2})\.)?linkedin\.com$/u.test(url.hostname) || !posting) return "";
+  return `https://www.linkedin.com/jobs/view/${posting[1]}`;
 }
 
 function readSkills(value) {
@@ -79,7 +101,8 @@ function revertSuggestions(current, before, suggested) {
     [key, JSON.stringify(value) === JSON.stringify(suggested[key]) ? before[key] : value]));
 }
 
-function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle, dismissScheduled}, notify) {
+function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle,
+  dismissScheduled, selectOnlyWithDescriptions = false}, notify) {
   const summary = node("h2", tr("Предпросмотр", "Preview") + " · " + rows.length);
   panel.replaceChildren(summary);
   if (!rows.length) {
@@ -111,6 +134,9 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     const description = field(detail, tr("Описание", "Description"), "textarea");
     description.value = item.description;
     description.rows = 5;
+    const linkedIn = linkedInPostingUrl(item.url);
+    let selectWhenFilled = selectOnlyWithDescriptions && !description.value.trim();
+    if (selectWhenFilled) checked.checked = false;
     const terms = node("div", null, "workspace-fields");
     const requirements = node("div", null, "intake-requirements");
     detail.append(terms, requirements);
@@ -139,15 +165,79 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     card.append(detail, aiState, state);
     cards.append(card);
     const entry = {checked,title,company,url,description,skills,state,card,analysis,aiState,
-      originalUrl:item.url,done:false,analyzed:false};
+      linkedIn,originalUrl:item.url,done:false,analyzed:false};
+    const descriptionActions = linkedIn && !description.value.trim() ? node("div", null, "actions") : null;
+    if (descriptionActions) {
+      const feedback = node("p");
+      feedback.setAttribute("role", "status");
+      card.append(descriptionActions, feedback);
+      descriptionActions.append(node("small", tr("Описание не загружено. Скопируйте ссылку, откройте её в браузере и вставьте текст вакансии.",
+        "The description hasn’t loaded. Copy the link, open it in your browser, and paste the vacancy text.")));
+      button(descriptionActions, tr("Скопировать ссылку LinkedIn", "Copy LinkedIn link"), async () => {
+        try {
+          await navigator.clipboard.writeText(linkedIn);
+          if (isCurrent()) feedback.textContent = tr("Ссылка скопирована.", "Link copied.");
+        } catch {
+          if (!isCurrent()) return;
+          if (linkedInPostingUrl(url.value) !== linkedIn) {
+            feedback.textContent = tr(`Скопируйте исходную ссылку ${linkedIn}`, `Copy the original link ${linkedIn}`);
+            return;
+          }
+          detail.open = true;
+          url.focus();
+          url.select?.();
+          feedback.textContent = tr("Скопируйте выделенную ссылку.", "Copy the selected link.");
+        }
+      });
+      button(descriptionActions, tr("Вставить описание", "Paste description"), () => {
+        detail.open = true;
+        description.focus();
+      });
+      button(descriptionActions, tr("Загрузить описание", "Load description"), async () => {
+        if (saving || analyzing || loadingDescription || entry.done) return;
+        loadingDescription = true;
+        setBusy(true);
+        panel.inert = true;
+        feedback.textContent = tr("Загружаем описание…", "Loading description…");
+        try {
+          const result = await invoke("linkedin_vacancies", {input: linkedIn, limit: 1});
+          if (!isCurrent()) return;
+          const posting = result.rows.find(row => row.url === linkedIn && row.description.trim());
+          if (!posting) {
+            feedback.textContent = result.message ? errorText(result.message, lang) :
+              tr("Описание недоступно. Его можно вставить вручную.", "The description is unavailable. You can paste it manually.");
+            return;
+          }
+          if (!company.value.trim()) company.value = posting.company;
+          skills.value = mergeSkills(readSkills(skills.value), posting.skills).join(", ");
+          editTerms(suggestedTerms(readTerms(), posting.metadata ?? {}), readRequirements());
+          description.value = posting.description;
+          description.oninput();
+          detail.open = true;
+          feedback.textContent = "";
+        } catch (cause) {
+          if (isCurrent()) feedback.textContent = errorText(cause, lang);
+        } finally {
+          loadingDescription = false;
+          panel.inert = false;
+          setBusy(false);
+        }
+      });
+    }
     title.oninput = () => { name.textContent = title.value; };
     description.oninput = () => {
-      if (!undoAnalysis) return;
-      undoAnalysis();
-      undoAnalysis = null;
-      analysis.value = "";
-      analysis.parentElement.hidden = true;
-      aiState.textContent = tr("Описание изменилось. Можно запустить анализ снова.", "The description changed. You can run analysis again.");
+      if (selectWhenFilled && description.value.trim()) {
+        checked.checked = true;
+        selectWhenFilled = false;
+      }
+      if (descriptionActions) descriptionActions.hidden = Boolean(description.value.trim());
+      if (undoAnalysis) {
+        undoAnalysis();
+        undoAnalysis = null;
+        analysis.value = "";
+        analysis.parentElement.hidden = true;
+        aiState.textContent = tr("Описание изменилось. Можно запустить анализ снова.", "The description changed. You can run analysis again.");
+      }
       updateAnalysisControls();
     };
     entry.read = () => {
@@ -226,7 +316,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     }
     common.value = "";
   });
-  let saving = false, analyzing = false, stopRequested = false;
+  let saving = false, analyzing = false, loadingDescription = false, stopRequested = false;
   function markDone(entry, label) {
     entry.state.textContent = label;
     entry.checked.checked = false;
@@ -240,13 +330,14 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     stop.disabled = true;
   });
   panel.append(controls, analysisActions, progress, cards);
+  const canAnalyze = entry => !entry.done && !entry.analysis.value && (!entry.linkedIn || entry.description.value.trim());
   function updateAnalysisControls() {
-    analyze.hidden = !options || analyzing || entries.every(entry => entry.done || entry.analysis.value);
+    analyze.hidden = !options || analyzing || !entries.some(canAnalyze);
     stop.hidden = !analyzing;
   }
   async function runAnalysis() {
-    if (!options || saving || analyzing) return;
-    const selected = entries.filter(entry => entry.checked.checked && !entry.done && !entry.analysis.value);
+    if (!options || saving || analyzing || loadingDescription) return;
+    const selected = entries.filter(entry => entry.checked.checked && canAnalyze(entry));
     if (!selected.length) return;
     analyzing = true;
     stopRequested = false;
@@ -289,7 +380,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     }
   }
   const save = button(panel, tr("Сохранить выбранные", "Save selected"), async () => {
-    if (saving || analyzing) return;
+    if (saving || analyzing || loadingDescription) return;
     const selected = entries.filter(e => e.checked.checked && !e.done);
     if (!selected.length) { notify(tr("Выберите вакансии для сохранения.", "Select vacancies to save.")); return; }
     const missing = selected.find(e => !e.title.value.trim());
@@ -308,22 +399,30 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     saving = true;
     setBusy(true);
     panel.inert = true;
-    let added = 0, existing = 0, failed = 0;
+    let added = 0, existing = 0, updated = 0, failed = 0;
     const acknowledged = [];
     try {
       for (const [entry, payload] of pending) {
         if (!isCurrent()) break;
         try {
           const result = await invoke("save_intake", payload);
-          if (result.existing) existing++; else added++;
-          markDone(entry, result.existing ? tr("Уже в коллекции", "Already in collection") : tr("Сохранено", "Saved"));
+          if (result.descriptionUpdated) {
+            updated++;
+            markDone(entry, tr("Описание обновлено", "Description updated"));
+          } else if (result.existing) {
+            existing++;
+            markDone(entry, tr("Уже в коллекции", "Already in collection"));
+          } else {
+            added++;
+            markDone(entry, tr("Сохранено", "Saved"));
+          }
           if (dismissScheduled) acknowledged.push(entry.originalUrl);
         } catch (cause) {
           entry.state.textContent = errorText(cause,lang);
           failed++;
         }
       }
-      if (added || existing) {
+      if (added || existing || updated) {
         try {
           if (acknowledged.length) await dismissScheduled(acknowledged);
         } finally {
@@ -331,6 +430,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         }
       }
       if (isCurrent()) notify(tr("Добавлено", "Added") + " · " + added + ", " + tr("уже было", "already present") + " · " + existing +
+        (updated ? ", " + tr("описаний обновлено", "descriptions updated") + " · " + updated : "") +
         ", " + tr("ошибок", "failed") + " · " + failed);
       save.disabled = entries.every(e => e.done);
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
@@ -338,7 +438,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
   }, "primary");
   if (dismissScheduled) {
     button(panel, tr("Пропустить выбранные", "Dismiss selected"), async () => {
-      if (saving || analyzing || !isCurrent()) return;
+      if (saving || analyzing || loadingDescription || !isCurrent()) return;
       const selected = entries.filter(entry => entry.checked.checked && !entry.done);
       if (!selected.length) {
         notify(tr("Выберите вакансии, которые хотите пропустить.", "Select the vacancies you want to dismiss."));
@@ -369,6 +469,31 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
   return autoAnalyze ? runAnalysis() : undefined;
 }
 
+export async function renderLinkedInInbox({content, toolbar, lang, invoke, back, isCurrent, refresh, aiPreferences}, id) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  toolbar.replaceChildren(node("h1", tr("Очередь LinkedIn", "LinkedIn queue")));
+  const backButton = button(toolbar, tr("К поиску по расписанию", "Back to scheduled search"), back);
+  const status = node("p");
+  status.setAttribute("role", "status");
+  const panel = node("section", null, "workspace-form intake-review");
+  content.replaceChildren(status, panel);
+  const notify = message => { status.textContent = message; };
+  notify(tr("Загружаем вакансии…", "Loading vacancies…"));
+  try {
+    const rows = await invoke("linkedin_search_inbox", {id});
+    if (!isCurrent()) return;
+    notify("");
+    review(rows, panel, {
+      tr, lang, invoke, isCurrent, refresh, options: vacancyAnalysisOptions(aiPreferences),
+      setBusy: busy => { backButton.disabled = busy; },
+      dismissScheduled: urls => invoke("dismiss_linkedin_posts", {id, urls}),
+      selectOnlyWithDescriptions: true,
+    }, notify);
+  } catch (cause) {
+    if (isCurrent()) notify(errorText(cause, lang));
+  }
+}
+
 const savedKey = "careerassist.publicFeeds";
 function readFeeds() {
   try {
@@ -377,14 +502,20 @@ function readFeeds() {
   } catch { return []; }
 }
 
-export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences}) {
+export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
-  const heading = tr("Вставка и поиск вакансий","Paste and find vacancies");
+  const manual = view === "manual";
+  const feedsOnly = view === "feeds";
+  const heading = feedsOnly ? tr("Импорт из лент", "Import from feeds")
+    : tr("Добавление вакансий", "Add vacancies");
   toolbar.replaceChildren(node("h1",heading));
-  button(toolbar,tr("К вакансиям","Back to vacancies"),back);
+  button(toolbar, feedsOnly ? tr("К поиску по расписанию", "Back to scheduled search")
+    : tr("К вакансиям","Back to vacancies"), back);
   const form = node("form",null,"workspace-form");
   const provider = field(form,tr("Источник","Source"),"select");
-  for (const [id,labels] of Object.entries(providers)) provider.add(new Option(tr(...labels),id));
+  const available = feedsOnly ? ["wwr", "himalayas", "custom"]
+    : manual ? ["paste", ...Object.keys(postingPaths)] : Object.keys(providers);
+  for (const id of available) provider.add(new Option(tr(...providers[id]),id));
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";
@@ -408,14 +539,45 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const schedules = node("div");
   content.replaceChildren(form,status,schedules,panel);
   const notify = message => { status.textContent = message; };
-  let generation = 0, busy = false, load, reloadSchedules;
+  let generation = 0, busy = false, load, reloadSchedules, linkedInPaste;
   function setBusy(value) { busy = form.inert = schedules.inert = value; }
   function resetPreview() { ++generation; panel.replaceChildren(); notify(""); }
+  function offerLinkedInPaste(link) {
+    linkedInPaste = node("details");
+    linkedInPaste.append(node("summary", tr("Вставить текст вакансии LinkedIn", "Paste a LinkedIn posting")));
+    const body = node("div", null, "intake-config");
+    linkedInPaste.append(body);
+    body.append(node("small", tr("Укажите выше ссылку на одну вакансию. Откройте её в браузере, разверните описание и скопируйте его вместе с названием.",
+      "Enter the link to one vacancy above. Open it in your browser, expand the description, and copy it with the title.")));
+    const input = field(body, tr("Текст вакансии LinkedIn", "LinkedIn vacancy text"), "textarea");
+    input.rows = 5;
+    input.placeholder = tr("Инженер данных\nКомпания: Пример\nПолное описание…", "Data engineer\nCompany: Example\nFull description…");
+    button(body, tr("Разобрать вставленный текст", "Preview pasted vacancy"), () => preview(() => {
+      const source = linkedInPostingUrl(link.value);
+      if (!source) throw new Error(tr("Укажите HTTPS-ссылку на отдельную вакансию LinkedIn.",
+        "Enter an HTTPS link to an individual LinkedIn vacancy."));
+      return parseVacancies(input.value, {source});
+    }, {refineTitle: true}));
+    config.append(linkedInPaste);
+  }
+  function showSchedules(id, readSearch) {
+    const linkedIn = id === "linkedin";
+    reloadSchedules = renderVacancySearches({
+      host: schedules, lang, invoke, errorMessage: cause => errorText(cause, lang),
+      provider: id, sourceName: tr(...providers[id]), isCurrent: () => isCurrent() && provider.value === id,
+      readSearch,
+      openInbox: searchId => preview(
+        () => invoke(linkedIn ? "linkedin_search_inbox" : "vacancy_search_inbox", {id: searchId}),
+        {dismissScheduled: urls => invoke(linkedIn ? "dismiss_linkedin_posts" : "dismiss_vacancy_search_posts", {id: searchId, urls})},
+      ),
+    });
+  }
   function configure() {
     resetPreview();
     config.replaceChildren();
     schedules.replaceChildren();
     reloadSchedules = undefined;
+    linkedInPaste = undefined;
     action.textContent = tr("Загрузить предпросмотр","Load preview");
     const run = (cmd,args) => invoke(cmd,args);
     const id = provider.value;
@@ -444,10 +606,34 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       load = () => parseVacancies(input.value);
       return;
     }
+    if (manual) {
+      const input = field(config, tr("Ссылка на одну вакансию", "Link to a single vacancy"));
+      input.type = "url";
+      input.required = true;
+      input.maxLength = 4096;
+      action.textContent = tr("Загрузить вакансию", "Load vacancy");
+      if (id === "linkedin") offerLinkedInPaste(input);
+      load = () => {
+        const address = input.value.trim();
+        const invalid = tr("Вставьте HTTPS-ссылку на отдельную вакансию выбранного источника.",
+          "Paste an HTTPS link to an individual vacancy from the selected source.");
+        let url;
+        try { url = new URL(address); } catch { throw new Error(invalid); }
+        if (url.protocol !== "https:" || !postingPaths[id].test(url.pathname)) throw new Error(invalid);
+        if (id === "telegram") return run("telegram_vacancies", {input: url.origin + url.pathname});
+        if (id === "linkedin") return run("linkedin_vacancies", {input: address, limit: 1});
+        if (id === "hh") return run("headhunter_vacancies", {input: address, limit: 1});
+        if (id === "geekjob" || id === "getmatch") {
+          return run("job_board_vacancies", {provider: id, input: address, limit: 1});
+        }
+        return run("board_vacancies", {provider: id, input: address, filter: "", limit: 1});
+      };
+      return;
+    }
     const hints = {
-      hh: ["Rust",tr("Поиск по словам или ссылка hh.ru на вакансию","Search terms or an hh.ru vacancy URL")],
+      hh: ["Rust",tr("Ключевые слова или ссылка hh.ru на поиск или вакансию","Keywords or an hh.ru search or vacancy URL")],
       telegram: ["https://t.me/s/channel",tr("Публичный канал или ссылка на пост","Public channel or post URL")],
-      linkedin: ["https://www.linkedin.com/jobs/search/?keywords=Rust",tr("Запрос или ссылка на поиск вакансий LinkedIn","Keywords or LinkedIn jobs search URL")],
+      linkedin: ["https://www.linkedin.com/jobs/view/…",tr("Запрос, ссылка на вакансию или поиск LinkedIn","Keywords or a LinkedIn posting or search URL")],
       geekjob: ["https://geekjob.ru/vacancies",tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
       getmatch: ["https://getmatch.ru/vacancies",tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
       greenhouse: ["https://job-boards.greenhouse.io/company",tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
@@ -515,24 +701,12 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     }
     const limit = field(config,tr("Максимум результатов","Maximum results"));
     limit.type="number"; limit.min=1; limit.max=100; limit.value=20; limit.required=true;
-    function showSchedules(readCredentials) {
-      const linkedIn = id === "linkedin";
-      reloadSchedules = renderVacancySearches({
-        host: schedules, lang, invoke, errorMessage: cause => errorText(cause, lang),
-        provider: id, sourceName: tr(...providers[id]), isCurrent: () => isCurrent() && provider.value === id,
-        readSearch: () => ({input: input.value, limit: Number(limit.value), ...readCredentials?.()}),
-        openInbox: searchId => preview(
-          () => invoke(linkedIn ? "linkedin_search_inbox" : "vacancy_search_inbox", {id: searchId}),
-          urls => invoke(linkedIn ? "dismiss_linkedin_posts" : "dismiss_vacancy_search_posts", {id: searchId, urls}),
-        ),
-      });
-    }
+    const readSearch = () => ({input: input.value, limit: Number(limit.value)});
     if (id === "linkedin") {
-      config.append(node("small",tr("Поиск использует общедоступную выдачу LinkedIn. Результатов может быть меньше указанного максимума.",
-        "Search uses public LinkedIn results and may return fewer vacancies than the maximum you set.")));
-      action.textContent=tr("Найти вакансии","Search for jobs");
+      offerLinkedInPaste(input);
+      action.textContent=tr("Загрузить вакансии","Load vacancies");
       load = () => run("linkedin_vacancies",{input:input.value,limit:Number(limit.value)});
-      showSchedules();
+      showSchedules(id, readSearch);
       return;
     }
     if (catalog) {
@@ -540,18 +714,14 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
         "Paste a search or posting URL. Leave the field empty to see the latest vacancies.")));
       action.textContent=tr("Найти вакансии","Search for jobs");
       load = () => run("job_board_vacancies",{provider:id,input:input.value,limit:Number(limit.value)});
-      showSchedules();
+      showSchedules(id, readSearch);
       return;
     }
     if (id === "hh") {
-      const contact = field(config,tr("Почта разработчика приложения hh.ru","hh.ru application developer email"));
-      contact.type="email"; contact.required=true;
-      const token = field(config,tr("Токен hh.ru","hh.ru token"));
-      token.type="password"; token.autocomplete="off";
-      config.append(node("small",tr("Поиск возвращает выдержки из объявлений. Для полного описания вставьте ссылку на вакансию. При отказе API укажите действующий токен.",
-        "Search returns posting snippets. Paste a vacancy URL for its full description. Supply a valid token if the API denies access.")));
-      load = () => run("headhunter_vacancies",{input:input.value,token:token.value,contact:contact.value,limit:Number(limit.value)});
-      showSchedules(() => ({contact: contact.value, token: token.value}));
+      config.append(node("small",tr("Для загрузки полного описания вставьте ссылку на вакансию.",
+        "Paste a vacancy URL to load its full description.")));
+      load = () => run("headhunter_vacancies",{input:input.value,limit:Number(limit.value)});
+      showSchedules(id, readSearch);
       return;
     }
     const filter = field(config,tr("Слова в названии (необязательно)","Words in the title (optional)"));
@@ -589,7 +759,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     event.preventDefault();
     return preview(load);
   };
-  async function preview(request, dismissScheduled) {
+  async function preview(request, {dismissScheduled, refineTitle = ["paste", "telegram"].includes(provider.value)} = {}) {
     if (busy) return;
     resetPreview();
     const serial = generation;
@@ -602,12 +772,16 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
         await refresh();
         await reloadSchedules?.();
       };
-      const rendered = review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent,refresh:refreshPreview,setBusy, options,
-        autoAnalyze:enabled.checked && !dismissScheduled, refineTitle: ["paste", "telegram"].includes(provider.value),
-        dismissScheduled},notify);
+      const rendered = review(result.rows ?? result,panel,{tr,lang,invoke,isCurrent: () => isCurrent() && generation === serial,
+        refresh:refreshPreview,setBusy,options,autoAnalyze:enabled.checked && !dismissScheduled,refineTitle,dismissScheduled},notify);
       if (dismissScheduled) panel.scrollIntoView?.({block: "nearest"});
       await rendered;
-    } catch (cause) { if (isCurrent() && generation===serial) notify(errorText(cause,lang)); }
+    } catch (cause) {
+      if (isCurrent() && generation === serial) {
+        if (linkedInPaste && !dismissScheduled) linkedInPaste.open = true;
+        notify(errorText(cause,lang));
+      }
+    }
     finally { setBusy(false); }
   }
   configure();

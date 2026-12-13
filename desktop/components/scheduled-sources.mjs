@@ -1,0 +1,533 @@
+import {providerError} from "./ai-draft.mjs";
+import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
+
+const providers = {
+  linkedin: "LinkedIn",
+  hh: "hh.ru",
+  geekjob: "GeekJob",
+  getmatch: "getmatch",
+  telegram: "Telegram",
+};
+
+const keyOf = ({provider, id}) => `${provider}-${id}`;
+
+function node(tag, value, className) {
+  const element = document.createElement(tag);
+  if (value != null) element.textContent = value;
+  if (className) element.className = className;
+  return element;
+}
+
+function field(container, label, control) {
+  const wrapper = node("label", label);
+  wrapper.append(control);
+  container.append(wrapper);
+  return control;
+}
+
+function input(container, label, {type = "text", value = "", ...attributes} = {}) {
+  const control = node("input");
+  control.type = type;
+  control.value = value;
+  Object.assign(control, attributes);
+  return field(container, label, control);
+}
+
+function button(container, label, action, className) {
+  const control = node("button", label, className);
+  control.type = "button";
+  control.onclick = action;
+  container.append(control);
+  return control;
+}
+
+function detail(list, label, value) {
+  const group = node("div");
+  group.append(node("dt", label), node("dd", value));
+  list.append(group);
+}
+
+export function renderScheduledSources({content, toolbar, lang, invoke, isCurrent, aiPreferences, settings, openSettings,
+  openFeeds, openLinkedInInbox, onImported, onAnalysisChanged}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const title = tr("Поиск по расписанию", "Scheduled search");
+  const addLabel = tr("Добавить источник", "Add source");
+  const options = vacancyAnalysisOptions(aiPreferences);
+  const status = node("p", null, "scheduled-status");
+  status.setAttribute("role", "status");
+  const listError = node("p", null, "workspace-error");
+  listError.setAttribute("role", "alert");
+  const loadError = node("p", null, "workspace-error");
+  loadError.setAttribute("role", "alert");
+  const list = node("div", null, "scheduled-list");
+  const modes = {
+    active: tr("По расписанию", "Scheduled"),
+    paused: tr("На паузе", "Paused"),
+    stopped: tr("Остановлен", "Stopped"),
+    running: tr("Идёт проверка", "Checking"),
+    blocked: tr("Лимит запросов", "Rate limited"),
+    due: tr("Ожидает запуска", "Waiting to start"),
+  };
+  const date = new Intl.DateTimeFormat(lang, {dateStyle: "short", timeStyle: "short"});
+  const count = value => value == null ? "—" : String(value);
+  const scans = new Map();
+  const mutations = new Set();
+  let rows, timer, removalKey, listRequest = 0, renderedAt = 0, editing = false, disposed = false;
+
+  const current = () => !disposed && isCurrent();
+  const errorText = cause => providerError(cause, lang);
+
+  function aiNote(showSettings) {
+    const note = node("div", null, "scheduled-note");
+    const destination = {codex: "OpenAI", claude: "Anthropic"}[options?.provider];
+    const message = !options
+      ? tr("Найденные объявления будут ждать разбора. Подключите ИИ, чтобы они добавлялись автоматически.",
+        "New postings will wait for analysis. Set up AI to add them automatically.")
+      : destination
+        ? tr(`Для авторазбора текст объявлений отправляется в ${destination}.`,
+          `Automatic analysis sends posting text to ${destination}.`)
+        : tr("Текст объявлений обрабатывает локальная модель Ollama.",
+          "Posting text is processed by a local Ollama model.");
+    note.append(node("p", message));
+    if (showSettings && !options && openSettings) button(note, tr("Настроить ИИ", "Set up AI"), openSettings);
+    return note;
+  }
+
+  function report(message, error = false) {
+    status.textContent = error ? "" : message;
+    listError.textContent = error ? message : "";
+  }
+
+  async function reload() {
+    if (!current() || editing) return;
+    clearTimeout(timer);
+    const request = ++listRequest;
+    try {
+      const next = await invoke("scheduled_sources");
+      if (!current() || editing || request !== listRequest) return;
+      loadError.textContent = "";
+      const now = Date.now() / 1000;
+      const deadlinePassed = next.some(({nextRun, blockedUntil}) =>
+        [nextRun, blockedUntil].some(deadline => deadline > renderedAt && deadline <= now));
+      if (deadlinePassed || JSON.stringify(rows) !== JSON.stringify(next)) {
+        rows = next;
+        renderRows();
+      }
+    } catch (cause) {
+      if (current() && !editing && request === listRequest) {
+        const message = errorText(cause);
+        if (loadError.textContent !== message) loadError.textContent = message;
+        if (!rows) list.replaceChildren();
+      }
+    } finally {
+      if (current() && !editing && request === listRequest) {
+        timer = setTimeout(reload, scans.size || rows?.some(row => row.running) ? 1000 : 3000);
+      }
+    }
+  }
+
+  function updateSource(source) {
+    const key = keyOf(source);
+    rows = (rows ?? []).some(row => keyOf(row) === key)
+      ? rows.map(row => keyOf(row) === key ? source : row)
+      : [...(rows ?? []), source];
+  }
+
+  async function refreshCollection() {
+    try {
+      await onImported?.();
+    } catch (cause) {
+      if (current() && !editing) report(errorText(cause), true);
+    }
+  }
+
+  function setTelegramAnalysis(id, enabled) {
+    if (settings.telegramAnalysisEnabled(id) === enabled) return;
+    settings.setTelegramAnalysis(id, enabled);
+    void onAnalysisChanged?.();
+  }
+
+  async function setMode({provider, id}, mode) {
+    const key = keyOf({provider, id});
+    if (!current() || mutations.has(key)) return;
+    mutations.add(key);
+    renderRows();
+    report("");
+    try {
+      updateSource(await invoke("set_scheduled_source_mode", {provider, id, mode}));
+      if (mode === "stopped" && scans.has(key)) scans.set(key, false);
+      if (current() && !editing) report(modes[mode]);
+      if (mode === "stopped") void refreshCollection();
+    } catch (cause) {
+      if (current() && !editing) report(errorText(cause), true);
+    } finally {
+      mutations.delete(key);
+      if (current() && !editing) {
+        const focused = document.activeElement;
+        const retainFocus = focused === document.body || focused?.closest("[data-source-key]")?.dataset.sourceKey === key;
+        renderRows(retainFocus ? {key, action: "schedule"} : undefined);
+        await reload();
+      }
+    }
+  }
+
+  async function scan({provider, id}) {
+    const key = keyOf({provider, id});
+    if (!current() || scans.has(key)) return;
+    scans.set(key, true);
+    report("");
+    renderRows({key, action: "stop"});
+    try {
+      const analyzeTelegram = provider === "telegram" && settings.telegramAnalysisEnabled(id);
+      const check = invoke("scan_scheduled_source", {provider, id, options, language: lang, analyzeTelegram});
+      void reload();
+      await check;
+    } catch (cause) {
+      if (current() && !editing && scans.get(key)) report(errorText(cause), true);
+    } finally {
+      scans.delete(key);
+      renderRows();
+      void reload();
+      await refreshCollection();
+    }
+  }
+
+  async function remove({provider, id}) {
+    const key = keyOf({provider, id});
+    if (!current() || mutations.has(key) || removalKey !== key) return;
+    mutations.add(key);
+    renderRows();
+    report("");
+    try {
+      await invoke("remove_scheduled_source", {provider, id});
+      if (provider === "telegram") setTelegramAnalysis(id, false);
+      rows = rows.filter(row => keyOf(row) !== key);
+      removalKey = undefined;
+      if (current() && !editing) {
+        report(tr("Источник удалён.", "Source removed."));
+        if (document.activeElement === document.body) toolbar.querySelector("button.primary")?.focus();
+      }
+    } catch (cause) {
+      if (current() && !editing) report(errorText(cause), true);
+    } finally {
+      mutations.delete(key);
+      renderRows(removalKey === key ? {key, action: "confirm-removal"} : undefined);
+      void reload();
+    }
+  }
+
+  function progressView(progress) {
+    const analyzing = progress?.phase === "analyzing";
+    const total = analyzing ? progress.total : null;
+    const processed = progress?.processed ?? 0;
+    let message = tr("Загружаем объявления…", "Fetching postings…");
+    if (analyzing) {
+      message = total > 0
+        ? tr(`Разбор объявлений · ${processed} из ${total}`, `Analyzing postings · ${processed} of ${total}`)
+        : tr("Разбираем объявления…", "Analyzing postings…");
+    }
+    const block = node("div", null, "scheduled-progress");
+    const label = node("p", message);
+    label.setAttribute("role", "status");
+    const bar = node("progress");
+    bar.setAttribute("aria-label", message);
+    if (total > 0) {
+      bar.max = total;
+      bar.value = processed;
+    }
+    block.append(label, bar);
+    return block;
+  }
+
+  function renderRows(preferredFocus) {
+    if (!current() || editing) return;
+    const now = renderedAt = Date.now() / 1000;
+    const focused = list.contains(document.activeElement) ? document.activeElement : null;
+    const focus = preferredFocus ?? (focused && {
+      key: focused.closest("[data-source-key]")?.dataset.sourceKey,
+      action: focused.dataset.action,
+    });
+    if (!rows?.length) {
+      list.replaceChildren(node("p", rows
+        ? tr("Добавьте источник, чтобы настроить первый поиск.", "Add a source to set up your first search.")
+        : tr("Загружаем источники…", "Loading sources…"), "empty"));
+      return;
+    }
+    let focusTarget;
+    const cards = rows.map(source => {
+      const card = node("article", null, "card scheduled-source");
+      const summary = node("div", null, "scheduled-source-summary");
+      const key = keyOf(source);
+      const id = `scheduled-source-${key}`;
+      card.dataset.sourceKey = key;
+      const sourceName = providers[source.provider];
+      const sourceHeading = node("h3", source.name || sourceName);
+      sourceHeading.id = id;
+      card.setAttribute("aria-labelledby", id);
+      const running = scans.get(key) ?? source.running;
+      const blocked = source.blockedUntil > now;
+      const scheduled = source.nextRun > now;
+      const state = source.mode !== "active" ? source.mode
+        : running ? "running" : blocked ? "blocked" : scheduled ? "active" : "due";
+      const badge = node("span", modes[state], "scheduled-mode");
+      badge.dataset.mode = state;
+      const text = node("div", null, "scheduled-source-name");
+      const subtitle = [source.name && sourceName, source.query, source.filter].filter(Boolean).join(" · ");
+      text.append(sourceHeading, node("small", subtitle || tr("Свежие вакансии", "Latest vacancies")));
+      summary.append(text, badge);
+
+      const metadata = node("dl", null, "scheduled-metadata");
+      detail(metadata, tr("Интервал", "Interval"), tr(`${source.interval} мин`, `${source.interval} min`));
+      const hasHistory = source.lastError || source.pending || source.lastFound != null || source.lastAdded != null;
+      detail(metadata, tr("Последняя проверка", "Last check"), source.lastRun != null
+        ? date.format(source.lastRun * 1000)
+        : hasHistory ? tr("Нет данных", "No record") : tr("Ещё не запускался", "Never run"));
+      let nextCheck = tr("Автозапуск отключён", "Auto-start is off");
+      if (source.mode === "active") {
+        if (scheduled) nextCheck = date.format(source.nextRun * 1000);
+        else if (running) nextCheck = tr("После текущей проверки", "After current check");
+        else nextCheck = tr("При ближайшей проверке", "On the next scheduler tick");
+      }
+      detail(metadata, tr("Следующая проверка", "Next check"), nextCheck);
+      detail(metadata, source.provider === "telegram" ? tr("Получено постов", "Posts fetched")
+        : tr("Найдено за проверку", "Found on last check"), count(source.lastFound));
+      detail(metadata, tr("Добавлено в коллекцию", "Added to collection"), count(source.lastAdded));
+      if (source.pending) detail(metadata, tr("Ждут разбора", "Awaiting analysis"), String(source.pending));
+      if (source.provider === "telegram") {
+        detail(metadata, tr("Авторазбор", "Automatic analysis"), settings.telegramAnalysisEnabled(source.id)
+          ? tr("Включён", "On") : tr("Выключен", "Off"));
+      }
+
+      const pending = mutations.has(key);
+      const controls = node("div", null, "actions scheduled-source-actions");
+      const run = button(controls, tr("Запустить сейчас", "Run now"), () => scan(source));
+      run.dataset.action = "run";
+      run.disabled = running || scans.has(key) || pending;
+      if (source.provider === "linkedin" && source.pending && openLinkedInInbox) {
+        const review = button(controls, tr("Просмотреть вакансии", "Review vacancies"), () => openLinkedInInbox(source.id));
+        review.dataset.action = "review";
+        review.disabled = pending;
+      }
+      const scheduleLabel = source.mode === "active" ? tr("Пауза", "Pause")
+        : source.mode === "paused" ? tr("Возобновить", "Resume") : tr("Включить", "Enable");
+      const schedule = button(controls, scheduleLabel,
+        () => setMode(source, source.mode === "active" ? "paused" : "active"));
+      schedule.dataset.action = "schedule";
+      schedule.disabled = pending;
+      if (source.mode !== "stopped" || running) {
+        const stop = button(controls, tr("Остановить", "Stop"), () => setMode(source, "stopped"));
+        stop.dataset.action = "stop";
+        stop.disabled = pending;
+      }
+      const edit = button(controls, tr("Настроить", "Settings"), () => renderEditor(source));
+      edit.dataset.action = "settings";
+      edit.disabled = running || pending;
+      if (removalKey !== key) {
+        const removeButton = button(controls, tr("Удалить источник", "Remove source"), () => {
+          removalKey = key;
+          renderRows({key, action: "confirm-removal"});
+        });
+        removeButton.dataset.action = "remove";
+        removeButton.disabled = running || pending;
+      }
+      card.append(summary, metadata);
+      if (blocked) {
+        const until = date.format(source.blockedUntil * 1000);
+        card.append(node("p", tr(`Ограничение запросов до ${until}.`, `Requests limited until ${until}.`), "scheduled-cooldown"));
+      }
+      if (source.lastError) card.append(node("p", errorText(source.lastError), "workspace-error"));
+      if (running) card.append(progressView(source.progress));
+      card.append(controls);
+      if (removalKey === key) {
+        const confirmation = node("div", null, "scheduled-confirmation");
+        const warning = node("p", tr("Удалить источник и его очередь необработанных объявлений?",
+          "Remove this source and its queue of unprocessed postings?"));
+        warning.id = `${id}-remove-warning`;
+        const confirm = button(confirmation, tr("Удалить", "Remove"), () => remove(source));
+        confirm.setAttribute("aria-describedby", warning.id);
+        confirm.dataset.action = "confirm-removal";
+        confirm.disabled = running || pending;
+        const cancel = button(confirmation, tr("Отмена", "Cancel"), () => {
+          removalKey = undefined;
+          renderRows({key, action: "remove"});
+        });
+        cancel.disabled = pending;
+        confirmation.prepend(warning);
+        card.append(confirmation);
+      }
+      if (focus?.key === key) {
+        focusTarget = [...card.querySelectorAll("button:not(:disabled)")]
+          .find(control => control.dataset.action === focus.action) ?? card.querySelector("button:not(:disabled)");
+      }
+      return card;
+    });
+    list.replaceChildren(...cards);
+    focusTarget?.focus({preventScroll: true});
+  }
+
+  function renderList({message = "", focus} = {}) {
+    editing = false;
+    const actions = node("div", null, "actions");
+    if (openFeeds) button(actions, tr("Импорт из лент", "Import from feeds"), openFeeds);
+    const add = button(actions, addLabel, () => renderEditor(), "primary");
+    toolbar.replaceChildren(node("h1", title), actions);
+    const page = node("div", null, "scheduled-page");
+    const intro = node("p", tr(
+      "Поиск выполняется, пока CareerAssist открыт. Если авторазбор включён, новые вакансии добавляются в коллекцию автоматически.",
+      "Search runs while CareerAssist is open. When automatic analysis is on, new jobs are added to the collection automatically."
+    ), "scheduled-intro");
+    const section = node("section", null, "scheduled-list");
+    const listHeading = node("h2", tr("Источники", "Sources"));
+    listHeading.id = "scheduled-sources-heading";
+    section.setAttribute("aria-labelledby", listHeading.id);
+    section.append(listHeading, list);
+    page.append(intro, aiNote(true), status, listError, loadError, section);
+    content.replaceChildren(page);
+    report(message);
+    if (focus && !focus.key) add.focus();
+    renderRows(focus);
+    void reload();
+  }
+
+  function renderEditor(source) {
+    editing = true;
+    ++listRequest;
+    clearTimeout(timer);
+    const heading = node("h1", source ? tr("Настройки источника", "Source settings") : addLabel);
+    const back = () => renderList({focus: {key: source ? keyOf(source) : undefined, action: "settings"}});
+    toolbar.replaceChildren(heading);
+    const backButton = button(toolbar, tr("К источникам", "Back to sources"), back);
+
+    const page = node("div", null, "scheduled-page");
+    const layout = node("div", null, "scheduled-editor");
+    const form = node("form", null, "card workspace-form");
+    const provider = field(form, tr("Источник", "Source"), node("select"));
+    for (const [id, name] of Object.entries(providers)) {
+      const option = node("option", name);
+      option.value = id;
+      provider.append(option);
+    }
+    provider.value = source?.provider ?? "linkedin";
+    provider.disabled = Boolean(source);
+    const name = input(form, tr("Название источника (необязательно)", "Source name (optional)"),
+      {value: source?.name, maxLength: 120});
+    const criteria = node("div", null, "scheduled-criteria");
+    const query = node("input");
+    query.type = "text";
+    query.value = source?.query ?? "";
+    query.maxLength = 4096;
+    query.readOnly = Boolean(source);
+    const queryLabel = node("span");
+    const queryHint = node("small");
+    queryHint.id = "scheduled-query-hint";
+    query.setAttribute("aria-describedby", queryHint.id);
+    const queryField = node("label");
+    queryField.append(queryLabel, query);
+    const filter = input(criteria, tr("Слова в тексте поста (необязательно)", "Words in post text (optional)"),
+      {value: source?.filter, maxLength: 200});
+    criteria.prepend(queryField, queryHint);
+    form.append(criteria);
+
+    const analyzeTelegram = node("input");
+    analyzeTelegram.type = "checkbox";
+    analyzeTelegram.checked = source?.provider === "telegram" ? settings.telegramAnalysisEnabled(source.id) : true;
+    const analysisField = node("label", null, "scheduled-auto-analysis");
+    analysisField.append(analyzeTelegram, node("span", tr("Автоматически разбирать посты с ИИ",
+      "Automatically analyze posts with AI")));
+    form.append(analysisField);
+
+    const limits = node("div", null, "workspace-fields");
+    const interval = input(limits, tr("Интервал, минуты", "Interval in minutes"), {
+      type: "number", min: 30, max: 10080, required: true, value: source?.interval ?? 60,
+    });
+    const limit = input(limits, tr("Максимум вакансий за проверку", "Maximum jobs per check"), {
+      type: "number", min: 1, max: 100, required: true, value: source?.limit ?? 20,
+    });
+    form.append(limits);
+
+    const result = node("aside", null, "card scheduled-result");
+    const resultText = node("p");
+    result.append(node("h2", tr("После проверки", "After each check")), resultText);
+    function updateAnalysisNote() {
+      resultText.textContent = provider.value === "telegram" && !analyzeTelegram.checked
+        ? tr("Найденные посты сохранятся в локальной очереди.", "New posts will wait in the local queue.")
+        : tr("ИИ разберёт найденные объявления, а новые вакансии появятся в разделе «Вакансии».",
+          "AI will analyze the results and add new jobs to the Vacancies section.");
+    }
+    analyzeTelegram.onchange = updateAnalysisNote;
+
+    function updateQuery() {
+      const telegram = provider.value === "telegram";
+      const latest = provider.value === "geekjob" || provider.value === "getmatch";
+      interval.min = telegram ? 5 : 30;
+      query.required = !latest;
+      query.type = telegram ? "url" : "text";
+      queryLabel.textContent = telegram ? tr("Ссылка на публичный канал", "Public channel URL")
+        : tr("Запрос или ссылка на поиск", "Query or search URL");
+      query.placeholder = telegram ? "https://t.me/example_jobs" : "PHP backend";
+      queryHint.textContent = source
+        ? tr("Для другого запроса добавьте новый источник.", "Add a new source to search for something else.")
+        : latest
+          ? tr("Оставьте поле пустым, чтобы искать свежие вакансии.", "Leave blank to search for the latest vacancies.")
+          : "";
+      queryHint.hidden = !queryHint.textContent;
+      filter.parentElement.hidden = !telegram;
+      analysisField.hidden = !telegram;
+      updateAnalysisNote();
+    }
+    provider.onchange = updateQuery;
+    updateQuery();
+
+    const actions = node("div", null, "actions");
+    const save = node("button", source ? tr("Сохранить настройки", "Save settings") : addLabel, "primary");
+    save.type = "submit";
+    actions.append(save);
+    button(actions, tr("Отмена", "Cancel"), back);
+    const formError = node("p", null, "workspace-error");
+    formError.setAttribute("role", "alert");
+    form.append(formError, actions);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (save.disabled || !current()) return;
+      const criteria = query.value.trim();
+      if (query.required && !criteria) {
+        query.value = "";
+        query.reportValidity();
+        return;
+      }
+      const draft = {id: source?.id ?? null, provider: provider.value, name: name.value.trim(), query: criteria,
+        filter: provider.value === "telegram" ? filter.value.trim() : "",
+        interval: Number(interval.value), limit: Number(limit.value)};
+      const focused = document.activeElement;
+      formError.textContent = "";
+      save.disabled = backButton.disabled = form.inert = true;
+      try {
+        const saved = await invoke("save_scheduled_source", {source: draft});
+        if (saved.provider === "telegram") setTelegramAnalysis(saved.id, analyzeTelegram.checked);
+        if (!current()) return;
+        updateSource(saved);
+        renderList({message: source ? tr("Настройки сохранены.", "Settings saved.")
+          : tr("Источник добавлен.", "Source added."), focus: {key: keyOf(saved), action: "settings"}});
+      } catch (cause) {
+        if (current()) formError.textContent = errorText(cause);
+      } finally {
+        if (current() && form.isConnected) {
+          save.disabled = backButton.disabled = form.inert = false;
+          if (form.contains(focused)) focused.focus({preventScroll: true});
+        }
+      }
+    };
+
+    layout.append(form, result);
+    page.append(aiNote(false), layout);
+    content.replaceChildren(page);
+    heading.tabIndex = -1;
+    heading.focus();
+  }
+
+  renderList();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+  };
+}

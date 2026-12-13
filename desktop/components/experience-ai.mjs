@@ -5,6 +5,7 @@ import {text as uiText} from "../i18n.mjs";
 
 const maxRequestChars = 32_000;
 const maxAnswerChars = 2_000;
+const recordTypes = ["cases", "workplaces", "projects", "achievements"];
 const length = value => Array.from(value).length;
 
 function node(tag, text, className) {
@@ -14,233 +15,467 @@ function node(tag, text, className) {
   return element;
 }
 
-function button(text, className) {
+function button(text, action, className) {
   const element = node("button", text, className);
   element.type = "button";
+  element.onclick = action;
   return element;
 }
 
-function textField(text, rows) {
-  const label = node("label", text);
-  const input = node("textarea");
-  input.rows = rows;
-  label.append(input);
-  return {label, input};
-}
-
-export function openExperienceAi({lang, invoke, aiPreferences, afterSave, notice}) {
+export function createExperienceChat({invoke, getAiPreferences, afterSave, openExperience, openSettings}) {
+  let lang = "ru";
   const tr = (ru, en) => lang === "en" ? en : ru;
-  const t = {
-    heading: uiText(lang, "addExperienceAi"),
-    source: tr("Исходное описание", "Original description"),
-    input: tr("Какой опыт добавить?", "What experience would you like to add?"),
-    example: tr("Например, опишите задачу, что вы сделали и какой результат получили.",
-      "For example, describe the task, what you did and what happened as a result."),
-    generate: tr("Подготовить черновик", "Prepare draft"),
-    questions: tr("Уточняющие вопросы", "Follow-up questions"),
-    refine: tr("Отправить ответы", "Send answers"),
-    optional: tr("Ответьте на любые вопросы или перейдите к проверке черновика.",
-      "Answer any questions or continue to review the draft."),
-    continue: tr("Перейти к проверке", "Review draft"),
-    ready: tr("Проверьте поля и выберите карточки для сохранения.", "Review the fields and select the records to save."),
-    review: tr("Карточки опыта", "Experience records"),
-    save: tr("Сохранить выбранное", "Save selected"),
-    close: tr("Закрыть", "Close"),
-    generating: tr("Готовим черновик…", "Preparing the draft…"),
-    saving: tr("Сохраняем опыт…", "Saving experience…"),
-    required: tr("Опишите опыт, который хотите добавить.", "Describe the experience you want to add."),
-    tooLong: tr("Сократите описание и уточнения до 32 000 символов суммарно.",
-      "Shorten the description and clarifications to 32,000 characters in total."),
-    answerTooLong: tr("Сократите ответ до 2 000 символов.", "Shorten the answer to 2,000 characters."),
-    empty: tr("Добавьте больше деталей о своём опыте.", "Add more detail about your experience."),
-    incomplete: tr("Заполните обязательные поля выбранных карточек.", "Fill in the required fields of the selected records."),
-  };
-  const provider = vacancyAnalysisOptions(aiPreferences);
-  const providerName = {codex: "OpenAI", claude: "Anthropic"};
-  const hint = !provider ? tr("Подключите провайдера ИИ в настройках.", "Connect an AI provider in Settings.")
-    : provider.provider === "ollama" ? tr("Описание и ответы получит локальная модель Ollama.",
-      "The local Ollama model receives the description and answers.")
-    : tr(`Описание и ответы будут отправлены в ${providerName[provider.provider]}.`,
-      `The description and answers are sent to ${providerName[provider.provider]}.`);
-  const dialog = node("dialog", null, "import-review-dialog");
-  dialog.id = "experience-ai-dialog";
-  const heading = node("h2", t.heading);
-  heading.id = "experience-ai-heading";
-  dialog.setAttribute("aria-labelledby", heading.id);
-  const source = node("details");
-  source.open = true;
-  const sourcePanel = node("div", null, "workspace-form");
-  const {label, input} = textField(t.input, 6);
-  input.placeholder = t.example;
-  const generate = button(t.generate, "primary");
-  const sourceActions = node("div", null, "actions");
-  sourceActions.append(generate);
-  sourcePanel.append(label, node("small", hint), sourceActions);
-  source.append(node("summary", t.source), sourcePanel);
-  const questions = node("fieldset", null, "profile-section workspace-form");
-  questions.hidden = true;
-  const status = node("p");
-  status.setAttribute("role", "status");
-  const errors = node("p", null, "workspace-error");
-  errors.setAttribute("role", "alert");
-  const review = node("section", null, "cv-import-review workspace-form");
+  const element = node("section", null, "experience-chat");
+  const heading = node("h1");
+  const restart = button(null, () => requestSwitch(null));
+  const historySelect = node("select");
+  const headerActions = node("div", null, "experience-chat-header-actions");
+  headerActions.append(historySelect, restart);
+  const header = node("div", null, "experience-chat-header");
+  header.append(heading, headerActions);
+
+  const confirmReset = node("div", null, "experience-chat-reset actions");
+  confirmReset.setAttribute("role", "group");
+  const resetPrompt = node("p");
+  resetPrompt.id = "experience-chat-reset-prompt";
+  confirmReset.setAttribute("aria-labelledby", resetPrompt.id);
+  const cancelReset = button(null, () => {
+    confirmReset.hidden = true;
+    (switchToId == null ? restart : historySelect).focus();
+  });
+  const confirm = button(null, () => openChat(switchToId), "primary");
+  confirmReset.append(resetPrompt, cancelReset, confirm);
+  confirmReset.hidden = true;
+
+  const scroller = node("div", null, "experience-chat-scroll");
+  scroller.tabIndex = 0;
+  scroller.setAttribute("role", "region");
+  const thread = node("div", null, "experience-chat-thread");
+  const empty = node("div", null, "experience-chat-empty");
+  const emptyTitle = node("h2");
+  const emptyHint = node("p");
+  empty.append(emptyTitle, emptyHint);
+  const history = node("div", null, "experience-chat-messages");
+  history.setAttribute("role", "log");
+  const review = node("section", null, "experience-chat-review cv-import-review workspace-form");
   review.tabIndex = -1;
-  review.setAttribute("aria-label", t.review);
   review.hidden = true;
-  const save = button(t.save, "primary");
-  const close = button(t.close);
-  const footer = node("footer");
-  footer.append(save, close);
-  dialog.append(heading, source, status, questions, review, errors, footer);
-  document.body.append(dialog);
+  thread.append(empty, history, review);
+  scroller.append(thread);
 
-  let clarifications = [], pending = false, saving = false, proposal;
-  function sync() {
-    const busy = pending || saving;
-    source.inert = questions.inert = review.inert = busy;
-    generate.disabled = !provider || busy;
-    save.hidden = review.hidden;
-    save.disabled = busy || !proposal?.hasSelection();
-    close.disabled = saving;
-  }
-
-  function showReview() {
-    questions.hidden = true;
-    review.hidden = false;
-    status.textContent = t.ready;
-    errors.textContent = "";
+  const bottom = node("div", null, "experience-chat-bottom");
+  const status = node("p", null, "experience-chat-status");
+  status.setAttribute("role", "status");
+  const error = node("p", null, "workspace-error");
+  error.setAttribute("role", "alert");
+  const actions = node("div", null, "actions experience-chat-actions");
+  const showDraft = button(null, openReview);
+  const skipQuestion = button(null, nextQuestion);
+  const continueChat = button(null, () => {
+    if (!continueChat.disabled && !continueChat.hidden) return requestReply();
+  });
+  const backToChat = button(null, () => {
+    review.hidden = true;
+    error.textContent = "";
     sync();
-    if (!pending) review.focus();
+    input.focus();
+    scrollToLatest();
+  });
+  const save = button(null, saveDraft, "primary");
+  const saved = button(null, () => openExperience(chat.saved.tab));
+  actions.append(showDraft, skipQuestion, continueChat, backToChat, save, saved);
+  const form = node("form", null, "experience-chat-composer");
+  const input = node("textarea");
+  input.rows = 2;
+  const send = node("button", null, "primary");
+  send.type = "submit";
+  form.append(input, send);
+  const providerBar = node("div", null, "experience-chat-provider");
+  const privacy = node("small");
+  privacy.id = "experience-chat-privacy";
+  const shortcut = node("small", null, "experience-chat-shortcut");
+  shortcut.id = "experience-chat-shortcut";
+  input.setAttribute("aria-describedby", `${privacy.id} ${shortcut.id}`);
+  const settings = button(null, openSettings);
+  providerBar.append(privacy, settings, shortcut);
+  bottom.append(actions, status, error, form, providerBar);
+  element.append(header, confirmReset, scroller, bottom);
+
+  let id = null, revision, chat;
+  let chats = [], listRequest = 0;
+  let switchToId, proposal, reviewMatches, reviewEdited = false, pendingReply;
+  let operation = "", mayReload = false;
+  function renderHistory() {
+    const placeholder = node("option", chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet"));
+    placeholder.value = "";
+    placeholder.disabled = true;
+    historySelect.replaceChildren(placeholder, ...chats.map(({id, title}) => {
+      const option = node("option", title);
+      option.value = String(id);
+      return option;
+    }));
+    syncHistorySelection();
   }
 
-  function showQuestions(items, hasDraft) {
-    questions.replaceChildren(node("legend", t.questions));
-    if (hasDraft) questions.append(node("small", t.optional));
-    const refine = button(t.refine, "primary");
-    const fields = items.map(question => {
-      const {label, input} = textField(question, 2);
-      questions.append(label);
-      return {question, input};
-    });
-    const answers = () => fields.map(({question, input}) => ({question, answer: input.value.trim()}))
-      .filter(({answer}) => answer);
-    const syncAnswers = () => { refine.disabled = answers().length === 0; };
-    for (const {input} of fields) input.oninput = syncAnswers;
-    refine.onclick = () => request([...clarifications, ...answers()]);
-    syncAnswers();
-    const actions = node("div", null, "actions");
-    actions.append(refine);
-    if (hasDraft) {
-      const proceed = button(t.continue);
-      proceed.onclick = showReview;
-      actions.append(proceed);
+  function syncHistorySelection() {
+    historySelect.value = !mayReload && chats.some(item => item.id === id) ? String(id) : "";
+  }
+
+  function setChatList(list) {
+    listRequest++;
+    chats = list;
+    renderHistory();
+  }
+
+  async function loadHistory() {
+    const request = ++listRequest;
+    try {
+      const list = await invoke("experience_chat_list");
+      if (request === listRequest) {
+        setChatList(list);
+        sync();
+      }
+    } catch (cause) {
+      if (request === listRequest && !error.textContent && !operation) {
+        error.textContent = providerError(cause, lang);
+      }
     }
-    questions.append(actions);
-    questions.hidden = false;
-    return fields[0].input;
   }
 
-  async function request(nextClarifications) {
-    if (!dialog.open || !provider || pending || saving) return;
-    const text = input.value.trim();
-    errors.textContent = "";
-    if (!text) {
-      errors.textContent = t.required;
+  function sync() {
+    const provider = vacancyAnalysisOptions(getAiPreferences())?.provider;
+    const busy = Boolean(operation);
+    const reviewing = !review.hidden;
+    empty.hidden = Boolean(chat || operation === "reply" || operation === "write");
+    restart.hidden = !chat && !input.value.trim() && operation !== "reply" && operation !== "write";
+    restart.disabled = busy;
+    historySelect.disabled = busy || !chats.length;
+    form.hidden = reviewing || Boolean(chat?.saved);
+    providerBar.hidden = form.hidden;
+    input.readOnly = busy;
+    input.placeholder = chat?.questions.length ? tr("Ответьте на вопрос…", "Reply to the question…")
+      : chat ? tr("Добавьте детали или поправьте описание…", "Add details or correct the description…")
+        : tr("Напишите о своём опыте…", "Write about your experience…");
+    const answer = input.value.trim();
+    send.disabled = busy || !answer || (!provider && !hasPendingReply(answer));
+    settings.hidden = Boolean(provider);
+    const name = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"}[provider];
+    privacy.textContent = provider === "ollama" ? tr("Сообщения и совпадения из опыта обрабатывает локальная модель Ollama.", "Ollama processes messages and matching work history locally.")
+      : name ? tr(`${name} получит описание, ответы и найденные в опыте названия компании, проекта и роли.`, `${name} receives your description, replies, and matching company, project, and role names.`)
+        : tr("Подключите провайдера ИИ, чтобы отправить сообщение.", "Connect an AI provider to send a message.");
+    showDraft.hidden = !chat?.draft || reviewing || Boolean(chat.saved);
+    skipQuestion.hidden = (chat?.questions.length ?? 0) < 2 || reviewing || Boolean(chat?.saved);
+    continueChat.hidden = reviewing || Boolean(chat?.saved)
+      || chat?.messages.at(-1)?.role !== "savedExperience" || Boolean(chat.questions.length);
+    continueChat.disabled = busy || Boolean(answer) || (!provider && !hasPendingReply());
+    showDraft.disabled = skipQuestion.disabled = busy;
+    save.hidden = backToChat.hidden = !reviewing;
+    save.disabled = busy || !proposal?.hasSelection();
+    backToChat.disabled = review.inert = busy;
+    saved.hidden = !chat?.saved;
+    saved.disabled = busy;
+    status.textContent = operation === "reply" ? tr("Ждём ответа ИИ…", "Waiting for the AI…")
+      : operation === "save" ? tr("Сохраняем опыт…", "Saving experience…")
+        : operation === "write" ? tr("Сохраняем переписку…", "Saving conversation…")
+          : operation === "open" ? tr("Открываем чат…", "Opening chat…")
+            : operation === "review" || operation === "resolve" ? tr("Сверяем с сохранённым опытом…", "Checking saved experience…") : "";
+    input.style.height = "auto";
+    if (!form.hidden && input.value) input.style.height = `${input.scrollHeight}px`;
+  }
+
+  function scrollToLatest() {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  function message({text, role}) {
+    const user = role === "user";
+    const turn = node("div", null, user ? "experience-chat-turn from-user" : "experience-chat-turn");
+    const label = user ? tr("Вы", "You") : role === "savedExperience"
+      ? tr("Из сохранённого опыта", "From saved experience") : tr("Помощник", "Assistant");
+    turn.append(node("strong", label), node("p", text));
+    history.append(turn);
+    return turn;
+  }
+
+  function renderConversation() {
+    history.replaceChildren();
+    for (const entry of chat?.messages ?? []) message(entry);
+    if (chat?.saved) {
+      const {added, existing} = chat.saved;
+      const count = tr(`Добавлено записей — ${added}.`, `Records added — ${added}.`);
+      const duplicates = existing ? tr(` Уже есть — ${existing}.`, ` Already present — ${existing}.`) : "";
+      message({role:"assistant", text:count + duplicates});
+    }
+  }
+
+  function clearReview() {
+    proposal = undefined;
+    reviewMatches = undefined;
+    reviewEdited = false;
+    review.replaceChildren();
+    review.hidden = true;
+  }
+
+  function setChat(nextId, nextChat, nextRevision) {
+    id = nextId;
+    revision = nextRevision;
+    chat = nextChat;
+    mayReload = false;
+    pendingReply = undefined;
+    input.value = "";
+    clearReview();
+    renderConversation();
+    syncHistorySelection();
+  }
+
+  function requestSwitch(nextId) {
+    syncHistorySelection();
+    const reload = nextId != null && id === nextId;
+    if (operation || (reload && !mayReload)) return;
+    if (!reviewEdited && (reload || (!input.value.trim() && !pendingReply))) return openChat(nextId);
+    switchToId = nextId;
+    confirmReset.hidden = false;
+    cancelReset.focus();
+  }
+
+  async function openChat(nextId) {
+    if (operation) return;
+    confirmReset.hidden = true;
+    error.textContent = "";
+    if (nextId == null) {
+      setChat(null);
+      sync();
       input.focus();
       return;
     }
-    if (nextClarifications.some(({answer}) => length(answer) > maxAnswerChars)) {
-      errors.textContent = t.answerTooLong;
-      return;
-    }
-    const total = nextClarifications.reduce((n, {question, answer}) => n + length(question) + length(answer), length(text));
-    if (total > maxRequestChars) {
-      errors.textContent = t.tooLong;
-      return;
-    }
-    pending = true;
-    status.textContent = t.generating;
+    await run("open", async () => {
+      const unsent = nextId === id ? input.value : "";
+      const result = await invoke("experience_chat_get", {id:nextId});
+      setChat(nextId, result.chat, result.revision);
+      if (!chat.saved) input.value = unsent;
+      operation = "resolve";
+      sync();
+      await resolveSavedQuestion();
+      if (element.isConnected) scroller.focus({preventScroll:true});
+    });
+  }
+
+  function canResolveSavedQuestion() {
+    return id != null && Boolean(chat?.questions.length) && !chat.saved && !input.value.trim()
+      && !pendingReply && !reviewEdited;
+  }
+
+  async function resolveSavedQuestion() {
+    if (!canResolveSavedQuestion()) return;
+    const result = await invoke("experience_chat_resolve_saved_question", {id, revision});
+    if (!result) return;
+    const newMessages = result.chat.messages.slice(chat.messages.length);
+    chat = result.chat;
+    revision = result.revision;
+    setChatList(result.chats);
+    for (const entry of newMessages) message(entry);
+  }
+
+  async function run(action, work) {
+    error.textContent = "";
+    confirmReset.hidden = true;
+    operation = action;
     sync();
-    let focus;
     try {
-      const response = await invoke("ai_draft_experience", {...provider, text, language: lang, clarifications: nextClarifications});
-      if (!dialog.open) return;
-      const {workplaces, projects, achievements, cases} = response.draft;
-      const hasDraft = [workplaces, projects, achievements, cases].some(items => items?.length);
-      if (!hasDraft && !response.questions.length) {
-        errors.textContent = t.empty;
-        return;
-      }
-      clarifications = nextClarifications;
-      review.replaceChildren();
-      proposal = hasDraft ? buildImportReview(review, {workplaces, projects, achievements, cases}, tr, sync, true) : undefined;
-      source.open = false;
-      sourceActions.hidden = true;
-      if (response.questions.length) {
-        focus = showQuestions(response.questions, hasDraft);
-      } else {
-        showReview();
-        focus = review;
-      }
+      await work();
     } catch (cause) {
-      if (dialog.open) errors.textContent = providerError(cause, lang);
-    } finally {
-      pending = false;
-      if (dialog.open) {
-        status.textContent = review.hidden ? "" : t.ready;
-        sync();
-        focus?.focus();
+      if (id != null && !chat.saved && ["write", "save", "review", "resolve"].includes(operation)) {
+        mayReload = true;
+        syncHistorySelection();
       }
+      error.textContent = providerError(cause, lang);
+    } finally {
+      operation = "";
+      sync();
+      if (action !== "resolve" || review.hidden) scrollToLatest();
     }
   }
 
-  input.oninput = () => {
-    clarifications = [];
-    proposal = undefined;
-    sourceActions.hidden = false;
-    questions.hidden = review.hidden = true;
-    questions.replaceChildren();
-    review.replaceChildren();
-    status.textContent = errors.textContent = "";
+  async function persist(nextChat) {
+    const args = id == null ? {chat:nextChat} : {id, revision, chat:nextChat};
+    const result = await invoke("experience_chat_save", args);
+    id = result.id;
+    revision = result.revision;
+    chat = nextChat;
+    mayReload = false;
+    setChatList(result.chats);
+  }
+
+  async function nextQuestion() {
+    if (skipQuestion.disabled || skipQuestion.hidden) return;
+    const questions = chat.questions.slice(1);
+    const nextMessage = {role:"assistant", text:questions[0]};
+    await run("write", async () => {
+      await persist({...chat, questions, messages:[...chat.messages, nextMessage]});
+      pendingReply = undefined;
+      message(nextMessage);
+      await resolveSavedQuestion();
+      input.focus({preventScroll:true});
+    });
+  }
+
+  async function openReview() {
+    if (!chat?.draft || operation || chat.saved) return;
+    if (!proposal) {
+      await run("review", async () => {
+        reviewMatches = await invoke("experience_chat_matches", {id, revision});
+        proposal = buildImportReview(review, chat.draft, tr, sync, true, reviewMatches);
+      });
+      if (!proposal) return;
+    }
+    confirmReset.hidden = true;
+    error.textContent = "";
+    review.hidden = false;
     sync();
-  };
-  generate.onclick = () => request([]);
-  save.onclick = async () => {
-    if (save.disabled || !dialog.open) return;
-    const draft = proposal.read();
-    if (!draft) {
-      errors.textContent = t.incomplete;
+    review.focus({preventScroll:true});
+    review.scrollIntoView?.({block:"start"});
+  }
+
+  function hasPendingReply(answer) {
+    return Boolean(pendingReply && pendingReply.answer === answer);
+  }
+
+  function sendMessage(event) {
+    event.preventDefault();
+    if (send.disabled || form.hidden) return;
+    return requestReply({role:"user", text:input.value.trim()});
+  }
+
+  async function requestReply(userMessage) {
+    const options = vacancyAnalysisOptions(getAiPreferences());
+    const draftText = input.value;
+    const answer = userMessage?.text;
+    const source = chat?.source;
+    const text = source || answer;
+    const clarifications = [...(chat?.clarifications ?? [])];
+    if (source && userMessage) {
+      clarifications.push({
+        question: chat.questions[0] || tr("Что добавить или исправить?", "What should be added or corrected?"), answer,
+      });
+    }
+    const total = clarifications.reduce((n, entry) => n + length(entry.question) + length(entry.answer), length(text));
+    if (source && userMessage && length(answer) > maxAnswerChars) {
+      error.textContent = tr("Сократите ответ до 2 000 символов.", "Shorten the answer to 2,000 characters.");
       return;
     }
-    errors.textContent = "";
-    saving = true;
-    status.textContent = t.saving;
-    sync();
-    let result;
-    try {
-      result = await invoke("apply_cv_import", {draft});
-    } catch (cause) {
-      errors.textContent = providerError(cause, lang);
-      status.textContent = t.ready;
-      saving = false;
-      sync();
+    if (total > maxRequestChars) {
+      error.textContent = source ? tr("Достигнут лимит чата в 32 000 символов. Сократите ответ или начните новый чат с более коротким описанием.",
+        "This chat has reached its 32,000-character limit. Shorten your reply or start a new chat with a shorter description.")
+        : tr("Сократите описание до 32 000 символов.", "Shorten the description to 32,000 characters.");
       return;
     }
-    dialog.close();
-    notice?.([
-      tr(`Добавлено записей — ${result.added}`, `Records added — ${result.added}`),
-      result.existing ? tr(`уже есть — ${result.existing}`, `already present — ${result.existing}`) : "",
-    ].filter(Boolean).join(" · "));
-    try {
-      await afterSave?.(draft);
-    } catch (cause) {
-      notice?.(providerError(cause, lang));
+    const retry = hasPendingReply(answer);
+    input.value = "";
+    await run(retry ? "write" : "reply", async () => {
+      const turn = userMessage && message(userMessage);
+      if (turn) turn.className += " is-pending";
+      empty.hidden = true;
+      input.focus({preventScroll:true});
+      scrollToLatest();
+      try {
+        if (!retry) {
+          const {draft, questions} = await invoke("ai_draft_experience", {...options, text, language:lang, clarifications});
+          const records = Object.fromEntries(recordTypes.map(key => [key, draft[key] ?? []]));
+          const hasDraft = recordTypes.some(key => records[key].length);
+          if (!hasDraft && !questions.length) {
+            throw new Error(tr("Добавьте больше деталей о своём опыте.", "Add more detail about your experience."));
+          }
+          const reply = {
+            role:"assistant",
+            text:questions[0] || tr("Черновик готов. Проверьте карточки перед сохранением.", "The draft is ready. Review the records before saving."),
+          };
+          const messages = [...(chat?.messages ?? [])];
+          if (userMessage) messages.push(userMessage);
+          messages.push(reply);
+          pendingReply = {answer, chat:{
+            source:text, questions, clarifications, draft:hasDraft ? records : userMessage ? null : chat.draft,
+            saved:null, messages,
+          }};
+        }
+        operation = "write";
+        sync();
+        await persist(pendingReply.chat);
+      } catch (cause) {
+        turn?.remove();
+        input.value = draftText;
+        throw cause;
+      }
+      clearReview();
+      if (turn) turn.className = "experience-chat-turn from-user";
+      message(chat.messages.at(-1));
+      pendingReply = undefined;
+    });
+    if (element.isConnected) input.focus({preventScroll:true});
+  }
+
+  async function saveDraft() {
+    if (save.disabled || review.hidden) return;
+    const selected = proposal.read();
+    if (!selected) {
+      error.textContent = tr("Заполните обязательные поля выбранных карточек.", "Fill in the required fields of the selected records.");
+      return;
     }
+    const tab = recordTypes.find(key => selected[key].some(item => !Object.hasOwn(reviewMatches?.[key] ?? {}, item.key)))
+      ?? recordTypes.find(key => selected[key].length);
+    await run("save", async () => {
+      const result = await invoke("experience_chat_apply", {id, revision, draft:selected, tab, matches:reviewMatches});
+      setChat(id, result.chat, result.revision);
+      setChatList(result.chats);
+      await afterSave?.();
+    });
+    if (chat.saved && element.isConnected) saved.focus();
+  }
+
+  historySelect.onchange = () => {
+    if (historySelect.value) return requestSwitch(Number(historySelect.value));
   };
-  close.onclick = () => { if (!saving) dialog.close(); };
-  dialog.oncancel = event => { if (saving) event.preventDefault(); };
-  dialog.onclose = () => dialog.remove();
-  sync();
-  dialog.showModal();
-  input.focus();
+  review.oninput = review.onchange = () => { reviewEdited = true; };
+  input.oninput = sync;
+  input.onkeydown = event => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) sendMessage(event);
+  };
+  form.onsubmit = sendMessage;
+
+  function activate(language) {
+    const languageChanged = lang !== language;
+    lang = language;
+    if (languageChanged && !operation) renderConversation();
+    heading.textContent = uiText(lang, "experienceChat");
+    restart.textContent = tr("Новый чат", "New chat");
+    resetPrompt.textContent = tr("Несохранённые изменения будут потеряны. Продолжить?", "Unsaved changes will be lost. Continue?");
+    cancelReset.textContent = tr("Отмена", "Cancel");
+    confirm.textContent = tr("Продолжить", "Continue");
+    historySelect.setAttribute("aria-label", tr("История чатов", "Chat history"));
+    renderHistory();
+    emptyTitle.textContent = tr("Расскажите о своём опыте", "Tell us about your experience");
+    emptyHint.textContent = tr("Опишите задачу, свои действия и результат. ИИ уточнит детали и предложит карточки для раздела «Опыт».",
+      "Describe the task, what you did and the outcome. AI will clarify details and suggest experience records.");
+    scroller.setAttribute("aria-label", tr("Переписка и черновик", "Conversation and draft"));
+    history.setAttribute("aria-label", tr("Переписка", "Conversation"));
+    review.setAttribute("aria-label", tr("Карточки опыта", "Experience records"));
+    input.setAttribute("aria-label", tr("Сообщение", "Message"));
+    shortcut.textContent = tr("Shift+Enter — новая строка", "Shift+Enter for a new line");
+    send.textContent = tr("Отправить", "Send");
+    showDraft.textContent = tr("Посмотреть черновик", "Review draft");
+    skipQuestion.textContent = tr("Следующий вопрос", "Next question");
+    continueChat.textContent = tr("Продолжить с ИИ", "Continue with AI");
+    backToChat.textContent = tr("Вернуться в чат", "Back to chat");
+    save.textContent = tr("Сохранить выбранное", "Save selected");
+    saved.textContent = tr("Открыть опыт", "Open experience");
+    settings.textContent = tr("Открыть настройки", "Open settings");
+    sync();
+    if (review.hidden) scrollToLatest();
+    const historyReady = loadHistory();
+    if (!operation && !error.textContent && confirmReset.hidden && canResolveSavedQuestion()) {
+      return Promise.all([historyReady, run("resolve", resolveSavedQuestion)]);
+    }
+    return historyReady;
+  }
+
+  return {element, activate};
 }

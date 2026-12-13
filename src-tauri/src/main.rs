@@ -1,17 +1,20 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
+mod ai_preferences;
 mod backup_files;
 mod boards;
 mod catalog;
 mod catalog_commands;
 mod catalog_publish;
 mod cv_file;
+mod experience_chat;
 mod experience_commands;
 mod headhunter;
 mod intake;
 mod job_boards;
 mod linkedin;
 mod linkedin_searches;
+mod scheduled_sources;
 mod source_requests;
 mod store;
 mod telegram;
@@ -53,6 +56,10 @@ fn save_vacancy(
     with_db(db, |conn| {
         store::save_job_with_details(conn, item, details.as_ref())
     })
+}
+#[tauri::command]
+fn delete_vacancy(db: Db<'_>, id: i64) -> Result<(), String> {
+    with_db(db, |conn| store::delete_job(conn, id))
 }
 #[tauri::command]
 fn save_case(
@@ -188,6 +195,7 @@ fn main() {
         .manage(telegram_channels::Scans::default())
         .manage(linkedin_searches::Runs::default())
         .manage(vacancy_searches::Runs::default())
+        .manage(scheduled_sources::Runs::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
@@ -202,17 +210,24 @@ fn main() {
             let conn = store::open(&path.join("careerassist.sqlite3"))?;
             source_requests::restore(&conn)?;
             app.manage(Mutex::new(conn));
-            linkedin_searches::start(app.handle().clone());
-            vacancy_searches::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ai_preferences::load_ai_preferences,
+            ai_preferences::save_ai_preferences,
             ai::ai_rewrite,
             ai::cv::ai_parse_cv,
             ai::experience::ai_draft_experience,
+            experience_chat::experience_chat_list,
+            experience_chat::experience_chat_get,
+            experience_chat::experience_chat_resolve_saved_question,
+            experience_chat::experience_chat_matches,
+            experience_chat::experience_chat_save,
+            experience_chat::experience_chat_apply,
             ai::vacancy::ai_analyze_vacancy,
             ai::ai_test_connection,
             ai::ai_codex_account,
+            ai::ai_codex_models,
             ai::ai_login_codex,
             ai::ai_logout_codex,
             catalog_commands::catalog_list,
@@ -244,6 +259,12 @@ fn main() {
             vacancy_searches::scan_vacancy_search,
             vacancy_searches::vacancy_search_inbox,
             vacancy_searches::dismiss_vacancy_search_posts,
+            scheduled_sources::scheduled_sources,
+            scheduled_sources::save_scheduled_source,
+            scheduled_sources::set_scheduled_source_mode,
+            scheduled_sources::scan_scheduled_source,
+            scheduled_sources::sync_scheduled_sources,
+            scheduled_sources::remove_scheduled_source,
             intake::save_intake,
             intake::vacancy_analysis,
             intake::save_vacancy_analysis,
@@ -258,6 +279,7 @@ fn main() {
             library,
             vacancy_cards,
             save_vacancy,
+            delete_vacancy,
             save_case,
             report,
             experience_commands::list_experience,

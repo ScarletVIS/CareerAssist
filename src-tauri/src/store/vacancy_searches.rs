@@ -20,8 +20,6 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    pub(crate) const ALL: [Self; 3] = [Self::Hh, Self::Geekjob, Self::Getmatch];
-
     fn key(self) -> &'static str {
         match self {
             Self::Hh => "hh",
@@ -62,7 +60,6 @@ pub(crate) struct Settings<'a> {
     pub(crate) interval_minutes: i64,
     pub(crate) limit: u32,
     pub(crate) enabled: bool,
-    pub(crate) contact: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,7 +70,6 @@ pub(crate) struct Search {
     interval_minutes: i64,
     limit: u32,
     enabled: bool,
-    contact: Option<String>,
     next_at: i64,
     last_error: Option<String>,
     pending: i64,
@@ -84,14 +80,13 @@ pub(crate) struct Claim {
     pub(crate) provider: Provider,
     pub(crate) input: String,
     pub(crate) limit: u32,
-    pub(crate) contact: Option<String>,
     pub(crate) known: HashSet<String>,
     revision: i64,
 }
 
 fn search_sql(predicate: &str) -> String {
     format!(
-        "SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,s.contact,
+        "SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
                 CASE WHEN s.enabled=1 THEN MAX(s.next_at,c.blocked_until) ELSE s.next_at END,
                 s.last_error,
                 (SELECT count(*) FROM vacancy_search_post p WHERE p.search_id=s.id AND {PENDING})
@@ -107,10 +102,9 @@ fn read_search(row: &rusqlite::Row<'_>) -> rusqlite::Result<Search> {
         interval_minutes: row.get(2)?,
         limit: row.get(3)?,
         enabled: row.get(4)?,
-        contact: row.get(5)?,
-        next_at: row.get(6)?,
-        last_error: row.get(7)?,
-        pending: row.get(8)?,
+        next_at: row.get(5)?,
+        last_error: row.get(6)?,
+        pending: row.get(7)?,
     })
 }
 
@@ -141,10 +135,12 @@ pub(crate) fn save(
     }
     let next_at = base_time.saturating_add(settings.interval_minutes * 60);
     let provider = settings.provider.key();
+    // The v12 schema requires a non-NULL contact for hh.ru.
+    let legacy_contact = (settings.provider == Provider::Hh).then_some("");
     let fields = params![
         provider,
         settings.input,
-        settings.contact,
+        legacy_contact,
         settings.interval_minutes,
         settings.limit,
         settings.enabled,
@@ -194,6 +190,7 @@ pub(crate) fn block_until(conn: &Connection, provider: Provider, until: i64) -> 
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn due(conn: &Connection, provider: Provider, now: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
         "SELECT s.id FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
@@ -208,7 +205,7 @@ pub(crate) fn due(conn: &Connection, provider: Provider, now: i64) -> Result<Vec
 pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Result<Option<Claim>> {
     let mut saved = conn
         .query_row(
-            "SELECT s.provider,s.input,s.contact,s.result_limit,s.revision
+            "SELECT s.provider,s.input,s.result_limit,s.revision
              FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
              WHERE s.id=?1 AND (?3 OR (s.enabled=1 AND s.next_at<=?2 AND c.blocked_until<=?2))",
             params![id, now, manual],
@@ -217,10 +214,9 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
                     id,
                     provider: row.get(0)?,
                     input: row.get(1)?,
-                    contact: row.get(2)?,
-                    limit: row.get(3)?,
+                    limit: row.get(2)?,
                     known: HashSet::new(),
-                    revision: row.get(4)?,
+                    revision: row.get(3)?,
                 })
             },
         )

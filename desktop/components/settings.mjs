@@ -4,26 +4,36 @@ import {text} from "../i18n.mjs";
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
 const themeKey = "careerassist.theme";
 const vacancyLayoutKey = "careerassist.vacancyLayout";
-const aiPreferencesKey = "careerassist.aiPreferences";
+const legacyAiPreferencesKey = "careerassist.aiPreferences";
 const telegramAnalysisKey = "careerassist.telegramAnalysisChannels";
+const aiProviders = ["ollama", "codex", "claude"];
 
 function publicAiPreferences(data) {
   return {
-    provider: ["ollama", "codex", "claude"].includes(data?.provider) ? data.provider : "ollama",
+    provider: aiProviders.includes(data?.provider) ? data.provider : "ollama",
     models: {
       ollama: typeof data?.models?.ollama === "string" ? data.models.ollama : "",
       claude: typeof data?.models?.claude === "string" ? data.models.claude : "",
+      codex: typeof data?.models?.codex === "string" ? data.models.codex : "",
     },
   };
 }
 
-export function openSettings(storage, root) {
-  let storedAi;
-  try { storedAi = JSON.parse(storage.getItem(aiPreferencesKey)); }
-  catch { storedAi = null; }
-  const savedAi = publicAiPreferences(storedAi);
-  let lastSavedAi = JSON.stringify(savedAi);
-  let aiPreferences = {...savedAi, apiKey: ""};
+export async function openSettings(storage, root, invoke) {
+  let legacyAi;
+  try {
+    const stored = JSON.parse(storage.getItem(legacyAiPreferencesKey));
+    if (aiProviders.includes(stored?.provider)) legacyAi = publicAiPreferences(stored);
+  } catch { /* Ignore unreadable preferences from older versions. */ }
+  let preferences = legacyAi ?? publicAiPreferences();
+  let lastSavedAi;
+  try {
+    const saved = await invoke("load_ai_preferences", {legacy: legacyAi ?? null});
+    preferences = saved ? publicAiPreferences(saved) : preferences;
+    lastSavedAi = JSON.stringify(preferences);
+  } catch (cause) { console.error(cause); }
+  let aiPreferences = {...preferences, apiKey: ""};
+  let saveQueue = Promise.resolve();
   let storedChannels;
   try { storedChannels = JSON.parse(storage.getItem(telegramAnalysisKey)); }
   catch { storedChannels = null; }
@@ -62,10 +72,13 @@ export function openSettings(storage, root) {
       const preferences = publicAiPreferences(data);
       aiPreferences = {...preferences, apiKey: data.apiKey ?? ""};
       const serialized = JSON.stringify(preferences);
-      if (serialized !== lastSavedAi) {
-        storage.setItem(aiPreferencesKey, serialized);
+      const saved = saveQueue.then(async () => {
+        if (serialized === lastSavedAi) return;
+        await invoke("save_ai_preferences", {preferences});
         lastSavedAi = serialized;
-      }
+      });
+      saveQueue = saved.catch(() => {});
+      return saved;
     },
   };
 }
@@ -113,23 +126,25 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
     selectField("settings-theme", t("theme"), themeOptions, settings.theme, settings.setTheme),
     languageField);
 
-  const controls = createProviderFields(lang);
+  const controls = createProviderFields(lang, true);
   const {request, status} = controls;
   request.textContent = t("checkAi");
   const keyHelp = document.createElement("p");
   keyHelp.id = "settings-ai-key-help";
   keyHelp.textContent = t("aiKeySession");
   controls.key.setAttribute("aria-describedby", keyHelp.id);
+  let saveRequest = 0;
   const provider = bindProvider(controls,
     {invoke, lang, isCurrent, aiPreferences: settings.aiPreferences, managePreferences: true, showAccount: true,
       onBusy: busy => { languageSelect.disabled = busy; }},
-    () => {
+    async () => {
+      const current = ++saveRequest;
       keyHelp.hidden = controls.keyField.hidden;
+      status.textContent = "";
       try {
-        settings.setAiPreferences(provider.preferences());
-        status.textContent = "";
+        await settings.setAiPreferences(provider.preferences());
       } catch {
-        status.textContent = t("settingsSaveFailed");
+        if (current === saveRequest && isCurrent()) status.textContent = t("settingsSaveFailed");
       }
     });
   keyHelp.hidden = controls.keyField.hidden;

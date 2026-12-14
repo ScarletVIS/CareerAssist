@@ -1,0 +1,56 @@
+#task-notifications-count {
+  min-width: 1.35rem;
+  padding: .05rem .35rem;
+  border-radius: var(--radius-pill);
+  color: var(--primary-ink);
+  background: var(--primary);
+  font-size: .73rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+#task-notifications-empty {
+  margin-top: .85rem;
+  color: var(--sub);
+}
+
+#task-notifications-list {
+  max-block-size: min(56vh, 27rem);
+  overflow: auto;
+  margin: .9rem -.25rem 0;
+  padding: 0 .25rem;
+  list-style: none;
+}
+
+#task-notifications-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .5rem .9rem;
+  padding: .8rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+#task-notifications-list h3 {
+  font-size: .95rem;
+  overflow-wrap: anywhere;
+}
+
+#task-notifications-list p, #task-notifications-list time {
+  color: var(--sub);
+  font-size: .82rem;
+}
+
+#task-notifications-list p {
+  margin-top: .2rem;
+  overflow-wrap: anywhere;
+}
+
+#task-notifications-list button {
+  justify-self: start;
+  margin-bottom: .2rem;
+}
+
+@media (max-width: 420px) {
+  #task-notifications-list li { grid-template-columns: minmax(0, 1fr); }
+}

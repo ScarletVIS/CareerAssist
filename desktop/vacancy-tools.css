@@ -1,7 +1,8 @@
 /* Documents */
-.document-workspace, .document-history, .document-version[open] {
+.document-workspace { container-type: inline-size; }
+.document-workspace, .document-history, .document-reader, .document-ai-proposal {
   display: grid;
-  gap: .85rem;
+  gap: 1rem;
   min-width: 0;
 }
 .document-workspace .card, .vacancy-chat-layout .card, .report .card {
@@ -16,11 +17,92 @@
   color: var(--sub);
   margin: 0;
 }
-.document-version { border-top: 1px solid var(--line); padding-block-start: .55rem; }
-.document-version > summary small { margin-inline-start: auto; font-weight: 400; text-align: end; }
-.document-version > summary strong { font-size: .95rem; }
-.document-workspace textarea { line-height: 1.6; }
-.document-version textarea { background: var(--inset); }
+.document-history-layout, .document-edit-panels {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 1rem;
+}
+.document-version-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: .4rem;
+  min-width: 0;
+}
+.document-version-option {
+  display: grid;
+  gap: .2rem;
+  min-width: 0;
+  padding: .65rem .8rem;
+  background: var(--inset);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.document-version-option small { font-size: .78rem; }
+.document-version-option[aria-current="true"] {
+  border-color: var(--accent);
+  background: var(--active);
+  color: var(--accent);
+}
+.document-reader, .document-ai-proposal {
+  padding: clamp(.85rem, 1.5vw, 1.4rem);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inset);
+  background: var(--inset);
+}
+.document-reader-header {
+  display: grid;
+  gap: .25rem;
+  padding-block-end: .75rem;
+  border-block-end: 1px solid var(--line);
+}
+.document-prose {
+  max-inline-size: 72ch;
+  min-width: 0;
+  color: var(--ink);
+  font-size: .96rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.document-reader > .actions {
+  padding-block-start: .75rem;
+  border-block-start: 1px solid var(--line);
+}
+.document-edit .document-draft-field {
+  min-width: 0;
+  gap: .45rem;
+}
+.document-draft-field textarea {
+  min-block-size: 13rem;
+  max-inline-size: 76ch;
+  padding: .75rem .9rem;
+  font-size: .96rem;
+  line-height: 1.65;
+  resize: vertical;
+}
+.document-ai-proposal { border-inline-start: 3px solid var(--accent); }
+.document-ai-proposal h3 { color: var(--accent); }
+.document-ai-proposal .document-prose { max-block-size: 36rem; overflow-y: auto; }
+.document-ai-actions { gap: .55rem .8rem; }
+.document-ai-actions [role="status"] { color: var(--sub); font-size: .875rem; }
+.document-ai-actions [role="status"]:empty { margin: 0; }
+.document-sources { color: var(--sub); font-size: .875rem; }
+.document-sources ul { padding-inline-start: 1.35rem; margin: .35rem 0 0; }
+.document-delete-confirmation p { margin-block: .75rem; }
+.document-workspace .document-delete { color: var(--error); }
+@container (min-width: 49rem) {
+  .document-history-layout { grid-template-columns: minmax(13rem, 1fr) minmax(0, 3fr); }
+  .document-version-list { grid-template-columns: minmax(0, 1fr); }
+  .document-edit-panels.has-proposal {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: max-content 1fr;
+    grid-template-areas: "draft proposal" "controls proposal";
+  }
+  .document-edit-panels.has-proposal .document-draft-field { grid-area: draft; }
+  .document-edit-panels.has-proposal .document-ai-actions { grid-area: controls; }
+  .document-edit-panels.has-proposal .document-ai-proposal { grid-area: proposal; }
+}
 .document-case-options {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
@@ -69,11 +151,9 @@
 /* Vacancy report */
 .report { display: grid; min-width: 0; gap: 1rem; }
 .report > .summary { margin: 0; }
-.report-sections { display: grid; align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); gap: 1rem; }
 .report .report-section { display: grid; gap: .6rem; min-width: 0; }
 .report-section > :is(h2, p), .report .vacancy-report-description > p { margin: 0; }
 .report .vacancy-report-description p { margin-top: .65rem; }
-.report .report-section article { padding-bottom: 0; }
 .report .requirements li { grid-template-columns: minmax(0, .7fr) minmax(0, 1.3fr); }
 .report .requirements li:last-child { border-bottom: 0; }
 .report-source p { white-space: pre-wrap; }

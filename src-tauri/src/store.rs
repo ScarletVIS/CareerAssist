@@ -35,7 +35,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 22;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -60,6 +60,18 @@ fn initialize(conn: &mut Connection) -> Result<()> {
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
     }
+    migrate_through_v20(&tx, version)?;
+    if version < 21 {
+        tx.execute_batch(include_str!("schema-v21.sql"))?;
+    }
+    if version < 22 {
+        tx.execute_batch(include_str!("schema-v22.sql"))?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_through_v20(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
     }
@@ -94,7 +106,7 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 10 {
         tx.execute_batch(include_str!("schema-v10.sql"))?;
-        intake::backfill_dedup_keys(&tx)?;
+        intake::backfill_dedup_keys(tx)?;
     }
     if version < 11 {
         tx.execute_batch(include_str!("schema-v11.sql"))?;
@@ -140,8 +152,17 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 20 {
         tx.execute_batch(include_str!("schema-v20.sql"))?;
     }
-    tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+fn open_v20_fixture(path: &Path) -> Connection {
+    let mut conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = conn.transaction().unwrap();
+    migrate_through_v20(&tx, 0).unwrap();
+    tx.commit().unwrap();
+    conn
 }
 
 #[cfg(test)]

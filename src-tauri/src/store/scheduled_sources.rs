@@ -3,7 +3,7 @@ use super::{
     intake::{self, Draft, Review},
     linkedin_searches, telegram_channels, vacancy_inbox, vacancy_searches,
 };
-use crate::{headhunter, job_boards, linkedin, telegram::channel_name};
+use crate::{linkedin, telegram::channel_name};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,9 @@ pub(crate) enum Provider {
     Hh,
     Geekjob,
     Getmatch,
+    Greenhouse,
+    Lever,
+    Ashby,
     Telegram,
 }
 
@@ -26,15 +29,22 @@ impl Provider {
             Self::Hh => "hh",
             Self::Geekjob => "geekjob",
             Self::Getmatch => "getmatch",
+            Self::Greenhouse => "greenhouse",
+            Self::Lever => "lever",
+            Self::Ashby => "ashby",
             Self::Telegram => "telegram",
         }
+    }
+
+    pub(crate) fn is_company_board(self) -> bool {
+        matches!(self, Self::Greenhouse | Self::Lever | Self::Ashby)
     }
 
     fn table(self) -> &'static str {
         match self {
             Self::Linkedin => "linkedin_search",
             Self::Telegram => "telegram_channel",
-            Self::Hh | Self::Geekjob | Self::Getmatch => "vacancy_search",
+            _ => "vacancy_search",
         }
     }
 
@@ -43,6 +53,9 @@ impl Provider {
             Self::Hh => Some(vacancy_searches::Provider::Hh),
             Self::Geekjob => Some(vacancy_searches::Provider::Geekjob),
             Self::Getmatch => Some(vacancy_searches::Provider::Getmatch),
+            Self::Greenhouse => Some(vacancy_searches::Provider::Greenhouse),
+            Self::Lever => Some(vacancy_searches::Provider::Lever),
+            Self::Ashby => Some(vacancy_searches::Provider::Ashby),
             Self::Linkedin | Self::Telegram => None,
         }
     }
@@ -63,6 +76,9 @@ impl rusqlite::types::FromSql for Provider {
             "hh" => Ok(Self::Hh),
             "geekjob" => Ok(Self::Geekjob),
             "getmatch" => Ok(Self::Getmatch),
+            "greenhouse" => Ok(Self::Greenhouse),
+            "lever" => Ok(Self::Lever),
+            "ashby" => Ok(Self::Ashby),
             "telegram" => Ok(Self::Telegram),
             _ => Err(rusqlite::types::FromSqlError::InvalidType),
         }
@@ -82,6 +98,7 @@ pub(crate) enum Mode {
 pub(crate) enum CheckPhase {
     Fetching,
     Analyzing,
+    Saving,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -142,7 +159,7 @@ fn source_query() -> String {
             CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END AS blocked_until
          FROM linkedin_search s CROSS JOIN linkedin_cooldown c
          UNION ALL
-         SELECT s.provider,s.id,s.name,s.input,'',s.interval_minutes,
+         SELECT s.provider,s.id,s.name,s.input,s.filter,s.interval_minutes,
             s.result_limit,s.enabled,s.stopped,s.last_run,s.last_added,s.last_error,
             (SELECT count(*) FROM vacancy_search_post p
              WHERE p.search_id=s.id AND p.draft IS NOT NULL AND {NOT_IMPORTED}),
@@ -164,13 +181,15 @@ fn source_query() -> String {
 }
 
 fn read_source(row: &Row<'_>) -> rusqlite::Result<Source> {
+    let provider = row.get(0)?;
     let mode = match (row.get(7)?, row.get(8)?) {
         (_, true) => Mode::Stopped,
         (true, false) => Mode::Active,
         (false, false) => Mode::Paused,
     };
+    let last_error = row.get(11)?;
     Ok(Source {
-        provider: row.get(0)?,
+        provider,
         id: row.get(1)?,
         name: row.get(2)?,
         query: row.get(3)?,
@@ -181,7 +200,11 @@ fn read_source(row: &Row<'_>) -> rusqlite::Result<Source> {
         last_run: row.get(9)?,
         last_found: row.get(14)?,
         last_added: row.get(10)?,
-        last_error: row.get(11)?,
+        last_error: if provider == Provider::Linkedin {
+            linkedin_searches::last_check_error(last_error)
+        } else {
+            last_error
+        },
         pending: row.get(12)?,
         next_run: if mode == Mode::Active {
             row.get(13)?
@@ -217,6 +240,13 @@ pub(crate) fn get(conn: &Connection, provider: Provider, id: i64) -> Result<Sour
     .ok_or_else(|| NOT_FOUND.into())
 }
 
+pub(super) fn validate_filter(filter: &str) -> Result<()> {
+    if filter.chars().count() > 200 || filter.chars().any(char::is_control) {
+        return Err("Введите фильтр длиной до 200 символов в одной строке. / Enter a single-line filter up to 200 characters.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Result<Source> {
     let provider = settings.provider;
     let name = settings.name.trim();
@@ -228,18 +258,10 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
     }
     let query = settings.query.trim();
     if settings.id.is_none() {
-        match provider {
-            Provider::Linkedin => {
-                linkedin::search_url(query, settings.limit)?;
-            }
-            Provider::Hh => headhunter::validate_scheduled_search(query, settings.limit)?,
-            Provider::Geekjob => {
-                job_boards::validate_search(job_boards::Provider::Geekjob, query, settings.limit)?
-            }
-            Provider::Getmatch => {
-                job_boards::validate_search(job_boards::Provider::Getmatch, query, settings.limit)?
-            }
-            Provider::Telegram => {}
+        if let Some(board) = provider.vacancy_provider() {
+            crate::vacancy_searches::validate(board, query, settings.limit)?;
+        } else if provider == Provider::Linkedin {
+            linkedin::search_url(query, settings.limit)?;
         }
     }
     let channel = (provider == Provider::Telegram)
@@ -295,11 +317,20 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
             return Err("Укажите интервал от 30 минут до 7 суток. / Enter an interval from 30 minutes to 7 days.".into());
         }
         let current_id = existing.as_ref().map(|source| source.id);
-        let changed = existing
-            .as_ref()
-            .is_none_or(|source| source.interval != interval || source.limit != limit);
+        let filter = settings.filter.trim();
+        if provider.is_company_board() {
+            validate_filter(filter)?;
+        }
+        let filter_changed = provider.is_company_board()
+            && existing
+                .as_ref()
+                .is_some_and(|source| source.filter != filter);
+        let changed = filter_changed
+            || existing
+                .as_ref()
+                .is_none_or(|source| source.interval != interval || source.limit != limit);
         let id = if changed {
-            let base_time = if current_id.is_some() {
+            let base_time = if current_id.is_some() && !filter_changed {
                 now
             } else {
                 now.saturating_sub(interval * 60)
@@ -327,6 +358,16 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
         } else {
             current_id.ok_or(NOT_FOUND)?
         };
+        if provider.is_company_board() {
+            tx.execute(
+                "UPDATE vacancy_search SET filter=?2 WHERE id=?1",
+                params![id, filter],
+            )?;
+            if filter_changed {
+                discard_nonmatching_board_posts(&tx, id, filter)?;
+                tx.execute("UPDATE vacancy_search SET last_run=NULL,last_found=NULL,last_added=NULL WHERE id=?1", [id])?;
+            }
+        }
         tx.execute(
             &format!(
                 "UPDATE {} SET name=?3 WHERE {}",
@@ -340,6 +381,42 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
     let source = get(&tx, provider, id)?;
     tx.commit()?;
     Ok(source)
+}
+
+fn discard_nonmatching_board_posts(conn: &Connection, id: i64, filter: &str) -> Result<()> {
+    if filter.is_empty() {
+        return Ok(());
+    }
+    let filter = filter.to_lowercase();
+    let mut pending = conn.prepare(&format!(
+        "SELECT p.id,p.draft FROM vacancy_search_post p
+         WHERE p.search_id=?1 AND p.draft IS NOT NULL AND {NOT_IMPORTED}"
+    ))?;
+    let rows = pending.query_map([id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut removed = Vec::new();
+    for row in rows {
+        let (id, json) = row?;
+        let draft: Draft = serde_json::from_str(&json)?;
+        let location = draft
+            .metadata
+            .as_ref()
+            .map_or("", |meta| meta.location.as_str());
+        if !crate::boards::matches_scheduled_filter(
+            &draft.title,
+            &draft.description,
+            location,
+            &filter,
+        ) {
+            removed.push(id);
+        }
+    }
+    let mut delete = conn.prepare("DELETE FROM vacancy_search_post WHERE id=?1")?;
+    for id in removed {
+        delete.execute([id])?;
+    }
+    Ok(())
 }
 
 fn discard_nonmatching_posts(conn: &Connection, id: i64, filter: &str) -> Result<()> {
@@ -407,9 +484,10 @@ pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<(Provider, i64)>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn queued(conn: &Connection) -> Result<Vec<(Provider, i64)>> {
+pub(crate) fn queued(conn: &Connection, company_boards_only: bool) -> Result<Vec<(Provider, i64)>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT provider,id FROM ({}) AS source WHERE enabled=1 AND stopped=0 AND pending>0
+         AND (NOT ?1 OR provider IN ('greenhouse','lever','ashby'))
          AND (provider<>'linkedin' OR EXISTS(
              SELECT 1 FROM linkedin_search_post p WHERE p.search_id=source.id
              AND p.dismissed=0 AND p.has_description=1 AND {NOT_IMPORTED}
@@ -418,7 +496,7 @@ pub(crate) fn queued(conn: &Connection) -> Result<Vec<(Provider, i64)>> {
         source_query()
     ))?;
     Ok(stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([company_boards_only], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -494,13 +572,13 @@ fn board_queue(provider: Provider) -> Result<(&'static str, &'static str)> {
             "linkedin_search_post",
             "p.dismissed=0 AND p.has_description=1 AND ?2 IS NOT NULL",
         )),
-        Provider::Hh | Provider::Geekjob | Provider::Getmatch => Ok((
+        Provider::Telegram => Err("У Telegram своя очередь. / Telegram uses its own queue.".into()),
+        _ => Ok((
             "vacancy_search_post",
             "p.draft IS NOT NULL AND EXISTS(
                 SELECT 1 FROM vacancy_search s WHERE s.id=p.search_id AND s.provider=?2
             )",
         )),
-        Provider::Telegram => Err("У Telegram своя очередь. / Telegram uses its own queue.".into()),
     }
 }
 

@@ -1,4 +1,4 @@
-export function bindBackupDialog({byId, invoke, afterRestore, notice, t}) {
+export function bindBackupDialog({byId, invoke, beforeRestore, afterRestore, afterExport, notice, t}) {
   const dialog = byId("backup-dialog");
   const cancel = byId("cancel-backup");
   const confirm = byId("confirm-backup");
@@ -50,6 +50,7 @@ export function bindBackupDialog({byId, invoke, afterRestore, notice, t}) {
     if (await invoke("export_backup")) {
       dialog.close();
       notice(t("backupSaved"));
+      afterExport?.();
     }
   });
   choose.onclick = () => perform(async () => {
@@ -60,6 +61,7 @@ export function bindBackupDialog({byId, invoke, afterRestore, notice, t}) {
     if (token === null) return;
     const selectedToken = token;
     try {
+      if (beforeRestore) await beforeRestore();
       await invoke("restore_backup", {token: selectedToken});
     } catch (cause) {
       showSelection(null);

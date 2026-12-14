@@ -22,7 +22,7 @@ function button(text, action, className) {
   return element;
 }
 
-export function createExperienceChat({invoke, getAiPreferences, afterSave, openExperience, openSettings}) {
+export function createExperienceChat({invoke, getAiPreferences, afterSave, openExperience, openSettings, onReply}) {
   let lang = "ru";
   const tr = (ru, en) => lang === "en" ? en : ru;
   const element = node("section", null, "experience-chat");
@@ -405,12 +405,14 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       } catch (cause) {
         turn?.remove();
         input.value = draftText;
+        onReply?.({id, failed: true, error: providerError(cause, lang)});
         throw cause;
       }
       clearReview();
       if (turn) turn.className = "experience-chat-turn from-user";
       message(chat.messages.at(-1));
       pendingReply = undefined;
+      onReply?.({id, failed: false, hasDraft: Boolean(chat.draft)});
     });
     if (element.isConnected) input.focus({preventScroll:true});
   }
@@ -485,5 +487,16 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     return true;
   }
 
-  return {element, activate, startWith};
+  function openConversation(nextId) {
+    if (nextId === id) {
+      scroller.focus({preventScroll:true});
+      scrollToLatest();
+      return true;
+    }
+    if (operation) return false;
+    requestSwitch(nextId);
+    return true;
+  }
+
+  return {element, activate, startWith, openChat: openConversation};
 }

@@ -3,6 +3,7 @@ import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {renderVacancySearches} from "./vacancy-searches.mjs";
+import {companyBoardExamples} from "./vacancy-providers.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
@@ -506,15 +507,16 @@ function readFeeds() {
   } catch { return []; }
 }
 
-export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view}) {
+export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view,
+  backLabel, enableAnalysisByDefault = true}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
   const manual = view === "manual";
   const feedsOnly = view === "feeds";
   const heading = feedsOnly ? tr("Импорт из лент", "Import from feeds")
     : tr("Добавление вакансий", "Add vacancies");
   toolbar.replaceChildren(node("h1",heading));
-  button(toolbar, feedsOnly ? tr("К поиску по расписанию", "Back to scheduled search")
-    : tr("К вакансиям","Back to vacancies"), back, "section-back");
+  button(toolbar, backLabel ?? (feedsOnly ? tr("К поиску по расписанию", "Back to scheduled search")
+    : tr("К вакансиям","Back to vacancies")), back, "section-back");
   const form = node("form",null,"card workspace-form intake-form");
   const source = node("div", null, "intake-source");
   const provider = field(source,tr("Источник","Source"),"select");
@@ -528,7 +530,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const ai = node("label", null, "intake-choice");
   const enabled = node("input");
   enabled.type = "checkbox";
-  enabled.checked = Boolean(options);
+  enabled.checked = Boolean(options) && enableAnalysisByDefault;
   enabled.disabled = !options;
   ai.append(enabled, node("span", tr("Анализировать вакансии с ИИ", "Analyze vacancies with AI")));
   const aiHint = !options ? tr("Подключите провайдера в настройках, чтобы извлекать условия из объявления.",
@@ -648,9 +650,9 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       linkedin: ["https://www.linkedin.com/jobs/view/…",tr("Запрос, ссылка на вакансию или поиск LinkedIn","Keywords or a LinkedIn posting or search URL")],
       geekjob: ["https://geekjob.ru/vacancies",tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
       getmatch: ["https://getmatch.ru/vacancies",tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
-      greenhouse: ["https://job-boards.greenhouse.io/company",tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
-      lever: ["https://jobs.lever.co/company",tr("Страница компании или вакансии Lever","Lever board or posting URL")],
-      ashby: ["https://jobs.ashbyhq.com/company",tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
+      greenhouse: [companyBoardExamples.greenhouse,tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
+      lever: [companyBoardExamples.lever,tr("Страница компании или вакансии Lever","Lever board or posting URL")],
+      ashby: [companyBoardExamples.ashby,tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
       wwr: ["https://weworkremotely.com/remote-jobs.rss",tr("Лента We Work Remotely","We Work Remotely feed")],
       himalayas: ["https://himalayas.app/jobs/rss",tr("Лента Himalayas","Himalayas feed")],
       custom: ["https://example.org/jobs.xml",tr("Публичная HTTPS-ссылка на RSS, Atom или страницу JobPosting","Public HTTPS URL of an RSS feed, Atom feed or JobPosting page")],

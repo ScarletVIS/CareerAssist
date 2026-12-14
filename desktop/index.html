@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><link rel="stylesheet" href="application-agenda.css"><link rel="stylesheet" href="vacancy-cards.css"><link rel="stylesheet" href="vacancy-collection.css"><link rel="stylesheet" href="scheduled-sources.css"><link rel="stylesheet" href="experience-chat.css"><link rel="stylesheet" href="interview.css"><link rel="stylesheet" href="vacancy-inbox.css"><link rel="stylesheet" href="experience-gaps.css"><link rel="stylesheet" href="application-summary.css"><link rel="stylesheet" href="section-nav.css"><link rel="stylesheet" href="vacancy-tools.css"><link rel="stylesheet" href="import.css"><link rel="stylesheet" href="overlay-motion.css"><script type="module" src="app.js"></script></head>
+<html lang="ru" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><link rel="stylesheet" href="application-agenda.css"><link rel="stylesheet" href="vacancy-cards.css"><link rel="stylesheet" href="vacancy-collection.css"><link rel="stylesheet" href="scheduled-sources.css"><link rel="stylesheet" href="experience-chat.css"><link rel="stylesheet" href="interview.css"><link rel="stylesheet" href="vacancy-inbox.css"><link rel="stylesheet" href="experience-gaps.css"><link rel="stylesheet" href="application-summary.css"><link rel="stylesheet" href="section-nav.css"><link rel="stylesheet" href="vacancy-tools.css"><link rel="stylesheet" href="import.css"><link rel="stylesheet" href="overlay-motion.css"><link rel="stylesheet" href="task-notifications.css"><link rel="stylesheet" href="onboarding.css"><script type="module" src="app.js"></script></head>
 <body>
 <div class="shell">
 <aside class="sidebar">
@@ -35,6 +35,14 @@
 </button>
 </nav>
 <div class="sidebar-tools">
+<button type="button" id="onboarding">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/></svg>
+  <span data-i18n="onboarding">Первые шаги</span>
+</button>
+<button type="button" id="task-notifications" aria-haspopup="dialog" aria-controls="task-notifications-dialog">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 9h18c0-1-3-2-3-9M10 21h4"/></svg>
+  <span id="task-notifications-label">Уведомления</span><span id="task-notifications-count" aria-hidden="true" hidden></span>
+</button>
 <section id="update-notification" hidden>
 <p id="update-announcement" role="status"></p>
 <button type="button" id="view-update" data-i18n="viewUpdate">Посмотреть</button>
@@ -71,6 +79,12 @@
 <button type="button" id="stay-in-interview" autofocus data-i18n="stayInInterview">Остаться</button>
 <button type="button" id="discard-interview" data-i18n="discardInterview">Выйти без сохранения</button>
 </footer></dialog>
+<dialog id="task-notifications-dialog" aria-labelledby="task-notifications-title">
+<h2 id="task-notifications-title">Уведомления</h2>
+<p id="task-notifications-empty">Пока нет уведомлений.</p>
+<ul id="task-notifications-list" role="list" hidden></ul>
+<footer><button type="button" id="task-notifications-close" autofocus>Закрыть</button></footer>
+</dialog>
 <dialog id="update-dialog" aria-labelledby="update-heading">
 <h2 id="update-heading" data-i18n="updates">Обновления CareerAssist</h2>
 <p id="update-current"></p>

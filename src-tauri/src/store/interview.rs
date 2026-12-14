@@ -10,6 +10,32 @@ const INVALID: &str =
     "Проверьте вопросы и ответы к собеседованию. / Check the interview questions and answers.";
 const STALE: &str = "Подготовка к собеседованию уже изменилась. Откройте её заново. / Interview preparation has changed. Reopen it.";
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct VacancyIdentity {
+    vacancy_id: i64,
+    title: String,
+    company: String,
+    restore_revision: String,
+}
+
+pub(crate) fn vacancy_identity(conn: &Connection, vacancy_id: i64) -> Result<VacancyIdentity> {
+    conn.query_row(
+        "SELECT v.title, v.company, s.revision FROM vacancy v CROSS JOIN collection_restore_state s
+             WHERE v.id=?1 AND s.singleton=1",
+        [vacancy_id],
+        |row| {
+            Ok(VacancyIdentity {
+                vacancy_id,
+                title: row.get(0)?,
+                company: row.get(1)?,
+                restore_revision: row.get(2)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| NO_VACANCY.into())
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Preparation {

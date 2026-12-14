@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, HashSet};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, ipc::Channel};
 
 pub(crate) mod recording;
 pub(crate) mod screening;
@@ -20,6 +20,7 @@ const MAX_CLARIFICATIONS: usize = 10;
 const INVALID_MODEL: &str = "ИИ вернул некорректные данные для подготовки. / AI returned invalid interview preparation data.";
 const MISSING_VACANCY: &str = "Вакансия не найдена. / Vacancy not found.";
 const PREPARATION_EXISTS: &str = "Подготовка уже сохранена в отклике. / Interview preparation is already saved in the application.";
+const STALE_VACANCY: &str = "Вакансия изменилась во время подбора. Откройте её заново. / The vacancy changed during question generation. Reopen it.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -508,26 +509,50 @@ fn refine_answer(text: &str, cases: &[CaseFact], item: &mut Question) -> Result<
 #[tauri::command]
 pub(crate) async fn interview_generate(
     app: AppHandle,
-    db: Db<'_>,
     id: i64,
     provider: ai::Provider,
     model: Option<String>,
     api_key: Option<String>,
     language: String,
+    on_progress: Channel<ai::RequestProgress>,
 ) -> Result<Workspace, String> {
     let language = language_name(&language)?;
-    let (vacancy, cases) = with_db(db.clone(), |conn| {
+    let db: Db<'_> = app.state();
+    let source = with_db(db.clone(), |conn| {
+        let source = interview::vacancy_identity(conn, id)?;
         if interview::get(conn, id)?.is_some() {
             return Err(PREPARATION_EXISTS.into());
         }
-        let vacancy = vacancy_facts(conn, id)?;
-        let cases = case_facts(conn, &candidate_ids(conn, id, &vacancy)?)?;
-        Ok((vacancy, cases))
+        Ok(source)
     })?;
-    let prompt = generation_prompt(&vacancy, &cases, language);
-    let raw = ai::generate(&app, provider, prompt, model, api_key).await?;
+    let (raw, cases) = ai::generate_queued(
+        &app,
+        provider,
+        model,
+        api_key,
+        || {
+            with_db(db.clone(), |conn| {
+                if interview::vacancy_identity(conn, id)? != source {
+                    return Err(STALE_VACANCY.into());
+                }
+                if interview::get(conn, id)?.is_some() {
+                    return Err(PREPARATION_EXISTS.into());
+                }
+                let vacancy = vacancy_facts(conn, id)?;
+                let cases = case_facts(conn, &candidate_ids(conn, id, &vacancy)?)?;
+                Ok((generation_prompt(&vacancy, &cases, language), cases))
+            })
+        },
+        |phase| {
+            let _ = on_progress.send(phase);
+        },
+    )
+    .await?;
     let questions = read_preparation(&raw, &cases, language)?;
     with_db(db, |conn| {
+        if interview::vacancy_identity(conn, id)? != source {
+            return Err(STALE_VACANCY.into());
+        }
         if interview::get(conn, id)?.is_some() {
             return Err(PREPARATION_EXISTS.into());
         }

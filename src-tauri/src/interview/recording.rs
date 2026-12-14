@@ -178,11 +178,6 @@ impl Recordings {
         });
     }
 
-    pub(crate) fn can_close(&self) -> bool {
-        self.with_state(|state| Ok(!state.saving()))
-            .unwrap_or(false)
-    }
-
     pub(crate) fn try_close(&self) -> bool {
         self.with_state(|state| {
             if state.saving() {
@@ -746,7 +741,6 @@ mod tests {
         let file = wav(&directory);
         fs::write(&file, b"unfinished test recording").unwrap();
         drop(directory);
-        assert!(!recordings.can_close());
         assert!(!recordings.try_close());
         assert!(file.exists());
 

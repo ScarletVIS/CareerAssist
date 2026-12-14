@@ -10,6 +10,7 @@ use crate::{
     },
     telegram_channels, vacancy_searches, with_db,
 };
+use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     sync::{Mutex, MutexGuard},
@@ -35,7 +36,35 @@ struct Control {
 struct CheckCounts {
     found: Option<usize>,
     imported: usize,
+    linkedin_ready: Option<LinkedinReady>,
     analysis_failed: bool,
+    error: Option<String>,
+    cancelled: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LinkedinReady {
+    id: i64,
+    name: String,
+    count: usize,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncResult {
+    imported: usize,
+    linkedin_ready: Vec<LinkedinReady>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanResult {
+    source: Option<Source>,
+    found: Option<usize>,
+    imported: usize,
+    linkedin_ready: usize,
+    error: Option<String>,
+    cancelled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,8 +145,12 @@ impl Cancellation {
     }
 
     pub(crate) fn report_analysis(&self, processed: usize, total: usize) {
+        self.report_progress(CheckPhase::Analyzing, processed, total);
+    }
+
+    fn report_progress(&self, phase: CheckPhase, processed: usize, total: usize) {
         self.progress.send_replace(CheckProgress {
-            phase: CheckPhase::Analyzing,
+            phase,
             processed,
             total: Some(total),
         });
@@ -272,31 +305,40 @@ pub(crate) fn remove_scheduled_source(
     })
 }
 
+struct BoardCheck {
+    found: Option<usize>,
+    new_linkedin_urls: Vec<String>,
+}
+
 async fn check_boards(
     app: &AppHandle,
     entry: &Source,
     manual: bool,
     stop: &Cancellation,
-) -> Result<Option<Option<usize>>, String> {
+) -> Result<Option<BoardCheck>, String> {
     match entry.provider {
         Provider::Linkedin => Ok(
             linkedin_searches::run_saved(app, entry.id, manual, Some(stop))
                 .await?
-                .map(|(_, found)| found),
+                .map(|result| BoardCheck {
+                    found: result.found,
+                    new_linkedin_urls: result.new_urls,
+                }),
         ),
-        Provider::Hh | Provider::Geekjob | Provider::Getmatch => {
-            Ok(vacancy_searches::run(app, entry.id, manual, Some(stop))
-                .await?
-                .map(|(_, found)| found))
-        }
         Provider::Telegram => unreachable!("Telegram uses the channel checker"),
+        _ => Ok(vacancy_searches::run(app, entry.id, manual, Some(stop))
+            .await?
+            .map(|(_, found)| BoardCheck {
+                found,
+                new_linkedin_urls: Vec::new(),
+            })),
     }
 }
 
-async fn analyze_queue(
+async fn import_queue(
     app: &AppHandle,
     entry: &Source,
-    options: &AutomaticAnalysisOptions,
+    options: Option<&AutomaticAnalysisOptions>,
     language: &str,
     stop: &Cancellation,
     imported: &mut usize,
@@ -311,8 +353,13 @@ async fn analyze_queue(
     let mut error = None;
     let total = pending.len();
     for (processed, original) in pending.into_iter().enumerate() {
-        stop.report_analysis(processed, total);
-        let _analysis = runs.analysis.lock().await;
+        let _analysis = if options.is_some() {
+            stop.report_analysis(processed, total);
+            Some(runs.analysis.lock().await)
+        } else {
+            stop.report_progress(CheckPhase::Saving, processed, total);
+            None
+        };
         if !stop.uses_current_analysis_settings() {
             break;
         }
@@ -328,31 +375,37 @@ async fn analyze_queue(
                 sources::mark_attempt(conn, entry.provider, entry.id, &original.url, now())
             })
         };
-        let analyzed = match analyze_scheduled_posting(app, options, &original, language).await {
-            Ok(value) => value,
-            Err(AutomaticAnalysisError::Provider(message)) => {
-                error.get_or_insert(message);
-                break;
+        let analyzed = if let Some(options) = options {
+            match analyze_scheduled_posting(app, options, &original, language).await {
+                Ok(value) => Some(value),
+                Err(AutomaticAnalysisError::Provider(message)) => {
+                    error.get_or_insert(message);
+                    break;
+                }
+                Err(AutomaticAnalysisError::Post(message)) => {
+                    defer()?;
+                    error.get_or_insert(message);
+                    continue;
+                }
             }
-            Err(AutomaticAnalysisError::Post(message)) => {
-                defer()?;
-                error.get_or_insert(message);
-                continue;
-            }
+        } else {
+            None
         };
         let result = with_active_db(app, stop, |conn| {
-            sources::save_board_post(
-                conn,
-                entry.provider,
-                entry.id,
-                &original,
-                &analyzed.draft,
-                Review {
-                    original: Some(&original),
-                    analysis: Some(&analyzed.analysis),
-                    requirements: analyzed.requirements.as_ref(),
-                },
-            )
+            let (draft, review) =
+                analyzed
+                    .as_ref()
+                    .map_or((&original, Review::default()), |analysis| {
+                        (
+                            &analysis.draft,
+                            Review {
+                                original: Some(&original),
+                                analysis: Some(&analysis.analysis),
+                                requirements: analysis.requirements.as_ref(),
+                            },
+                        )
+                    });
+            sources::save_board_post(conn, entry.provider, entry.id, &original, draft, review)
         });
         match result {
             Ok(Some(true)) => *imported += 1,
@@ -386,9 +439,14 @@ async fn run_check(
         return Ok(());
     }
     if kind == CheckKind::Queued {
-        stop.report_analysis(0, 0);
+        if options.is_some() {
+            stop.report_analysis(0, 0);
+        } else {
+            stop.report_progress(CheckPhase::Saving, 0, 0);
+        }
     }
-    let error = if provider == Provider::Telegram {
+    let mut new_linkedin_urls = Vec::new();
+    counts.error = if provider == Provider::Telegram {
         let Some(result) = telegram_channels::run_source(
             app,
             &entry,
@@ -410,8 +468,9 @@ async fn run_check(
             None
         } else {
             match check_boards(app, &entry, manual, stop).await {
-                Ok(Some(count)) => {
-                    counts.found = count;
+                Ok(Some(checked)) => {
+                    counts.found = checked.found;
+                    new_linkedin_urls = checked.new_linkedin_urls;
                     let Some(fetched) =
                         with_active_db(app, stop, |conn| sources::get(conn, provider, id))?
                     else {
@@ -425,8 +484,10 @@ async fn run_check(
                 Err(error) => return Err(error),
             }
         };
-        let analysis_error = if let Some(options) = options {
-            analyze_queue(app, &entry, options, language, stop, &mut counts.imported).await?
+        let import_without_ai =
+            provider.is_company_board() && app.state::<Runs>().retries()?.options.is_none();
+        let analysis_error = if options.is_some() || import_without_ai {
+            import_queue(app, &entry, options, language, stop, &mut counts.imported).await?
         } else {
             None
         };
@@ -434,8 +495,28 @@ async fn run_check(
         analysis_error.or(fetch_error)
     };
     with_active_db(app, stop, |conn| {
+        if !new_linkedin_urls.is_empty() {
+            let count = store::linkedin_searches::count_reviewable(conn, id, &new_linkedin_urls)?;
+            if count > 0 {
+                counts.linkedin_ready = Some(LinkedinReady {
+                    id,
+                    name: if entry.name.is_empty() {
+                        entry.query
+                    } else {
+                        entry.name
+                    },
+                    count,
+                });
+            }
+        }
         if kind == CheckKind::Queued {
-            sources::record_queue_result(conn, provider, id, counts.imported, error.as_deref())
+            sources::record_queue_result(
+                conn,
+                provider,
+                id,
+                counts.imported,
+                counts.error.as_deref(),
+            )
         } else {
             sources::record(
                 conn,
@@ -444,7 +525,7 @@ async fn run_check(
                 now(),
                 counts.found,
                 counts.imported,
-                error.as_deref(),
+                counts.error.as_deref(),
             )
         }
     })?;
@@ -474,6 +555,10 @@ async fn run(
         _ = signal.wait_for(|stopped| *stopped) => Ok(()),
         result = run_check(app, key, kind, options, language, &stop, &mut counts) => result,
     };
+    counts.cancelled = stop.requested();
+    if counts.cancelled {
+        return Ok(counts);
+    }
     match result {
         Err(error)
             if kind != CheckKind::Queued && counts.imported == 0 && counts.found.is_none() =>
@@ -504,6 +589,7 @@ async fn run(
                         Some(&error),
                     )
                 })?;
+                counts.error = Some(error);
             }
             Ok(counts)
         }
@@ -518,7 +604,7 @@ pub(crate) async fn scan_scheduled_source(
     options: Option<AutomaticAnalysisOptions>,
     language: String,
     analyze_telegram: Option<bool>,
-) -> Result<Source, String> {
+) -> Result<ScanResult, String> {
     let runs = app.state::<Runs>();
     let generation = runs
         .retries()?
@@ -526,7 +612,7 @@ pub(crate) async fn scan_scheduled_source(
     let options = options
         .as_ref()
         .filter(|_| provider != Provider::Telegram || analyze_telegram == Some(true));
-    run(
+    let counts = run(
         &app,
         (provider, id),
         CheckKind::Manual,
@@ -535,7 +621,17 @@ pub(crate) async fn scan_scheduled_source(
         Some(generation),
     )
     .await?;
-    with_db(app.state(), |conn| sources::get(conn, provider, id))
+    let source = (!counts.cancelled)
+        .then(|| with_db(app.state(), |conn| sources::get(conn, provider, id)))
+        .transpose()?;
+    Ok(ScanResult {
+        source,
+        found: counts.found,
+        imported: counts.imported,
+        linkedin_ready: counts.linkedin_ready.map_or(0, |ready| ready.count),
+        error: counts.error,
+        cancelled: counts.cancelled,
+    })
 }
 
 #[tauri::command]
@@ -545,7 +641,7 @@ pub(crate) async fn sync_scheduled_sources(
     language: String,
     linkedin_only: Option<bool>,
     telegram_analysis_channels: Option<BTreeSet<i64>>,
-) -> Result<usize, String> {
+) -> Result<SyncResult, String> {
     let runs = app.state::<Runs>();
     let generation = runs.retries()?.configure(
         options.clone(),
@@ -558,7 +654,12 @@ pub(crate) async fn sync_scheduled_sources(
         return sync(linkedin_only).await;
     }
     let (linkedin, other) = tokio::join!(sync(true), sync(false));
-    Ok(linkedin? + other?)
+    let linkedin = linkedin?;
+    let other = other?;
+    Ok(SyncResult {
+        imported: linkedin.imported + other.imported,
+        linkedin_ready: linkedin.linkedin_ready,
+    })
 }
 
 async fn sync_sources(
@@ -567,18 +668,14 @@ async fn sync_sources(
     language: &str,
     generation: u64,
     linkedin_only: bool,
-) -> Result<usize, String> {
+) -> Result<SyncResult, String> {
     let runs = app.state::<Runs>();
     let Ok(_sync) = runs.sync_lock(linkedin_only).try_lock() else {
-        return Ok(0);
+        return Ok(SyncResult::default());
     };
     let (due, queued) = with_db(app.state(), |conn| {
         let due = sources::due(conn, now())?;
-        let queued = if options.is_some() {
-            sources::queued(conn)?
-        } else {
-            Vec::new()
-        };
+        let queued = sources::queued(conn, options.is_none())?;
         Ok((due, queued))
     })?;
     let checks = queued
@@ -587,7 +684,7 @@ async fn sync_sources(
         .map(|key| (key, CheckKind::Queued))
         .chain(due.iter().copied().map(|key| (key, CheckKind::Scheduled)))
         .filter(|((provider, _), _)| (*provider == Provider::Linkedin) == linkedin_only);
-    let mut imported = 0;
+    let mut summary = SyncResult::default();
     for (key, kind) in checks {
         let can_analyze = {
             let retries = runs.retries()?;
@@ -600,13 +697,12 @@ async fn sync_sources(
             continue;
         }
         let options = options.filter(|_| can_analyze);
-        let result = run(app, key, kind, options, language, Some(generation)).await;
-        if let Ok(counts) = &result {
-            imported += counts.imported;
-        }
-        if options.is_some()
-            && result.is_ok_and(|counts| counts.analysis_failed && counts.imported == 0)
-        {
+        let Ok(counts) = run(app, key, kind, options, language, Some(generation)).await else {
+            continue;
+        };
+        summary.imported += counts.imported;
+        summary.linkedin_ready.extend(counts.linkedin_ready);
+        if counts.analysis_failed && counts.imported == 0 {
             let mut retries = runs.retries()?;
             if *runs.analysis_generation.borrow() == generation {
                 retries
@@ -615,7 +711,7 @@ async fn sync_sources(
             }
         }
     }
-    Ok(imported)
+    Ok(summary)
 }
 
 #[cfg(test)]

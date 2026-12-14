@@ -13,7 +13,7 @@ function button(text, handler, cls) {
   return node;
 }
 
-export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences}) {
+export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences, onReply}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const job = library.vacancies.find(row => row.id === id);
   if (!job || !isCurrent()) return;
@@ -120,15 +120,21 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
     if (!options) return;
     busy(true);
     provider.status.textContent = tr("Ожидаем ответ модели…", "Waiting for the model…");
+    const vacancy = {id, title: job.title, company: job.company};
+    let rows;
     try {
-      const rows = await invoke("chat_send", {question:{...options, id, language:lang, text}});
-      if (!isCurrent()) return;
-      showHistory(rows);
-      if (message.value === text) message.value = "";
-      provider.status.textContent = tr("Ответ получен.", "Reply received.");
+      rows = await invoke("chat_send", {question:{...options, id, language:lang, text}});
     } catch (cause) {
-      if (isCurrent()) provider.status.textContent = providerError(cause, lang);
+      const error = providerError(cause, lang);
+      if (isCurrent()) provider.status.textContent = error;
+      onReply?.({...vacancy, failed: true, error});
+      return;
     } finally { busy(false); }
+    onReply?.({...vacancy, failed: false});
+    if (!isCurrent()) return;
+    showHistory(rows);
+    if (message.value === text) message.value = "";
+    provider.status.textContent = tr("Ответ получен.", "Reply received.");
   };
 
   async function loadHistory() {

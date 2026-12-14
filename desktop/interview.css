@@ -10,6 +10,19 @@
   display: none;
 }
 
+.interview-examples {
+  padding: clamp(1rem, 2.5vw, 1.6rem);
+  overflow-wrap: anywhere;
+}
+.interview-examples h2 { margin: 0 0 .7rem; }
+.interview-examples article { border-top: 1px solid var(--line); padding: 1rem 0; }
+.interview-examples article:last-child { padding-bottom: 0; }
+.interview-examples article p { max-width: 85ch; white-space: pre-line; }
+.interview-examples :is(h2, article):focus {
+  outline: 1px solid var(--focus);
+  outline-offset: .3rem;
+}
+
 .interview-start {
   display: grid;
   justify-items: start;

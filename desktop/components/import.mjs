@@ -115,7 +115,7 @@ export function openImport({kind, lang, invoke, afterImport, notice}) {
     }
     dialog.close();
     try {
-      await afterImport();
+      await afterImport(result);
       notice(t("Добавлено карточек", "Cards added") + " · " + result.added + " / " + t("уже были", "already present") + " · " + result.existing);
     } catch (cause) { notice(t("Данные сохранены. Ошибка обновления", "Data saved. Refresh failed") + " — " + cause); }
   };

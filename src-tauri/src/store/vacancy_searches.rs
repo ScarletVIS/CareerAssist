@@ -17,6 +17,9 @@ pub(crate) enum Provider {
     Hh,
     Geekjob,
     Getmatch,
+    Greenhouse,
+    Lever,
+    Ashby,
 }
 
 impl Provider {
@@ -25,12 +28,19 @@ impl Provider {
             Self::Hh => "hh",
             Self::Geekjob => "geekjob",
             Self::Getmatch => "getmatch",
+            Self::Greenhouse => "greenhouse",
+            Self::Lever => "lever",
+            Self::Ashby => "ashby",
         }
     }
 
-    fn accepts_url(self, url: &Url) -> bool {
+    pub(crate) fn accepts_url(self, url: &Url) -> bool {
         let host = url.host_str();
         let expected_host = match self {
+            // Greenhouse can publish links on the employer’s own career domain.
+            Self::Greenhouse => host.is_some(),
+            Self::Lever => matches!(host, Some("jobs.lever.co" | "jobs.eu.lever.co")),
+            Self::Ashby => host == Some("jobs.ashbyhq.com"),
             Self::Hh => Some("hh.ru") == host,
             Self::Geekjob => matches!(host, Some("geekjob.ru" | "www.geekjob.ru")),
             Self::Getmatch => matches!(host, Some("getmatch.ru" | "www.getmatch.ru")),
@@ -49,6 +59,9 @@ impl rusqlite::types::FromSql for Provider {
             "hh" => Ok(Self::Hh),
             "geekjob" => Ok(Self::Geekjob),
             "getmatch" => Ok(Self::Getmatch),
+            "greenhouse" => Ok(Self::Greenhouse),
+            "lever" => Ok(Self::Lever),
+            "ashby" => Ok(Self::Ashby),
             _ => Err(rusqlite::types::FromSqlError::InvalidType),
         }
     }
@@ -81,6 +94,7 @@ pub(crate) struct Claim {
     pub(crate) input: String,
     pub(crate) limit: u32,
     pub(crate) known: HashSet<String>,
+    pub(crate) filter: String,
     revision: i64,
 }
 
@@ -205,7 +219,7 @@ pub(crate) fn due(conn: &Connection, provider: Provider, now: i64) -> Result<Vec
 pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Result<Option<Claim>> {
     let mut saved = conn
         .query_row(
-            "SELECT s.provider,s.input,s.result_limit,s.revision
+            "SELECT s.provider,s.input,s.result_limit,s.revision,s.filter
              FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
              WHERE s.id=?1 AND (?3 OR (s.enabled=1 AND s.next_at<=?2 AND c.blocked_until<=?2))",
             params![id, now, manual],
@@ -217,19 +231,25 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
                     limit: row.get(2)?,
                     known: HashSet::new(),
                     revision: row.get(3)?,
+                    filter: row.get(4)?,
                 })
             },
         )
         .optional()?;
-    if let Some(claim) = &mut saved
-        && claim.provider == Provider::Geekjob
-    {
-        let mut known = conn.prepare(
-            "SELECT url FROM vacancy_search_post WHERE search_id=?1 ORDER BY id DESC LIMIT ?2",
-        )?;
-        claim.known = known
-            .query_map(params![id, KNOWN_LIMIT], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+    if let Some(claim) = &mut saved {
+        let history_limit = match claim.provider {
+            Provider::Geekjob => Some(KNOWN_LIMIT as i64),
+            Provider::Greenhouse | Provider::Lever | Provider::Ashby => Some(-1),
+            _ => None,
+        };
+        if let Some(limit) = history_limit {
+            let mut known = conn.prepare(
+                "SELECT url FROM vacancy_search_post WHERE search_id=?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            claim.known = known
+                .query_map(params![id, limit], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+        }
     }
     Ok(saved)
 }

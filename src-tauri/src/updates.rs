@@ -64,7 +64,7 @@ pub(crate) struct Updates {
     channel: Result<Option<Channel>, String>,
     // The lock spans each check or installation, including the native installer.
     pending: Arc<Mutex<Option<Update>>>,
-    // The native installer holds a read guard. An accepted window close wins
+    // The native installer holds a read guard. An accepted exit wins
     // the race if the installer has not started applying the package yet.
     closing: RwLock<bool>,
 }
@@ -89,13 +89,12 @@ impl Default for Updates {
 }
 
 impl Updates {
-    pub(crate) fn allow_window_close(&self) -> bool {
-        if let Ok(mut closing) = self.closing.try_write() {
-            *closing = true;
-            true
-        } else {
-            false
-        }
+    pub(crate) fn allow_exit(&self, prepare: impl FnOnce() -> bool) -> bool {
+        let Ok(mut closing) = self.closing.try_write() else {
+            return false;
+        };
+        *closing = *closing || prepare();
+        *closing
     }
 
     fn protect_install(&self) -> Result<RwLockReadGuard<'_, bool>, String> {

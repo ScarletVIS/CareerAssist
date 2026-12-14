@@ -2,7 +2,6 @@ const labels = {
   ru: {
     title: "Предложить правку с ИИ", provider: "Провайдер", model: "Имя модели",
     apiKey: "Ключ Anthropic API",
-    source: "По кнопке ниже модель получит текст из поля «Текст документа».",
     codex: "Установите официальный Codex CLI и нажмите «Войти через ChatGPT». Вход сохраняется в отдельном профиле Codex для CareerAssist.",
     login: "Войти через ChatGPT", logout: "Выйти из Codex", signingOut: "Выполняется выход…", signedOut: "Вы вышли из профиля Codex для CareerAssist.",
     signingIn: "Завершите вход в браузере…", signedIn: "Вход в Codex выполнен.",
@@ -14,16 +13,16 @@ const labels = {
     claude: "Введите ключ из Claude Console и ID доступной вам модели. Запрос оплачивается по тарифу API.",
     ollama: "Запустите Ollama на этом компьютере и укажите имя установленной локальной модели из ollama list.",
     send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", ollama: "Передать локальной модели"},
-    response: "Предложенная правка", apply: "Применить к черновику", waiting: "Готовится правка…",
+    response: "Предложенная правка", apply: "Применить к черновику", dismiss: "Удалить предложение", waiting: "Готовится правка…",
     ready: "Предложение готово. Проверьте факты перед применением.",
     changed: "Черновик изменился. Можно запросить новую правку.", applied: "Правка перенесена в черновик.",
+    setup: "Подключите провайдера в разделе «Настройки» → «Подключение ИИ».",
     empty: "Введите текст документа.", needModel: "Введите имя модели.", needKey: "Введите ключ Anthropic API.",
     emptyReply: "Модель вернула пустой текст.", tooLong: "Сократите текст до 32 000 символов.",
   },
   en: {
     title: "Suggest an edit with AI", provider: "Provider", model: "Model name",
     apiKey: "Anthropic API key",
-    source: "The button below sends the contents of the Document text field to the selected model.",
     codex: "Install the official Codex CLI and select Sign in with ChatGPT. Codex keeps a separate sign-in profile for CareerAssist.",
     login: "Sign in with ChatGPT", logout: "Sign out of Codex", signingOut: "Signing out…", signedOut: "Signed out of the CareerAssist Codex profile.",
     signingIn: "Complete sign-in in your browser…", signedIn: "Signed in to Codex.",
@@ -35,9 +34,10 @@ const labels = {
     claude: "Enter your Claude Console key and an available model ID. API billing applies.",
     ollama: "Start Ollama on this computer and enter the installed local model name shown by ollama list.",
     send: {codex: "Send to OpenAI", claude: "Send to Anthropic", ollama: "Send to local model"},
-    response: "Suggested edit", apply: "Apply to draft", waiting: "Preparing an edit…",
+    response: "Suggested edit", apply: "Apply to draft", dismiss: "Discard suggestion", waiting: "Preparing an edit…",
     ready: "Suggestion ready. Check the facts before applying it.",
     changed: "The draft has changed. You can request a new suggestion.", applied: "Edit applied to draft.",
+    setup: "Connect a provider under Settings → AI connection.",
     empty: "Enter document text.", needModel: "Enter a model name.", needKey: "Enter your Anthropic API key.",
     emptyReply: "The model returned an empty response.", tooLong: "Shorten the draft to 32,000 characters.",
   },
@@ -48,6 +48,16 @@ export function providerError(cause, lang) {
   const [ru, en] = message.split(" / ");
   if (en && /[А-Яа-яЁё]/u.test(ru)) return lang === "en" ? en : ru;
   return message;
+}
+
+export function configuredProviderOptions(preferences) {
+  const provider = preferences?.provider;
+  const model = preferences?.models?.[provider]?.trim();
+  if (provider === "codex") return model ? {provider, model} : {provider};
+  if (provider === "ollama" && model) return {provider, model};
+  const apiKey = preferences?.apiKey?.trim();
+  if (provider === "claude" && model && apiKey) return {provider, model, apiKey};
+  return null;
 }
 
 export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, managePreferences = false, showAccount = false, onBusy}, onChange = () => {}) {
@@ -200,62 +210,6 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   return {setBusy, options, preferences};
 }
 
-export function bindRewrite(controls, ctx) {
-  const {invoke, lang, isCurrent} = ctx;
-  const {draft, request, apply, proposal, result, status} = controls;
-  const t = labels[lang] ?? labels.ru;
-  let original;
-  function clearResult(message = "") {
-    original = undefined;
-    proposal.value = "";
-    result.hidden = true;
-    status.textContent = message;
-  }
-  clearResult();
-  const settings = bindProvider(controls, ctx, clearResult);
-  draft.addEventListener("input", () => {
-    if (original !== undefined) clearResult(t.changed);
-  });
-  request.onclick = async () => {
-    if (request.disabled || !isCurrent()) return;
-    clearResult();
-    if (!draft.value.trim()) { status.textContent = t.empty; draft.focus(); return; }
-    const options = settings.options();
-    if (!options) return;
-    if (Array.from(draft.value).length > 32_000) {
-      status.textContent = t.tooLong;
-      draft.focus();
-      return;
-    }
-    const source = draft.value;
-    original = source;
-    settings.setBusy(true);
-    status.textContent = t.waiting;
-    try {
-      const reply = await invoke("ai_rewrite", {...options, text:source, language:lang});
-      if (!isCurrent()) return;
-      if (original !== source || draft.value !== source) { clearResult(t.changed); return; }
-      if (!reply?.trim()) throw new Error(t.emptyReply);
-      proposal.value = reply;
-      result.hidden = false;
-      status.textContent = t.ready;
-    } catch (cause) {
-      if (isCurrent() && original === source) clearResult(providerError(cause, lang));
-    } finally {
-      settings.setBusy(false);
-    }
-  };
-
-  apply.onclick = () => {
-    if (result.hidden || !isCurrent()) return;
-    if (draft.value !== original) { clearResult(t.changed); return; }
-    draft.value = proposal.value;
-    draft.dispatchEvent(new Event("input", {bubbles: true}));
-    clearResult(t.applied);
-    draft.focus();
-  };
-}
-
 function el(tag, value) {
   const item = document.createElement(tag);
   if (value !== undefined) item.textContent = value;
@@ -317,22 +271,104 @@ export function createProviderFields(lang, showCodexModel = false) {
     codexModel, fields};
 }
 
-export function createAiDraft(draft, ctx) {
-  const t = labels[ctx.lang] ?? labels.ru;
-  const details = el("details");
-  const body = el("div");
-  body.className = "workspace-form";
-  const controls = createProviderFields(ctx.lang);
-  const result = el("div");
-  const proposal = el("textarea");
-  proposal.readOnly = true;
-  proposal.rows = 8;
+export function createRewriteState(body, proposal = "") {
+  return {original: proposal ? body : undefined, proposal, pending: false, message: "", events: new EventTarget()};
+}
+
+export function createAiDraft(draft, ctx, state) {
+  const {invoke, lang, isCurrent, aiPreferences, signal, onInput, onChange, onPreview} = ctx;
+  const t = labels[lang] ?? labels.ru;
+  const actions = el("div");
+  actions.className = "actions document-ai-actions";
+  const request = el("button", t.title);
+  request.type = "button";
+  const status = el("p");
+  status.setAttribute("role", "status");
+  actions.append(request, status);
+  const result = el("section");
+  result.className = "document-ai-proposal";
+  const proposal = el("div");
+  proposal.className = "document-prose";
+  proposal.tabIndex = 0;
+  proposal.setAttribute("role", "region");
+  proposal.setAttribute("aria-label", t.response);
   const apply = el("button", t.apply);
   apply.type = "button";
-  result.append(field(t.response, proposal), apply);
-  body.append(...controls.fields, el("p", t.source), controls.request, controls.status, result);
-  details.append(el("summary", t.title), body);
-  bindRewrite({...controls, draft, apply, proposal, result},
-    {...ctx, isCurrent: () => details.isConnected && ctx.isCurrent()});
-  return details;
+  const dismiss = el("button", t.dismiss);
+  dismiss.type = "button";
+  const resultActions = el("div");
+  resultActions.className = "actions";
+  resultActions.append(apply, dismiss);
+  result.append(el("h3", t.response), proposal, resultActions);
+
+  function render() {
+    if (!isCurrent()) return;
+    request.disabled = apply.disabled = dismiss.disabled = state.pending;
+    const message = state.message || (state.proposal ? t.ready : "");
+    if (status.textContent !== message) status.textContent = message;
+    if (proposal.textContent !== state.proposal) proposal.textContent = state.proposal;
+    result.hidden = !state.proposal;
+    onPreview?.(!result.hidden);
+  }
+  function publish() {
+    onChange?.();
+    state.events.dispatchEvent(new Event("change"));
+  }
+  function clear(message = "") {
+    state.original = undefined;
+    state.proposal = "";
+    state.message = message;
+  }
+  function showMessage(message, focusDraft = false) {
+    state.message = message;
+    publish();
+    if (focusDraft) draft.focus();
+  }
+
+  state.events.addEventListener("change", render, {signal});
+  render();
+  draft.addEventListener("input", () => {
+    if (!isCurrent()) return;
+    onInput?.(draft.value);
+    if (state.original !== undefined) clear(t.changed);
+    publish();
+  }, {signal});
+  request.onclick = async () => {
+    if (state.pending || !isCurrent()) return;
+    if (!draft.value.trim()) { showMessage(t.empty, true); return; }
+    if (Array.from(draft.value).length > 32_000) { showMessage(t.tooLong, true); return; }
+    const options = configuredProviderOptions(aiPreferences);
+    if (!options) { showMessage(t.setup); return; }
+    const source = draft.value;
+    state.original = source;
+    state.pending = true;
+    showMessage(t.waiting);
+    try {
+      const reply = await invoke("ai_rewrite", {model: null, apiKey: null, ...options, text: source, language: lang});
+      if (state.original !== source) return;
+      if (!reply?.trim()) throw new Error(t.emptyReply);
+      state.proposal = reply;
+      state.message = "";
+    } catch (cause) {
+      if (state.original === source) state.message = providerError(cause, lang);
+    } finally {
+      state.pending = false;
+      publish();
+    }
+  };
+  apply.onclick = () => {
+    if (!state.proposal || state.pending || !isCurrent()) return;
+    if (draft.value !== state.original) { clear(t.changed); publish(); return; }
+    draft.value = state.proposal;
+    clear(t.applied);
+    draft.dispatchEvent(new Event("input", {bubbles: true}));
+    draft.focus();
+  };
+  dismiss.onclick = () => {
+    if (!isCurrent() || !state.proposal || state.pending) return;
+    clear();
+    publish();
+    request.focus();
+  };
+  return {actions, result};
 }

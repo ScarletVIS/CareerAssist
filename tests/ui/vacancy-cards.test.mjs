@@ -4,11 +4,11 @@ import {editVacancyDetails, formatVacancyPay, renderFit} from "../../desktop/com
 import {createVacancyRemoval, vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
-class Element {
+class Element extends EventTarget {
   children = [];
   attributes = {};
   classList = {add: value => { this.className += ` ${value}`; }};
-  constructor(tag) { this.tagName = tag; }
+  constructor(tag) { super(); this.tagName = tag; }
   append(...nodes) {
     for (const node of nodes) node.parentElement = this;
     this.children.push(...nodes);
@@ -223,6 +223,125 @@ test("both views share search and filters, preserve the selected skill, and open
     delete globalThis.document;
     delete globalThis.Option;
   }
+});
+
+test("vacancy pagination searches all pages and restores the opened vacancy", t => {
+  const items = Array.from({length: 44}, (_, index) => {
+    const id = index + 1;
+    return {id, title: `Role ${id}`, company: id <= 20 ? "Other" : "Target", skills: [id === 44 ? "Zig" : "Rust"]};
+  });
+  const filters = {query: "", source: "", format: "", workLocation: "", skill: ""};
+  const viewState = {start: 0};
+  const visited = [];
+  let root;
+  globalThis.document = {createElement: tag => new Element(tag),
+    getElementById: id => root.descendants().find(node => node.id === id)};
+  globalThis.Option = class extends Element {
+    constructor(label, value) { super("option"); this.textContent = label; this.value = value; }
+  };
+  t.after(() => { delete globalThis.document; delete globalThis.Option; });
+
+  function openCollection(layout, vacancies = items, returnFocusId) {
+    const view = createVacancyCollection({
+      lang: "en", layout, filters, viewState, open: id => visited.push(id), onLayoutChange: () => {},
+    });
+    root = view.element;
+    view.update(vacancies, returnFocusId);
+  }
+  const byText = (tag, label) => root.descendants().find(node => node.tagName === tag && node.textContent === label);
+  const vacancies = () => root.descendants().filter(node => node.className === "vacancy-open");
+  const pager = () => root.descendants().find(node => node.tagName === "nav");
+  const pageChoice = () => pager().descendants().find(node => node.tagName === "select");
+  const jump = value => {
+    const choice = pageChoice();
+    choice.value = value;
+    choice.onchange();
+  };
+  const next = () => byText("button", "Next").onclick();
+
+  openCollection("list");
+  assert.equal(vacancies().length, 20);
+  assert.equal(vacancies()[0].textContent, "Role 1");
+  assert.ok(byText("span", "Page 1 of 3"));
+  assert.equal(pageChoice().attributes["aria-label"], "Go to page");
+  assert.deepEqual(pageChoice().children.map(option => option.value), ["1", "2", "3"]);
+  assert.equal(byText("button", "First").disabled, true);
+  assert.equal(byText("button", "Previous").disabled, true);
+  next();
+  assert.equal(vacancies()[0].textContent, "Role 21");
+  assert.equal(document.activeElement.attributes["aria-label"], "Vacancy results");
+  byText("button", "Cards").onclick();
+  assert.equal(vacancies()[0].textContent, "Role 21");
+  assert.ok(byText("span", "Page 2 of 3"));
+  assert.equal(pageChoice().value, "2");
+
+  byText("button", "Last").onclick();
+  assert.equal(vacancies()[0].textContent, "Role 41");
+  assert.equal(pageChoice().value, "3");
+  assert.equal(byText("button", "Next").disabled, true);
+  assert.equal(byText("button", "Last").disabled, true);
+  byText("button", "Previous").onclick();
+  assert.equal(vacancies()[0].textContent, "Role 21");
+  byText("button", "First").onclick();
+  assert.equal(vacancies()[0].textContent, "Role 1");
+  jump("3");
+  assert.equal(vacancies()[0].textContent, "Role 41");
+  assert.equal(document.activeElement.attributes["aria-label"], "Vacancy results");
+
+  const search = byText("label", "Search").children[0];
+  search.value = "Target";
+  search.oninput();
+  assert.ok(byText("span", "Page 1 of 2"));
+  assert.deepEqual(pageChoice().children.map(option => option.value), ["1", "2"]);
+  assert.equal(pageChoice().value, "1");
+  assert.ok(byText("p", "24 of 44 vacancies"));
+  const skill = byText("label", "Skill").children[0];
+  assert.ok(skill.children.some(option => option.textContent === "Zig"));
+  skill.value = "zig";
+  skill.onchange();
+  assert.deepEqual(vacancies().map(item => item.textContent), ["Role 44"]);
+  assert.equal(pager().hidden, true);
+  byText("button", "Clear filters").onclick();
+  jump("3");
+  byText("button", "Role 44").onclick();
+  assert.deepEqual(visited, [44]);
+
+  viewState.start = 0;
+  openCollection("cards", items, 44);
+  assert.ok(byText("span", "Page 3 of 3"));
+  assert.equal(document.activeElement, byText("button", "Role 44"));
+  openCollection("cards", items.slice(0, 40), 44);
+  assert.ok(byText("span", "Page 2 of 2"));
+  assert.equal(vacancies().length, 20);
+  assert.equal(vacancies()[0].textContent, "Role 21");
+});
+
+test("reversing a vertical wheel gesture on Linux stops the old vacancy scroll", t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  const stops = [];
+  globalThis.window = {navigator: {userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15"},
+    scrollY: 640, scrollTo: position => stops.push(position)};
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const {element} = createVacancyCollection({lang: "en", layout: "list", filters: {query: ""}});
+  const results = element.descendants().find(node => node.attributes.role === "region");
+  const wheel = (deltaY, fields = {}) => {
+    const event = Object.assign(new Event("wheel", {cancelable: true}), {deltaY, deltaX: 0, ...fields});
+    assert.equal(results.dispatchEvent(event), true);
+  };
+
+  wheel(40);
+  wheel(60);
+  wheel(-40, {deltaX: 80});
+  wheel(-40, {ctrlKey: true});
+  wheel(-40, {shiftKey: true});
+  assert.deepEqual(stops, []);
+  wheel(-40);
+  wheel(-20);
+  assert.deepEqual(stops, [{top: 640, behavior: "instant"}]);
+  window.scrollY = 571;
+  wheel(25);
+  assert.deepEqual(stops.at(-1), {top: 571, behavior: "instant"});
+  assert.equal(stops.length, 2);
 });
 
 test("source badges group corresponding domains and keep unrelated hosts distinct", () => {

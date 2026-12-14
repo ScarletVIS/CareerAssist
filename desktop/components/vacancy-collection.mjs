@@ -1,5 +1,6 @@
 import {text} from "../i18n.mjs";
 import {formatWorkArrangement, formatWorkLocation, workLocationStatuses} from "./fit.mjs";
+import {createPagination} from "./pagination.mjs";
 import {vacancyCards, vacancyList, vacancySkillKey, vacancySource} from "./vacancy-cards.mjs";
 
 function node(tag, copy, className) {
@@ -81,7 +82,7 @@ function indexedVacancy(item, lang) {
   };
 }
 
-export function createVacancyCollection({lang, layout, filters, open, onLayoutChange}) {
+export function createVacancyCollection({lang, layout, filters, open, onLayoutChange, viewState = {start: 0}}) {
   const t = key => text(lang, key);
   const tr = (ru, en) => lang === "en" ? en : ru;
   const collator = new Intl.Collator(lang);
@@ -96,7 +97,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   search.value = filters.query;
   search.oninput = () => {
     filters.query = search.value;
-    render();
+    renderFirstPage();
   };
   fields.append(field(tr("Поиск", "Search"), search));
 
@@ -109,7 +110,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     const input = node("select");
     input.onchange = () => {
       filters[key] = input.value;
-      render();
+      renderFirstPage();
     };
     fields.append(field(label, input));
     return {key, defaultLabel, input};
@@ -119,7 +120,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     filters.query = search.value = "";
     for (const {key, input} of selects) filters[key] = input.value = "";
     search.focus();
-    render();
+    renderFirstPage();
   }, "vacancy-reset");
   fields.append(reset);
 
@@ -148,17 +149,52 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   });
   controls.append(count, legend, switcher);
   const results = node("div");
+  results.tabIndex = -1;
+  results.setAttribute("role", "region");
+  results.setAttribute("aria-label", tr("Результаты поиска вакансий", "Vacancy results"));
+  const viewport = globalThis.window;
+  if (viewport?.navigator.userAgent.includes("Linux")) {
+    let direction = 0;
+    results.addEventListener("wheel", event => {
+      if (event.defaultPrevented || event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+      const nextDirection = Math.sign(event.deltaY);
+      if (direction && nextDirection !== direction) {
+        // Stop WebKitGTK's in-flight animation before it handles the reverse wheel input.
+        viewport.scrollTo({top: viewport.scrollY, behavior: "instant"});
+      }
+      direction = nextDirection;
+    }, {passive: true});
+  }
+  const pagination = createPagination({
+    lang, label: tr("Страницы вакансий", "Vacancy pages"),
+    onPageChange() {
+      render();
+      results.focus({preventScroll: true});
+      results.scrollIntoView?.({block: "start"});
+    },
+  });
   const tools = node("div", null, "vacancy-browser-tools");
   tools.hidden = true;
   tools.append(fields, controls);
-  element.append(tools, results);
+  element.append(tools, results, pagination.element);
   let vacancies = [];
+  let initialStart = viewState.start;
+
+  function resetPagination() {
+    initialStart = undefined;
+    pagination.reset();
+  }
+
+  function renderFirstPage() {
+    resetPagination();
+    render();
+  }
 
   function onSkill(name) {
     const value = vacancySkillKey(name);
     filters.skill = filters.skill === value ? "" : value;
     skillFilter.value = filters.skill;
-    render();
+    renderFirstPage();
     skillFilter.focus();
   }
 
@@ -176,6 +212,11 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       (!filters.workLocation || row.item.workLocation === filters.workLocation) &&
       (!filters.skill || row.skills.has(filters.skill)) &&
       query.every(term => row.searchable.includes(term)));
+    const focusedVacancy = focusId?.match(/^vacancy-(?:open|skill)-(-?\d+)(?:-|$)/)?.[1];
+    const focusIndex = focusedVacancy == null ? -1 : filtered.findIndex(({item}) => String(item.id) === focusedVacancy);
+    const {start, end} = pagination.update(filtered.length, focusIndex < 0 ? initialStart : focusIndex);
+    viewState.start = start;
+    initialStart = undefined;
     const total = vacancies.length;
     const countText = filtered.length === total ? formatCount(total)
       : tr(`${filtered.length} из ${total} ${plural.select(total) === "one" ? "вакансии" : "вакансий"}`,
@@ -194,7 +235,8 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       return;
     }
     const mode = modes.find(mode => mode.name === layout);
-    results.replaceChildren(mode.build(filtered.map(row => row.item), {lang, open, onSkill, selectedSkill: filters.skill}));
+    const page = filtered.slice(start, end).map(row => row.item);
+    results.replaceChildren(mode.build(page, {lang, open, onSkill, selectedSkill: filters.skill}));
     if (focusId) document.getElementById(focusId)?.focus();
   }
 
@@ -213,7 +255,10 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     const choices = {source: sources, format: formats, workLocation: workLocations, skill: skills};
     for (const {key, defaultLabel, input} of selects) {
       const list = choices[key];
-      if (vacancies.length && !list.has(filters[key])) filters[key] = "";
+      if (vacancies.length && filters[key] && !list.has(filters[key])) {
+        filters[key] = "";
+        resetPagination();
+      }
       const options = [...list];
       if (key !== "workLocation") options.sort(([, left], [, right]) => collator.compare(left, right));
       input.replaceChildren(new Option(defaultLabel, ""), ...options.map(([value, label]) => new Option(label, value)));

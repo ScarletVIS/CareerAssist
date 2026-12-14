@@ -590,6 +590,31 @@ test("loading one LinkedIn description preserves the rest of the preview and rev
   }]);
 });
 
+test("a LinkedIn source can run manually while automatic checks are paused", async t => {
+  installDom(t);
+  const content = new Element("section"), toolbar = new Element("div"), calls = [];
+  const blockedUntil = Math.floor(Date.now() / 1000) + 3600;
+  const source = {provider: "linkedin", id: 7, query: "Rust", limit: 20, interval: 30,
+    mode: "active", blockedUntil, nextRun: blockedUntil};
+  t.after(renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return [source];
+      calls.push([command, args]);
+    }}));
+  await Promise.resolve();
+
+  const elements = tree(content);
+  assert.equal(elements.find(el => el.className === "scheduled-mode").textContent, "Automatic search paused");
+  assert.match(elements.find(el => el.className === "scheduled-cooldown").textContent,
+    /^Automatic checks are paused until /);
+  const run = elements.find(el => el.textContent === "Run now");
+  assert.equal(run.disabled, false);
+  await run.onclick();
+  assert.deepEqual(calls, [["scan_scheduled_source", {
+    provider: "linkedin", id: 7, options: null, language: "en", analyzeTelegram: false,
+  }]]);
+});
+
 test("the scheduled source opens its pending LinkedIn postings for manual recovery", async t => {
   installDom(t);
   const content = new Element("section"), toolbar = new Element("div"), calls = [];

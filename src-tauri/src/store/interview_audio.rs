@@ -1,5 +1,8 @@
+pub(crate) use super::interview::{
+    VacancyIdentity as CaptureSource, vacancy_identity as capture_source,
+};
 use super::{Result, interview::ensure_application};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, blob::ZeroBlob, params};
+use rusqlite::{Connection, Row, TransactionBehavior, blob::ZeroBlob, params};
 use serde::Serialize;
 use std::{
     fs::File,
@@ -9,7 +12,6 @@ use std::{
 
 const WAV_HEADER_BYTES: i32 = 44;
 const MAX_WAV_BYTES: u64 = 128 * 1024 * 1024;
-const NO_VACANCY: &str = "Вакансия не найдена. / Vacancy not found.";
 const NO_AUDIO: &str =
     "Аудиозапись не найдена в отклике. / Audio recording not found in the application.";
 const INVALID_AUDIO: &str =
@@ -23,32 +25,6 @@ pub(crate) struct Audio {
     pub(crate) created_at: i64,
     pub(crate) bytes: i64,
     pub(crate) interrupted: bool,
-}
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct CaptureSource {
-    vacancy_id: i64,
-    title: String,
-    company: String,
-    restore_revision: String,
-}
-
-pub(crate) fn capture_source(conn: &Connection, vacancy_id: i64) -> Result<CaptureSource> {
-    conn.query_row(
-        "SELECT v.title, v.company, s.revision FROM vacancy v CROSS JOIN collection_restore_state s
-             WHERE v.id=?1 AND s.singleton=1",
-        [vacancy_id],
-        |row| {
-            Ok(CaptureSource {
-                vacancy_id,
-                title: row.get(0)?,
-                company: row.get(1)?,
-                restore_revision: row.get(2)?,
-            })
-        },
-    )
-    .optional()?
-    .ok_or_else(|| NO_VACANCY.into())
 }
 
 fn metadata(row: &Row<'_>) -> rusqlite::Result<Audio> {

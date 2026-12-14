@@ -124,6 +124,24 @@ fn extracts_snippets_and_skips_closed_archived_and_duplicate_results() {
 }
 
 #[test]
+fn reads_scheduled_results_with_empty_work_format_groups() {
+    let mut missing_format = vacancy(4);
+    missing_format["area"] = json!({"name": "Красноярск"});
+    missing_format["workFormats"] = json!([{}]);
+    let mut known_format = vacancy(5);
+    known_format["workFormats"] = json!([{}, {"workFormatsElement": ["HYBRID"]}]);
+
+    let query = scheduled_query("PHP", 100).unwrap();
+    let rows = listings(&query, &search(&[missing_format, known_format]), 100).unwrap();
+
+    assert_eq!(rows.len(), 2);
+    let metadata = rows[0].metadata.as_ref().unwrap();
+    assert_eq!(metadata.location, "Красноярск");
+    assert!(metadata.work_format.is_empty());
+    assert_eq!(rows[1].metadata.as_ref().unwrap().work_format, "hybrid");
+}
+
+#[test]
 fn extracts_full_description_and_skills_from_the_requested_posting() {
     let mut row = vacancy(4);
     row["description"] = json!("<p>Full role &amp; scope. C++ &lt; 20.</p>");

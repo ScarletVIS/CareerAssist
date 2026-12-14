@@ -38,6 +38,8 @@ Open **Settings → Interview transcription** and select **Install Whisper**. Ca
 
 In **Settings → Appearance**, choose the interface language and a light, dark, or system theme. CareerAssist remembers these choices on this device.
 
+With a system tray available, closing the window keeps CareerAssist in the tray and scheduled searches continue. Open the tray icon’s context menu and choose **Open** to restore the window or **Close** to quit the app. On Linux, this requires a desktop panel that supports StatusNotifierItem. If the tray is unavailable, closing the window quits the app.
+
 In **Vacancies**, switch between **List** and **Cards**. Search and filters work in both views, and CareerAssist remembers the last selected view. Select a skill badge to filter the results by that skill.
 
 ### Profile, job fit, and backups
@@ -63,11 +65,11 @@ Review the title, company, description, and skills in the preview. Deselect unwa
 
 ### Scheduled searches
 
-Open **Scheduled search → Add source**. Choose hh.ru, LinkedIn, GeekJob, getmatch, or Telegram. Enter keywords or a public search URL for a job board, or a public channel URL and an optional text filter for Telegram. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
+Open **Scheduled search → Add source**. For hh.ru, LinkedIn, GeekJob, and getmatch, enter keywords or a public search URL. For Greenhouse, Lever, and Ashby, enter the HTTPS URL of a company’s job board. An optional text filter matches the title, description, or location. For Telegram, enter a public channel URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
 
-CareerAssist checks active sources while the app is open. **Pause** lets the current check finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
+CareerAssist checks active sources while the app is open. Greenhouse, Lever, and Ashby postings appear in **New vacancies** with their descriptions even when AI is disconnected. **Pause** lets the current check finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
 
-CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If analysis is unavailable, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
+CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If the configured AI provider returns an error, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
 
 **Import from feeds** opens We Work Remotely, Himalayas, and your saved public RSS, Atom, and JobPosting URLs.
 
@@ -117,7 +119,7 @@ A requirement has an example when a related case, project, or workplace is recor
 
 ## Build from source
 
-Build on the target OS with stable Rust and Cargo. On Linux, install the Tauri system dependencies, including WebKitGTK 4.1. On Windows, install Microsoft C++ Build Tools with **Desktop development with C++**, the Windows SDK, Rust MSVC x64, and WebView2 Runtime. On macOS, run `xcode-select --install` for the Xcode Command Line Tools. The app bundles SQLite. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+Build on the target OS with stable Rust and Cargo. On Ubuntu or Debian, install the Tauri system dependencies, including WebKitGTK 4.1 and `libayatana-appindicator3-dev` for the tray. On Windows, install Microsoft C++ Build Tools with **Desktop development with C++**, the Windows SDK, Rust MSVC x64, and WebView2 Runtime. On macOS, run `xcode-select --install` for the Xcode Command Line Tools. The app bundles SQLite. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 From the repository root, install the same Tauri CLI version as CI and launch the development window.
 

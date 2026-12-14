@@ -182,7 +182,7 @@ jobs:
   macos:
     name: macOS universal disk image
     needs: core
-    runs-on: macos-15
+    runs-on: ${{ github.ref_type == 'tag' && 'macos-15-intel' || 'macos-15' }}
     env:
       RUSTUP_TOOLCHAIN: stable
       CAREERASSIST_UPDATE_URL: ${{ needs.core.outputs.update_url }}

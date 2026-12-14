@@ -2,9 +2,13 @@
 
 English · [Русский](README.ru.md)
 
-CareerAssist is a local desktop app for managing your job search and preparing for interviews. Match job requirements to examples from your work history, draft a tailored résumé or application message, and track each application and follow-up.
+Which project should you mention when a job posting asks for Rust? CareerAssist matches the skills a role requires to examples from your work history. Pick a case for your résumé, then revisit what you did and what changed before the interview. Your first report runs on your computer without an AI provider.
 
-[Sample report (in Russian)](examples/brief.html) · [Product research and roadmap (in Russian)](docs/product.md)
+[Download CareerAssist for Windows, macOS or Linux](https://github.com/ScarletVIS/CareerAssist/releases/latest)
+
+In the fictional Backend Engineer example, the candidate has evidence for two of three required skill groups. The Rust entry links to a case about moving event retries to a separate worker. Over one quarter, the share of manual recoveries fell from 8% to 2%. Kafka appears only in their profile.
+
+To explore the example, open the file on GitHub, select **Download raw file**, and open the saved HTML in your browser. [Sample report in Russian](examples/brief.html)
 
 ## Install the desktop app
 
@@ -141,6 +145,6 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 node --test tests/ui/*.test.mjs
 ```
 
-GitHub Actions runs checks on pushes, on pull request creation and updates, and on manual dispatch. [CI jobs and local equivalents (in Russian)](docs/blueprints/testing.md)
+GitHub Actions runs checks on pushes, on pull request creation and updates, and on manual dispatch. [CI jobs and local equivalents (in Russian)](docs/blueprints/testing.md) · [Product research and roadmap (in Russian)](docs/product.md)
 
 Licensed under the [MIT License](LICENSE).

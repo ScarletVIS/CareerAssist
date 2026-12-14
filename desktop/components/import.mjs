@@ -8,6 +8,7 @@ export function openImport({kind, lang, invoke, afterImport, notice}) {
   const t = (ru, en) => lang === "en" ? en : ru;
   const job = kind === "vacancy";
   const dialog = element("dialog");
+  dialog.className = "import-review-dialog";
   const heading = element("h2", job ? t("Импорт вакансии", "Import vacancy") : t("Импорт опыта", "Import experience"));
   dialog.setAttribute("aria-labelledby", "import-heading");
   heading.id = "import-heading";
@@ -17,7 +18,9 @@ export function openImport({kind, lang, invoke, afterImport, notice}) {
   const fileLabel = element("label", job ? t("JSON вакансии jobAssist", "jobAssist vacancy JSON") : t("JSON графа опыта jobAssist", "jobAssist experience JSON"));
   fileLabel.append(file);
   const preview = element("section");
+  preview.className = "import-file-preview";
   const error = element("p");
+  error.className = "workspace-error";
   error.setAttribute("role", "alert");
   const actions = element("footer");
   const cancel = element("button", t("Отмена", "Cancel"));
@@ -25,7 +28,10 @@ export function openImport({kind, lang, invoke, afterImport, notice}) {
   apply.className = "primary";
   apply.disabled = true;
   actions.append(cancel, apply);
-  dialog.append(heading, fileLabel, preview, error, actions);
+  const body = element("div");
+  body.className = "import-dialog-content";
+  body.append(fileLabel, preview);
+  dialog.append(heading, body, error, actions);
   document.body.append(dialog);
   let draft, entries = [], saving = false, generation = 0;
 
@@ -56,6 +62,7 @@ export function openImport({kind, lang, invoke, afterImport, notice}) {
       check.type = "checkbox";
       check.checked = true;
       const choose = element("label");
+      choose.className = "intake-choice";
       choose.append(check, document.createTextNode(" " + card.title));
       const skillsLabel = element("label", t("Навыки, по одному на строку", "Skills, one per line"));
       const skills = element("textarea");

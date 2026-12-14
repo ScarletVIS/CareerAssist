@@ -1,4 +1,4 @@
-.vacancy-collection {
+:is(.vacancy-collection, .vacancy-inbox) {
   --vacancy-tag-fill: #edf1f8;
   --vacancy-tag-ink: #344c66;
   --vacancy-match-fill: #deefe7;
@@ -12,7 +12,7 @@
   --vacancy-code-ink: #633e8f;
 }
 
-:root[data-theme=dark] .vacancy-collection {
+:root[data-theme=dark] :is(.vacancy-collection, .vacancy-inbox) {
   --vacancy-tag-fill: #30394c;
   --vacancy-tag-ink: #ccd9ef;
   --vacancy-match-fill: #233e35;
@@ -27,7 +27,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root[data-theme=system] .vacancy-collection {
+  :root[data-theme=system] :is(.vacancy-collection, .vacancy-inbox) {
     --vacancy-tag-fill: #30394c;
     --vacancy-tag-ink: #ccd9ef;
     --vacancy-match-fill: #233e35;
@@ -41,8 +41,6 @@
     --vacancy-code-ink: #e1c5ff;
   }
 }
-
-.vacancy-collection > * { max-width: none; }
 
 .vacancy-grid {
   display: grid;
@@ -228,7 +226,15 @@ button.vacancy-skill-chip[data-matched]:hover,
 .vacancy-score-meter::-webkit-meter-optimum-value { background: var(--vacancy-meter-fill); border-radius: 3px; }
 .vacancy-score-meter::-moz-meter-bar { background: var(--vacancy-meter-fill); border-radius: 3px; }
 
-.vacancy-list-wrapper { container-type: inline-size; }
+.vacancy-list-wrapper {
+  container-type: inline-size;
+  padding: .25rem var(--panel-padding) .55rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+}
+.vacancy-list tr:last-child td { border-bottom: 0; }
+.vacancy-list tbody tr:hover { background: var(--hover); }
 .vacancy-list { width: 100%; table-layout: fixed; border-collapse: collapse; }
 .vacancy-list :is(th, td) {
   padding: .58rem .5rem;
@@ -237,7 +243,7 @@ button.vacancy-skill-chip[data-matched]:hover,
   border-bottom: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
-.vacancy-list th { background: var(--inset); color: var(--sub); font-size: .8rem; font-weight: 650; }
+.vacancy-list th { background: var(--panel); color: var(--sub); font-size: .8rem; font-weight: 650; }
 .vacancy-list td { font-size: .85rem; }
 .vacancy-list th:first-child { width: 36%; }
 .vacancy-list th:nth-child(2) { width: 16%; }
@@ -329,11 +335,56 @@ button.vacancy-skill-chip[data-matched]:hover,
 .vacancy-extra-skills { color: var(--sub); }
 
 .vacancy-card-full {
-  padding: clamp(.875rem, 2vw, 1.5rem);
-  gap: 1rem;
+  container-type: inline-size;
+  padding: 0;
+  gap: 1.4rem;
+  border: 0;
+  background: transparent;
   overflow-wrap: anywhere;
 }
-.vacancy-card-full h1[tabindex="-1"]:focus { outline: none; }
+.vacancy-card-full .vacancy-card-top { align-items: center; flex-wrap: wrap; }
+#toolbar .vacancy-identity p {
+  margin-top: .3rem;
+  font-size: .92rem;
+  overflow-wrap: anywhere;
+}
+.vacancy-card-full .vacancy-score { padding: .6rem .9rem; }
+.vacancy-detail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(16rem, 1fr);
+  gap: 1.1rem;
+  align-items: start;
+}
+.vacancy-narrative, .vacancy-terms {
+  min-width: 0;
+  padding: clamp(1rem, 1.6vw, 1.65rem);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.vacancy-narrative > section + section, .vacancy-terms .vacancy-skills {
+  margin-top: 1.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+.vacancy-narrative p { max-inline-size: 82ch; }
+.vacancy-terms h2 { font-size: var(--section-title); }
+.vacancy-terms .vacancy-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(8.5rem, 100%), 1fr));
+  gap: .9rem 1rem;
+  margin-block-start: 1rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.vacancy-terms .vacancy-pay { grid-column: auto; }
+.vacancy-terms dt { font-size: .8rem; }
+.vacancy-terms dd { font-size: .9rem; line-height: 1.4; }
+.vacancy-terms .vacancy-skills > p, .vacancy-terms .vacancy-skill-list { margin-top: .6rem; }
+@container (max-width: 52rem) {
+  .vacancy-detail-layout { grid-template-columns: minmax(0, 1fr); }
+}
+#toolbar .vacancy-identity h1[tabindex="-1"]:focus { outline: none; }
 .vacancy-card-full .vacancy-skills-heading h2, .vacancy-full-description h2 { font-size: 1rem; }
 .vacancy-full-description p { margin-top: .35rem; white-space: pre-wrap; }
 .vacancy-full-description small { display: block; margin-top: .35rem; }

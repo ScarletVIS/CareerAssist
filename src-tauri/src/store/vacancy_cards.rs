@@ -1,5 +1,5 @@
 use super::{Result, fit, read_jobs};
-use careerassist::fit::{Language, assess};
+use careerassist::fit::{Language, RemoteScope, WorkLocation, assess};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -7,12 +7,15 @@ use std::collections::HashMap;
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Card {
-    id: i64,
+    pub(crate) id: i64,
     title: String,
     company: String,
     skills: Vec<String>,
     location: String,
     work_format: String,
+    work_location: WorkLocation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remote_scope: Option<RemoteScope>,
     employment_type: Option<String>,
     salary_min: Option<u32>,
     salary: Option<u32>,
@@ -30,6 +33,12 @@ pub(crate) struct Card {
     required_skills: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     requirements: Option<Requirements>,
+}
+
+impl Card {
+    pub(super) fn has_description(&self) -> bool {
+        !self.description.trim().is_empty()
+    }
 }
 
 #[derive(Serialize)]
@@ -152,7 +161,7 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
                 required_skills,
                 ..
             } = input;
-            let score = assess(&profile, &conditions, covered_skills, required_skills).overall;
+            let assessment = assess(&profile, &conditions, covered_skills, required_skills);
             Ok(Card {
                 id,
                 title: job.title,
@@ -160,6 +169,8 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
                 skills: job.skills,
                 location: conditions.location,
                 work_format: conditions.work_format,
+                work_location: assessment.work_location,
+                remote_scope: conditions.remote_scope,
                 employment_type,
                 salary_min: conditions.salary_min,
                 salary: conditions.salary,
@@ -175,7 +186,7 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
                 custom_description,
                 source: preview.domain,
                 source_kind: preview.kind,
-                score,
+                score: assessment.overall,
                 matched_skills,
                 covered_skills,
                 required_skills,
@@ -211,6 +222,7 @@ mod tests {
                 metadata: Some(store::intake::Metadata {
                     location: "Красноярск".into(),
                     work_format: "remote".into(),
+                    remote_scope: Some(RemoteScope::Worldwide),
                     employment_type: Some("fullTime".into()),
                     salary_min: Some(150_000),
                     salary: Some(200_000),

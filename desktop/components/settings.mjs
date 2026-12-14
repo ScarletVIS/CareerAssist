@@ -111,7 +111,201 @@ function selectField(id, title, options, value, onChange) {
   return label;
 }
 
-export function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange}) {
+function transcriptionSettings({lang, invoke, isCurrent, focusTranscription}) {
+  const t = key => text(lang, key);
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  const ready = document.createElement("p");
+  ready.className = "settings-whisper-ready";
+  ready.setAttribute("role", "status");
+  ready.hidden = true;
+  const error = document.createElement("p");
+  error.className = "workspace-error";
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  const help = document.createElement("p");
+  help.textContent = t("whisperPathHelp");
+  const save = button("saveWhisperSettings", saveSettings, "primary");
+  const retry = button("retryWhisperSettings", load);
+  const install = button("installWhisper", installWhisper, "primary");
+  const installHelp = document.createElement("p");
+  installHelp.id = "settings-whisper-install-help";
+  installHelp.textContent = t("whisperInstallHelp");
+  install.setAttribute("aria-describedby", installHelp.id);
+  const installActions = document.createElement("div");
+  installActions.className = "actions settings-whisper-install";
+  installActions.hidden = true;
+  installActions.append(install, installHelp);
+  const progress = document.createElement("progress");
+  progress.className = "settings-whisper-progress";
+  progress.setAttribute("aria-label", t("installingWhisper"));
+  progress.hidden = true;
+  const manual = document.createElement("details");
+  manual.className = "settings-whisper-manual";
+  manual.hidden = true;
+  const manualTitle = document.createElement("summary");
+  manualTitle.textContent = t("whisperManualSetup");
+  const controls = document.createElement("div");
+  controls.className = "workspace-form";
+  manual.append(manualTitle, controls);
+  const command = pathField("executable", "whisperExecutable", "chooseWhisperExecutable");
+  const model = pathField("model", "whisperModelPath", "chooseWhisperModel");
+  const saveActions = document.createElement("div");
+  saveActions.className = "actions";
+  saveActions.append(save);
+  controls.append(help, command.field, model.field, saveActions);
+  const card = section(t("transcriptionSettings"), ready, installActions, progress, status, error, retry, manual);
+  const title = card.querySelector("h2");
+  title.tabIndex = -1;
+  const inputs = [command.input, command.choose, model.input, model.choose, save, retry, install];
+  let busy = false;
+  let saved;
+  let loadFailed = false;
+  let installFailed = false;
+  let installing = false;
+
+  function button(label, handler, className) {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = t(label);
+    element.onclick = handler;
+    if (className) element.className = className;
+    return element;
+  }
+
+  function pathField(kind, labelKey, chooseKey) {
+    const label = document.createElement("label");
+    label.textContent = t(labelKey);
+    const input = document.createElement("input");
+    input.id = `settings-whisper-${kind}`;
+    input.type = "text";
+    input.spellcheck = false;
+    input.oninput = () => {
+      status.textContent = "";
+      sync();
+    };
+    const choose = button(chooseKey, () => run(async () => {
+      const value = await invoke("interview_whisper_choose", {kind});
+      if (value && isCurrent()) input.value = value;
+    }));
+    const field = document.createElement("div");
+    field.className = "settings-whisper-path";
+    label.append(input);
+    field.append(label, choose);
+    return {input, choose, field};
+  }
+
+  function sync() {
+    for (const input of inputs) input.disabled = busy;
+    save.disabled = busy || !saved || (!loadFailed && command.input.value === (saved.executablePath ?? "")
+      && model.input.value === (saved.modelPath ?? ""));
+    install.textContent = t(installFailed ? "retryWhisperInstall" : "installWhisper");
+    progress.hidden = !installing;
+  }
+
+  async function run(work) {
+    if (busy || !isCurrent()) return;
+    busy = true;
+    error.hidden = true;
+    status.textContent = "";
+    sync();
+    try {
+      await work();
+    } catch (cause) {
+      if (!isCurrent()) return;
+      error.textContent = providerError(cause, lang);
+      error.hidden = false;
+    } finally {
+      busy = false;
+      if (isCurrent()) sync();
+    }
+  }
+
+  function show(next) {
+    if (!saved || loadFailed) manual.open = !next.installSupported || loadFailed;
+    saved = next;
+    card.hidden = !next.supported;
+    installActions.hidden = !next.installSupported || Boolean(next.managedInstalled);
+    ready.hidden = !next.configured;
+    ready.textContent = next.configured ? t("whisperReady") : "";
+    manual.hidden = !next.supported;
+    command.input.value = next.executablePath ?? "";
+    model.input.value = next.modelPath ?? "";
+  }
+
+  function installWhisper() {
+    if (install.disabled || installActions.hidden) return;
+    return run(async () => {
+      installing = true;
+      installFailed = false;
+      status.textContent = t("installingWhisper");
+      sync();
+      try {
+        const next = await invoke("interview_whisper_install");
+        if (!isCurrent()) return;
+        loadFailed = false;
+        retry.hidden = true;
+        show(next);
+        manual.open = false;
+        title.focus();
+      } catch (cause) {
+        installFailed = true;
+        throw cause;
+      } finally {
+        installing = false;
+        status.textContent = "";
+      }
+    });
+  }
+
+  async function load() {
+    retry.hidden = true;
+    await run(async () => {
+      status.textContent = t("loadingWhisperSettings");
+      try {
+        const next = await invoke("interview_whisper_get");
+        if (!isCurrent()) return;
+        loadFailed = false;
+        show(next);
+      } catch (cause) {
+        if (isCurrent()) {
+          loadFailed = true;
+          if (!saved) show({supported: true});
+        }
+        throw cause;
+      } finally {
+        if (isCurrent()) status.textContent = "";
+      }
+    });
+    if (!isCurrent()) return;
+    retry.hidden = !loadFailed;
+    if (focusTranscription && !card.hidden) {
+      focusTranscription = false;
+      title.focus();
+      title.scrollIntoView({block: "start"});
+    }
+  }
+
+  function saveSettings() {
+    if (save.disabled) return;
+    return run(async () => {
+      const next = await invoke("interview_whisper_save", {
+        executablePath: command.input.value.trim() ? command.input.value : null,
+        modelPath: model.input.value.trim() ? model.input.value : null,
+      });
+      if (!isCurrent()) return;
+      loadFailed = false;
+      retry.hidden = true;
+      show(next);
+      status.textContent = t("whisperSettingsSaved");
+    });
+  }
+
+  void load();
+  return card;
+}
+
+export function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, focusTranscription}) {
   const t = key => text(lang, key);
   const heading = document.createElement("h1");
   heading.textContent = t("settings");
@@ -125,6 +319,7 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
   const appearance = section(t("appearance"),
     selectField("settings-theme", t("theme"), themeOptions, settings.theme, settings.setTheme),
     languageField);
+  appearance.className += " settings-appearance";
 
   const controls = createProviderFields(lang, true);
   const {request, status} = controls;
@@ -169,5 +364,6 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
   const actions = document.createElement("div");
   actions.className = "actions";
   actions.append(request);
-  content.append(appearance, section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status));
+  content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription}),
+    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status));
 }

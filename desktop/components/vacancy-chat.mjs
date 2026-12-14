@@ -6,8 +6,8 @@ function el(tag, text, cls) {
   if (cls) node.className = cls;
   return node;
 }
-function button(text, handler) {
-  const node = el("button", text);
+function button(text, handler, cls) {
+  const node = el("button", text, cls);
   node.type = "button";
   node.onclick = handler;
   return node;
@@ -18,13 +18,14 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
   const job = library.vacancies.find(row => row.id === id);
   if (!job || !isCurrent()) return;
   const heading = tr("Чат по вакансии", "Vacancy chat");
-  toolbar.replaceChildren(el("h1", heading), button(backLabel ?? tr("К вакансиям", "Back to vacancies"), back));
+  const header = el("div");
+  header.append(el("h1", heading), el("p", [job.title, job.company].filter(Boolean).join(" · "), "page-context"));
+  toolbar.replaceChildren(button(backLabel ?? tr("К вакансиям", "Back to vacancies"), back, "section-back"), header);
   const provider = createProviderFields(lang);
-  const history = el("section");
+  const history = el("section", null, "vacancy-chat-history");
   history.setAttribute("aria-label", tr("История чата", "Chat history"));
-  const context = el("section", null, "card");
-  context.append(el("h2", job.title));
-  if (job.company) context.append(el("p", job.company, "company"));
+  const context = el("aside", null, "card workspace-form vacancy-chat-context");
+  context.append(el("h2", tr("Подключение к ИИ", "AI connection")), ...provider.fields);
   const tags = el("div", null, "tags");
   for (const skill of job.skills) tags.append(el("span", skill, "tag"));
   const sourcePreview = el("details");
@@ -33,8 +34,9 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
   const description = el("p");
   description.style.whiteSpace = "pre-wrap";
   sourcePreview.append(description);
-  context.append(tags, sourcePreview);
-  const form = el("div", null, "workspace-form");
+  const info = el("div", null, "vacancy-chat-context-info");
+  info.append(tags, sourcePreview);
+  const form = el("div", null, "workspace-form vacancy-chat-composer");
   const label = el("label", tr("Сообщение", "Message"));
   const message = el("textarea");
   message.rows = 3;
@@ -50,13 +52,30 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
   confirm.append(el("p", tr("Удалить всю историю этого чата на устройстве?", "Delete this vacancy’s entire chat history from this device?")), cancel, remove);
   confirm.hidden = clear.hidden = true;
   const settings = bindProvider(provider, {lang, invoke, isCurrent, aiPreferences}, () => { provider.status.textContent = ""; });
-  form.append(...provider.fields, label, privacy, provider.request, provider.status, clear, confirm);
-  content.replaceChildren(context, history, form);
+  context.append(info, privacy);
+  provider.request.className = "primary";
+  const actions = el("div", null, "actions");
+  actions.append(provider.request, clear);
+  form.append(label, actions, provider.status, confirm);
+  const thread = el("div", null, "card vacancy-chat-thread");
+  thread.append(history, form);
+  content.className = "vacancy-chat-layout";
+  const panels = el("div", null, "vacancy-chat-panels");
+  panels.append(thread, context);
+  content.replaceChildren(panels);
 
   function showHistory(rows) {
     history.replaceChildren();
+    if (!rows.length) {
+      const empty = el("div", null, "vacancy-chat-welcome");
+      empty.append(el("h2", tr("Начните разговор", "Start a conversation")), el("p", tr(
+        "Например, спросите, как подготовиться к собеседованию по требованиям этой вакансии.",
+        "For example, ask how to prepare for an interview based on the requirements for this vacancy."
+      )));
+      history.append(empty);
+    }
     for (const row of rows) {
-      const article = el("article", null, "card");
+      const article = el("article", null, row.role === "user" ? "vacancy-chat-message from-user" : "vacancy-chat-message");
       const who = row.role === "user" ? tr("Вы", "You") : tr("Помощник", "Assistant");
       const text = el("p", row.content);
       text.style.whiteSpace = "pre-wrap";

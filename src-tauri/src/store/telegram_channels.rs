@@ -339,6 +339,12 @@ pub(crate) fn finish_post(
                 ..review
             },
         )?;
+        super::vacancy_inbox::mark_scheduled(
+            &tx,
+            saved.id,
+            super::scheduled_sources::Provider::Telegram,
+            &original.url,
+        )?;
         if saved.existing {
             PostResult::Existing
         } else {

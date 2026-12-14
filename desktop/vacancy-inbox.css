@@ -1,0 +1,40 @@
+.vacancy-inbox { display: grid; gap: 1rem; }
+.vacancy-inbox-results {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr));
+  gap: .9rem;
+  align-items: start;
+}
+.vacancy-inbox-results .empty { grid-column: 1 / -1; }
+.vacancy-inbox p[role=status]:empty, .vacancy-inbox .workspace-error:empty {
+  display: none;
+}
+.vacancy-inbox-card {
+  display: grid;
+  gap: .85rem;
+  padding: 1rem;
+  min-width: 0;
+}
+.vacancy-inbox-results article.card + article.card { margin-top: 0; }
+.vacancy-inbox-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .5rem;
+}
+.vacancy-inbox-header h2 { margin-bottom: .25rem; font-size: 1.2rem; overflow-wrap: anywhere; }
+.vacancy-inbox-header .vacancy-open { font-size: inherit; white-space: normal; }
+.vacancy-inbox-missing {
+  align-self: start;
+  padding: .2rem .55rem;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-control);
+  font-size: .78rem;
+}
+.vacancy-inbox-facts .vacancy-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.vacancy-inbox-facts { display: grid; gap: .6rem; }
+.vacancy-inbox-excerpt { overflow-wrap: anywhere; }
+.vacancy-inbox-paste { justify-items: start; }
+.vacancy-inbox-paste label { width: 100%; }
+.vacancy-inbox-paste textarea { min-height: 5rem; }
+.vacancy-inbox-actions { justify-content: flex-start; }

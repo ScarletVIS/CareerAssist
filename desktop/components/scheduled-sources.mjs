@@ -59,7 +59,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
   listError.setAttribute("role", "alert");
   const loadError = node("p", null, "workspace-error");
   loadError.setAttribute("role", "alert");
-  const list = node("div", null, "scheduled-list");
+  const list = node("div", null, "scheduled-cards");
   const modes = {
     active: tr("По расписанию", "Scheduled"),
     paused: tr("На паузе", "Paused"),
@@ -289,10 +289,11 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
         else nextCheck = tr("При ближайшей проверке", "On the next scheduler tick");
       }
       detail(metadata, tr("Следующая проверка", "Next check"), nextCheck);
-      detail(metadata, source.provider === "telegram" ? tr("Получено постов", "Posts fetched")
+      const totals = node("dl", null, "scheduled-totals");
+      detail(totals, source.provider === "telegram" ? tr("Получено постов", "Posts fetched")
         : tr("Найдено за проверку", "Found on last check"), count(source.lastFound));
-      detail(metadata, tr("Добавлено в коллекцию", "Added to collection"), count(source.lastAdded));
-      if (source.pending) detail(metadata, tr("Ждут разбора", "Awaiting analysis"), String(source.pending));
+      detail(totals, tr("Добавлено в коллекцию", "Added to collection"), count(source.lastAdded));
+      if (source.pending) detail(totals, tr("Ждут разбора", "Awaiting analysis"), String(source.pending));
       if (source.provider === "telegram") {
         detail(metadata, tr("Авторазбор", "Automatic analysis"), settings.telegramAnalysisEnabled(source.id)
           ? tr("Включён", "On") : tr("Выключен", "Off"));
@@ -330,7 +331,9 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
         removeButton.dataset.action = "remove";
         removeButton.disabled = running || pending;
       }
-      card.append(summary, metadata);
+      const facts = node("div", null, "scheduled-facts");
+      facts.append(metadata, totals);
+      card.append(summary, facts);
       if (blocked) {
         const until = date.format(source.blockedUntil * 1000);
         card.append(node("p", tr(`Ограничение запросов до ${until}.`, `Requests limited until ${until}.`), "scheduled-cooldown"));
@@ -367,7 +370,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
 
   function renderList({message = "", focus} = {}) {
     editing = false;
-    const actions = node("div", null, "actions");
+    const actions = node("div", null, "actions page-actions");
     if (openFeeds) button(actions, tr("Импорт из лент", "Import from feeds"), openFeeds);
     const add = button(actions, addLabel, () => renderEditor(), "primary");
     toolbar.replaceChildren(node("h1", title), actions);
@@ -375,7 +378,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     const intro = node("p", tr(
       "Поиск выполняется, пока CareerAssist открыт. Если авторазбор включён, новые вакансии добавляются в коллекцию автоматически.",
       "Search runs while CareerAssist is open. When automatic analysis is on, new jobs are added to the collection automatically."
-    ), "scheduled-intro");
+    ), "scheduled-intro page-context");
     const section = node("section", null, "scheduled-list");
     const listHeading = node("h2", tr("Источники", "Sources"));
     listHeading.id = "scheduled-sources-heading";
@@ -396,12 +399,14 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     const heading = node("h1", source ? tr("Настройки источника", "Source settings") : addLabel);
     const back = () => renderList({focus: {key: source ? keyOf(source) : undefined, action: "settings"}});
     toolbar.replaceChildren(heading);
-    const backButton = button(toolbar, tr("К источникам", "Back to sources"), back);
+    const backButton = button(toolbar, tr("К источникам", "Back to sources"), back, "section-back");
 
     const page = node("div", null, "scheduled-page");
     const layout = node("div", null, "scheduled-editor");
     const form = node("form", null, "card workspace-form");
-    const provider = field(form, tr("Источник", "Source"), node("select"));
+    const identity = node("div", null, "workspace-fields");
+    form.append(identity);
+    const provider = field(identity, tr("Источник", "Source"), node("select"));
     for (const [id, name] of Object.entries(providers)) {
       const option = node("option", name);
       option.value = id;
@@ -409,7 +414,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     }
     provider.value = source?.provider ?? "linkedin";
     provider.disabled = Boolean(source);
-    const name = input(form, tr("Название источника (необязательно)", "Source name (optional)"),
+    const name = input(identity, tr("Название источника (необязательно)", "Source name (optional)"),
       {value: source?.name, maxLength: 120});
     const criteria = node("div", null, "scheduled-criteria");
     const query = node("input");
@@ -478,7 +483,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     provider.onchange = updateQuery;
     updateQuery();
 
-    const actions = node("div", null, "actions");
+    const actions = node("div", null, "actions import-decisions");
     const save = node("button", source ? tr("Сохранить настройки", "Save settings") : addLabel, "primary");
     save.type = "submit";
     actions.append(save);

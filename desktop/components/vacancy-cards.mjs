@@ -1,5 +1,6 @@
 import {text} from "../i18n.mjs";
-import {formatEmploymentType, formatPayBasis, formatVacancyPay, formatWorkArrangement, vacancyRequirementFacts} from "./fit.mjs";
+import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
+  formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
 
 const skillLimit = 10;
 const sources = [
@@ -148,9 +149,11 @@ function vacancyIdentity(item, t, open) {
   return {identity, title};
 }
 
-function cardHeader(item, t) {
-  const {identity, title} = vacancyIdentity(item, t);
-  const top = node("div", null, "vacancy-card-top");
+export function vacancyHeading(item, lang) {
+  return vacancyIdentity(item, key => text(lang, key)).identity;
+}
+
+function vacancyScore(item, t) {
   const score = node("div", null, "vacancy-score");
   score.append(node("span", t("vacancyFit")), node("strong", item.score == null ? "—" : `${item.score}/100`));
   if (item.score == null) {
@@ -158,8 +161,7 @@ function cardHeader(item, t) {
     score.title = t("vacancyNoFit");
     score.setAttribute("aria-label", `${t("vacancyFit")}. ${score.title}`);
   }
-  top.append(identity, score);
-  return {top, title};
+  return score;
 }
 
 function vacancyFacts(item, t, lang) {
@@ -175,6 +177,8 @@ function vacancyFacts(item, t, lang) {
     fact(payLabel, pay, unknown, "vacancy-pay"),
     fact(t("vacancySource"), sourceName(item, t), unknown)
   );
+  const scope = formatRemoteScope(item.remoteScope, lang);
+  if (scope) facts.append(fact(t("vacancyRemoteScope"), scope, unknown));
   if (item.requirements) {
     for (const [label, value] of vacancyRequirementFacts(item.requirements, lang)) facts.append(fact(label, value, unknown));
   }
@@ -247,6 +251,10 @@ function previewPay(item, lang) {
   return pay;
 }
 
+function previewWorkLocation(item, lang) {
+  return item.workLocation && item.workLocation !== "unknown" ? formatWorkLocation(item.workLocation, lang) : "";
+}
+
 export function vacancyCards(items, options) {
   const {lang, open} = options;
   const t = key => text(lang, key);
@@ -258,7 +266,7 @@ export function vacancyCards(items, options) {
     card.append(identity);
     if (item.salaryMin != null || item.salary != null) card.append(previewPay(item, lang));
     const terms = [formatWorkArrangement(item.workFormat, lang), item.location,
-      formatEmploymentType(item.employmentType, lang)].filter(Boolean);
+      formatEmploymentType(item.employmentType, lang), previewWorkLocation(item, lang)].filter(Boolean);
     if (terms.length) {
       const detail = node("div", null, "vacancy-preview-terms");
       detail.append(...terms.map(value => node("span", value)));
@@ -306,9 +314,11 @@ export function vacancyList(items, options) {
     const terms = node("div", null, "vacancy-list-terms");
     const arrangement = formatWorkArrangement(item.workFormat, lang);
     const employment = formatEmploymentType(item.employmentType, lang);
+    const eligibility = previewWorkLocation(item, lang);
     if (arrangement) terms.append(node("span", arrangement));
     if (item.location) terms.append(node("small", item.location));
     if (employment) terms.append(node("small", employment));
+    if (eligibility) terms.append(node("small", eligibility));
     if (!terms.children.length) terms.append(node("span", "—", "vacancy-muted"));
     const values = [sourceBadge(item, lang), terms, previewPay(item, lang), previewScore(item, t, false)];
     for (const [index, value] of values.entries()) {
@@ -328,30 +338,38 @@ export function vacancyList(items, options) {
 export function vacancyDetail(item, sources, lang, analysisPanel) {
   const t = key => text(lang, key);
   const card = node("article", null, "vacancy-card vacancy-card-full");
-  const {top, title} = cardHeader(item, t);
-  card.setAttribute("aria-labelledby", title.id);
-  card.append(top, vacancyFacts(item, t, lang), skillsSection(item, t));
+  card.setAttribute("aria-labelledby", `vacancy-title-${item.id}`);
+  const layout = node("div", null, "vacancy-detail-layout");
+  const narrative = node("div", null, "vacancy-narrative");
+  const terms = node("section", null, "vacancy-terms");
+  const heading = node("div", null, "vacancy-card-top");
+  heading.append(node("h2", t("vacancyTerms")), vacancyScore(item, t));
+  terms.append(heading, vacancyFacts(item, t, lang), skillsSection(item, t));
+  layout.append(narrative, terms);
+  card.append(layout);
   if (!item.customDescription && !sources.some(source => source.description)) {
-    card.append(node("p", t("vacancyNoDescription"), "vacancy-muted"));
+    const description = node("section", null, "vacancy-full-description");
+    description.append(node("h2", t("vacancyDescription")), node("p", t("vacancyNoDescription"), "vacancy-muted"));
+    narrative.append(description);
   }
   if (item.customDescription) {
     const description = node("section", null, "vacancy-full-description");
     description.append(node("h2", t("vacancyDescription")), node("p", item.customDescription));
-    card.append(description);
+    narrative.append(description);
   }
-  if (analysisPanel) card.append(analysisPanel);
+  if (analysisPanel) narrative.append(analysisPanel);
   for (const source of sources) {
     if (source.analysis && !analysisPanel) {
       const analysis = node("section", null, "vacancy-full-description");
       analysis.append(node("h2", t("vacancyAnalysis")), node("p", source.analysis));
-      card.append(analysis);
+      narrative.append(analysis);
     }
     if (source.description || source.url || source.site) {
       const original = node("section", null, "vacancy-full-description");
       original.append(node("h2", t("vacancyOriginal")));
       if (source.description) original.append(node("p", source.description));
       if (source.url || source.site) original.append(node("small", source.url || source.site));
-      card.append(original);
+      narrative.append(original);
     }
   }
   return card;

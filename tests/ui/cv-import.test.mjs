@@ -98,10 +98,26 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
     const edit = value => { input.value = value; input.oninput(); };
     const submit = () => form.onsubmit({preventDefault() {}});
     const choose = value => { history.value = String(value); return history.onchange(); };
-    return {element, activate:chat.activate, find, input, edit, submit, history, choose, calls, opened, ready, reopen:open};
+    return {element, activate:chat.activate, startWith:chat.startWith, find, input, edit,
+      submit, history, choose, calls, opened, ready, reopen:open};
   }
   return open();
 }
+
+test("prefills a new experience chat and only replaces an existing draft after confirmation", async t => {
+  const view = experienceScreen(t, () => { throw Error("Unexpected provider request"); });
+  await view.ready;
+  assert.equal(view.startWith("I want to record a Rust example.\n"), true);
+  assert.equal(view.input.value, "I want to record a Rust example.\n");
+  view.startWith("I want to record a SQL example.\n");
+  assert.equal(view.input.value, "I want to record a Rust example.\n");
+  view.find("Cancel").onclick();
+  assert.equal(view.input.value, "I want to record a Rust example.\n");
+  view.startWith("I want to record a SQL example.\n");
+  await view.find("Continue").onclick();
+  assert.equal(view.input.value, "I want to record a SQL example.\n");
+  assert.deepEqual(view.calls, [["experience_chat_list", undefined]]);
+});
 
 test("loads a file locally and imports only explicitly reviewed data with usable links", async t => {
   const view = screen(t, command => {

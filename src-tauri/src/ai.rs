@@ -39,7 +39,7 @@ pub(crate) enum Provider {
     Ollama,
 }
 
-fn unwrapped_json(answer: &str) -> Option<&str> {
+pub(crate) fn unwrapped_json(answer: &str) -> Option<&str> {
     let answer = answer.trim();
     let Some(block) = answer
         .strip_prefix("```")

@@ -9,8 +9,10 @@ mod catalog_publish;
 mod cv_file;
 mod experience_chat;
 mod experience_commands;
+mod experience_gaps;
 mod headhunter;
 mod intake;
+mod interview;
 mod job_boards;
 mod linkedin;
 mod linkedin_searches;
@@ -21,6 +23,7 @@ mod telegram;
 mod telegram_channels;
 mod updates;
 mod vacancy_chat;
+mod vacancy_inbox;
 mod vacancy_searches;
 
 use rusqlite::Connection;
@@ -116,6 +119,18 @@ fn tracker_details(db: Db<'_>) -> Result<store::workspace::TrackerDetails, Strin
 }
 
 #[tauri::command]
+fn application_replies(db: Db<'_>) -> Result<Vec<store::application_replies::Reply>, String> {
+    with_db(db, |conn| store::application_replies::list(conn))
+}
+
+#[tauri::command]
+fn set_application_reply(db: Db<'_>, id: i64, replied: bool) -> Result<(), String> {
+    with_db(db, |conn| {
+        store::application_replies::set(conn, id, replied)
+    })
+}
+
+#[tauri::command]
 fn save_tracked_application(
     db: Db<'_>,
     item: store::workspace::Application,
@@ -192,6 +207,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(backup_files::Pending::default())
+        .manage(interview::recording::Recordings::default())
         .manage(telegram_channels::Scans::default())
         .manage(linkedin_searches::Runs::default())
         .manage(vacancy_searches::Runs::default())
@@ -199,7 +215,10 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
-                && !window.state::<updates::Updates>().allow_window_close()
+                && (!window.state::<updates::Updates>().allow_window_close()
+                    || !window
+                        .state::<interview::recording::Recordings>()
+                        .try_close())
             {
                 api.prevent_close();
             }
@@ -242,6 +261,28 @@ fn main() {
             vacancy_chat::chat_history,
             vacancy_chat::chat_send,
             vacancy_chat::chat_clear,
+            interview::interview_get,
+            interview::interview_generate,
+            interview::interview_refine,
+            interview::interview_save,
+            interview::screening::interview_screening_save,
+            interview::screening::interview_screening_analyze,
+            interview::recording::interview_recording_get,
+            interview::recording::interview_recording_start,
+            interview::recording::interview_recording_stop,
+            interview::recording::interview_recording_transcribe,
+            interview::recording::interview_recording_discard,
+            interview::recording::interview_recording_delete,
+            interview::recording::interview_recording_export,
+            interview::whisper::interview_whisper_get,
+            interview::whisper::interview_whisper_install,
+            interview::whisper::interview_whisper_save,
+            interview::whisper::interview_whisper_choose,
+            experience_gaps::experience_gaps_report,
+            vacancy_inbox::vacancy_inbox_list,
+            vacancy_inbox::vacancy_inbox_favorite_ids,
+            vacancy_inbox::vacancy_inbox_set_status,
+            vacancy_inbox::vacancy_inbox_paste_linkedin,
             boards::board_vacancies,
             headhunter::headhunter_vacancies,
             job_boards::job_board_vacancies,
@@ -292,6 +333,8 @@ fn main() {
             save_application,
             due_counts,
             tracker_details,
+            application_replies,
+            set_application_reply,
             save_tracked_application,
             sent_versions,
             list_documents,
@@ -307,6 +350,15 @@ fn main() {
             backup_files::choose_backup,
             backup_files::restore_backup
         ])
-        .run(tauri::generate_context!())
-        .expect("Не удалось запустить CareerAssist");
+        .build(tauri::generate_context!())
+        .expect("Не удалось запустить CareerAssist")
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. }
+                if !app.state::<interview::recording::Recordings>().can_close() =>
+            {
+                api.prevent_exit()
+            }
+            tauri::RunEvent::Exit => app.state::<interview::recording::Recordings>().close(),
+            _ => {}
+        });
 }

@@ -1,0 +1,133 @@
+.catalog-panel,
+.publication-panel,
+.import-file-preview,
+.intake-source,
+.intake-input,
+.intake-analysis-options {
+  display: grid;
+  min-width: 0;
+  gap: .85rem;
+  align-content: start;
+}
+
+.catalog-panel,
+.publication-panel,
+.intake-review {
+  overflow-wrap: anywhere;
+}
+
+.catalog-connection {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .65rem 1rem;
+}
+
+.catalog-pagination { justify-content: center; }
+.catalog-pagination span { color: var(--sub); font-variant-numeric: tabular-nums; }
+
+.import-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
+  align-items: start;
+  gap: 1rem;
+}
+
+.import-cards > article.card + article.card { margin-top: 0; }
+
+.catalog-entry,
+.publication-entry,
+.publication-recovery {
+  display: grid;
+  align-content: start;
+  gap: .65rem;
+  min-width: 0;
+}
+
+.publication-entry label:has(> input[type=checkbox]) {
+  display: flex;
+  align-items: baseline;
+  gap: .55rem;
+}
+
+.publication-entry > label { font-weight: 600; }
+.publication-recovery { padding-top: .75rem; border-top: 1px solid var(--line); }
+.publication-panel > button,
+.publication-recovery > button,
+.catalog-entry > button,
+.import-result > button,
+.intake-config > button,
+.intake-card details > button,
+.intake-card fieldset > button {
+  justify-self: start;
+  max-width: 100%;
+}
+
+.import-decisions {
+  padding-top: .75rem;
+  border-top: 1px solid var(--line);
+}
+
+.intake-form {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr));
+  align-items: start;
+  gap: clamp(1rem, 2vw, 2rem);
+  container-type: inline-size;
+}
+
+.intake-source { gap: 1.25rem; }
+.intake-analysis-options { gap: .35rem; }
+.intake-analysis-options small { max-inline-size: 54ch; }
+.intake-config > details[open] > .intake-config { margin-top: .65rem; }
+.intake-review:empty,
+.import-file-preview:empty,
+.import-status:empty,
+.publication-panel > p[role=status]:empty { display: none; }
+.import-status:not(:empty) { margin-block: .8rem; color: var(--sub); }
+
+.intake-card fieldset,
+.workspace-form .workspace-fields > label,
+.import-decisions button { min-width: 0; }
+.intake-review .actions > label { min-width: 0; max-width: 100%; }
+.intake-review .actions:not(:has(> :not([hidden]))) { display: none; }
+.import-saved-searches[open] > * + * { margin-block-start: .85rem; }
+.import-saved-searches[open] > small { display: block; }
+
+@container (min-width: 56rem) {
+  .intake-form > .intake-source {
+    padding-inline-end: 1.5rem;
+    border-inline-end: 1px solid var(--line);
+  }
+}
+
+.import-review-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: .9rem;
+  max-height: 90vh;
+  max-height: 90dvh;
+  overflow: auto;
+}
+
+.import-dialog-content {
+  min-height: 0;
+  overflow: auto;
+  padding: .2rem;
+  overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
+}
+
+.import-dialog-content > label:first-child { margin-top: 0; }
+.import-dialog-content > :not(:empty) + :not(:empty) { margin-top: 1rem; }
+.import-review-dialog footer { margin-top: 0; }
+.import-review-dialog .cv-import-source[open] > .workspace-form { margin-top: .8rem; }
+.import-review-dialog .cv-import-source .workspace-form label { margin-top: 0; }
+.import-review-dialog :is(input, textarea, fieldset) { min-width: 0; }
+.import-file-preview > article {
+  display: grid;
+  gap: .65rem;
+  margin: 0;
+  padding-block: .85rem;
+}
+.import-file-preview > article label { margin-top: 0; }

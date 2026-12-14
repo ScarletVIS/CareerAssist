@@ -30,7 +30,12 @@ const words = {
     currency: "Код валюты, например RUB",
     period: "Период оплаты",
     city: "Город или регион",
+    cityExample: "Например, Москва; Казань",
     format: "Формат работы",
+    remoteScopeHelp: "География учитывается для формата «Удалённо».",
+    remoteCountries: "Разрешённые страны (коды, например RU, KZ)",
+    remoteCities: "Разрешённые города (через точку с запятой)",
+    remoteLocations: "Разрешённые регионы (через точку с запятой)",
     relocation: "Готовность к переезду",
     cityHelp: "Город и предпочтительный формат изменяются в разделе «Профиль». Можно указать несколько форматов через запятую: удалённо, гибрид, офис.",
     languages: "Язык и уровень",
@@ -85,7 +90,12 @@ const words = {
     currency: "Currency code, e.g. USD",
     period: "Pay period",
     city: "City or region",
+    cityExample: "For example, Berlin; Hamburg",
     format: "Work arrangement",
+    remoteScopeHelp: "Eligibility applies to the remote work arrangement.",
+    remoteCountries: "Eligible countries (codes, e.g. US, CA)",
+    remoteCities: "Eligible cities (separated by semicolons)",
+    remoteLocations: "Eligible regions (separated by semicolons)",
     relocation: "Willing to relocate",
     cityHelp: "Edit your city and preferred work arrangement in Profile. Separate multiple arrangements with commas: remote, hybrid, office.",
     languages: "Language and level",
@@ -116,6 +126,12 @@ const levels = ["a1", "a2", "b1", "b2", "c1", "c2", "native"];
 const grades = ["intern", "junior", "middle", "senior", "lead", "principal"];
 const employmentTypes = ["fullTime", "partTime", "internship"];
 const components = ["skills", "experience", "language", "location", "salary", "seniority"];
+const workLocationLabels = {
+  currentLocation: "vacancyWorkLocationCurrent",
+  relocationRequired: "vacancyWorkLocationRelocation",
+  unknown: "vacancyWorkLocationUnknown",
+};
+export const workLocationStatuses = Object.keys(workLocationLabels);
 
 function el(tag, text) {
   const element = document.createElement(tag);
@@ -145,6 +161,16 @@ function button(label, fn) {
 export function formatWorkArrangement(value, lang) {
   const t = words[lang] ?? words.ru;
   return ["remote", "office", "hybrid"].includes(value) ? t[value] : value;
+}
+export function formatWorkLocation(value, lang) {
+  return text(lang, workLocationLabels[value] ?? workLocationLabels.unknown);
+}
+export function formatRemoteScope(scope, lang) {
+  if (scope?.kind === "worldwide") return text(lang, "vacancyRemoteWorldwide");
+  if (scope?.kind !== "restricted") return "";
+  return [["vacancyRemoteCountries", scope.countries], ["vacancyRemoteCities", scope.cities], ["vacancyRemoteRegions", scope.locations]]
+    .filter(([, areas]) => areas?.length)
+    .map(([key, areas]) => `${text(lang, key)} — ${areas.join(", ")}`).join(" · ");
 }
 export function formatEmploymentType(value, lang) {
   const t = words[lang] ?? words.ru;
@@ -182,7 +208,8 @@ function formatConditions(c, t, lang, vacancy) {
   const pay = vacancy ? formatVacancyPay(c, lang) : c.salary == null ? "" : [String(c.salary), c.currency, t[c.period]].filter(Boolean).join(" ");
   return {
     ...formatRequirements(c, t),
-    location: [t[c.workFormat] ?? c.workFormat, c.location, c.relocation ? t.relocation : ""].filter(Boolean).join(" · "),
+    location: [t[c.workFormat] ?? c.workFormat, c.location, vacancy ? formatRemoteScope(c.remoteScope, lang) : c.country,
+      c.relocation ? t.relocation : ""].filter(Boolean).join(" · "),
     salary: pay ? `${pay} · ${formatPayBasis(c.salaryNet, lang, c.salaryBasisUnknown)}` : "",
   };
 }
@@ -194,6 +221,7 @@ function showScores(container, data, t, lang) {
   const score = value => value == null ? t.unavailable : `${value}%`;
   const table = el("table");
   table.className = "fit-table";
+  table.setAttribute("aria-label", t.heading);
   const header = table.createTHead().insertRow();
   for (const label of [t.component, t.mine, t.need, t.score]) header.append(el("th", label));
   const body = table.createTBody();
@@ -203,7 +231,15 @@ function showScores(container, data, t, lang) {
     label.scope = "row";
     row.append(label, el("td", mine[key] || t.unknown), el("td", need[key] || t.unknown), el("td", score(data.assessment[key])));
   }
-  container.replaceChildren(el("h2", t.heading), el("p", `${t.overall} — ${score(data.assessment.overall)}`), table, el("p", t.note));
+  const availability = el("p");
+  availability.append(el("strong", formatWorkLocation(data.assessment.workLocation, lang)));
+  const headerRow = el("div");
+  headerRow.className = "fit-heading";
+  const total = el("p");
+  total.className = "fit-total";
+  total.append(el("span", t.overall), el("strong", score(data.assessment.overall)));
+  headerRow.append(el("h2", t.heading), total);
+  container.replaceChildren(headerRow, availability, table, el("p", t.note));
 }
 
 function numberField(fields, label, value) {
@@ -240,11 +276,52 @@ function payFields(fields, item, profile, t) {
       ...(basis.value === "" ? {salaryBasisUnknown: true} : {})};
   };
 }
-function locationFields(fields, item, t) {
+function locationFields(fields, item, t, lang) {
   const city = control("input", t.city, fields);
   city.value = item.location ?? "";
+  city.placeholder = t.cityExample;
   const format = select(fields, t.format, ["remote", "office", "hybrid"], item.workFormat, t);
-  return () => ({location: city.value.trim(), workFormat: format.value});
+  const scope = select(fields, text(lang, "vacancyRemoteScope"), ["worldwide", "restricted"], item.remoteScope?.kind, {
+    optional: t.optional,
+    worldwide: text(lang, "vacancyRemoteWorldwide"),
+    restricted: text(lang, "vacancyRemoteRestricted"),
+  });
+  const scopeHelp = el("small", t.remoteScopeHelp);
+  scope.parentElement.append(scopeHelp);
+  const countries = control("input", t.remoteCountries, fields);
+  countries.value = item.remoteScope?.countries?.join(", ") ?? "";
+  countries.pattern = "\\s*[A-Za-z]{2}([\\s,;]+[A-Za-z]{2})*\\s*";
+  const cities = control("input", t.remoteCities, fields);
+  cities.value = item.remoteScope?.cities?.join("; ") ?? "";
+  const locations = control("input", t.remoteLocations, fields);
+  locations.value = item.remoteScope?.locations?.join("; ") ?? "";
+  const entries = (value, separator) => [...new Set(value.split(separator).map(part => part.trim()).filter(Boolean))];
+  function updateScopeFields() {
+    const restricted = scope.value === "restricted";
+    for (const input of [countries, cities, locations]) {
+      input.disabled = !restricted;
+      input.parentElement.hidden = !restricted;
+    }
+    countries.required = restricted && !entries(cities.value, ";").length && !entries(locations.value, ";").length;
+    scopeHelp.hidden = format.value === "remote" || !scope.value;
+  }
+  scope.onchange = format.onchange = updateScopeFields;
+  cities.oninput = locations.oninput = updateScopeFields;
+  updateScopeFields();
+  return () => {
+    const remoteScope = scope.value ? {kind: scope.value} : null;
+    if (scope.value === "restricted") {
+      const areas = {
+        countries: entries(countries.value.toUpperCase(), /[\s,;]+/u),
+        cities: entries(cities.value, ";"),
+        locations: entries(locations.value, ";"),
+      };
+      for (const [key, values] of Object.entries(areas)) {
+        if (values.length) remoteScope[key] = values;
+      }
+    }
+    return {location: city.value.trim(), workFormat: format.value, remoteScope};
+  };
 }
 export function editVacancyDetails(fields, item, lang, descriptionLabel) {
   const description = control("textarea", descriptionLabel, fields);
@@ -259,7 +336,7 @@ export function editVacancyDetails(fields, item, lang, descriptionLabel) {
 
 export function editVacancyTerms(fields, item, lang) {
   const t = words[lang] ?? words.ru;
-  const readLocation = locationFields(fields, item, t);
+  const readLocation = locationFields(fields, item, t, lang);
   const employment = select(fields, text(lang, "vacancyEmployment"), employmentTypes, item.employmentType, t);
   const readPay = payFields(fields, item, false, t);
   return () => ({
@@ -318,7 +395,7 @@ function conditionsEditor(item, profile, t, lang, save) {
   form.append(fields);
   const readRequirements = editRequirements(fields, form, item, lang, profile);
   const readPay = payFields(fields, item, profile, t);
-  const readLocation = profile ? () => ({location: "", workFormat: ""}) : locationFields(fields, item, t);
+  const readLocation = profile ? () => ({location: "", workFormat: ""}) : locationFields(fields, item, t, lang);
   let relocation;
   if (profile) {
     relocation = control("input", t.relocation, fields);
@@ -360,19 +437,22 @@ export async function renderFit({content, invoke, lang, isCurrent, id}) {
   if (!isCurrent()) return;
   if (data.description) {
     const description = el("section");
-    description.className = "vacancy-report-description";
+    description.className = "card vacancy-report-description";
     description.append(el("h2", t.description), el("p", data.description));
     const reportSummary = content.querySelector(".summary") ?? content.querySelector("h1");
     if (reportSummary) reportSummary.after(description);
     else content.prepend(description);
   }
   const scores = el("section");
-  scores.className = "fit-scores";
+  scores.className = "card fit-scores";
   showScores(scores, data, t, lang);
   content.append(scores);
+  const editors = el("div");
+  editors.className = "fit-editors";
+  content.append(editors);
   let revision = 0;
   for (const profile of [true, false]) {
-    content.append(conditionsEditor(profile ? data.profile : data.vacancy, profile, t, lang, async item => {
+    editors.append(conditionsEditor(profile ? data.profile : data.vacancy, profile, t, lang, async item => {
       await invoke("save_fit", {id: profile ? null : id, item});
       if (isCurrent()) {
         const current = ++revision;

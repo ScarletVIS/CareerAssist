@@ -111,7 +111,7 @@ export function experiencePeriod(entry, lang, now = new Date()) {
 
 function editor(ctx, snapshot, entry, t, close) {
   const kind = entry.kind;
-  const form = el("form", null, "workspace-form experience-form");
+  const form = el("form", null, "card workspace-form experience-form");
   form.append(el("h2", t[(entry.id ? "edit" : "add") + suffix[kind]]));
   const fields = el("div", null, "workspace-fields");
   const controls = {};
@@ -443,20 +443,20 @@ export async function renderExperience(ctx) {
   if (!ctx.isCurrent()) return;
   const entries = new Map(snapshot.entries.map(entry => [entry.id, entry]));
   ctx.toolbar.append(el("h1", t.experience));
-  const navigation = el("div", null, "experience-tabs");
-  navigation.setAttribute("role", "group");
+  const navigation = el("nav", null, "section-navigation experience-tabs");
   navigation.setAttribute("aria-label", t.experience);
   for (const key of tabs) {
-    const control = button(t[key], () => ctx.openTab(key));
-    control.setAttribute("aria-pressed", String(tab === key));
+    const control = button(t[key], () => { if (key !== tab) ctx.openTab(key); });
+    if (tab === key) control.setAttribute("aria-current", "page");
     navigation.append(control);
   }
   const body = el("section");
   ctx.content.append(navigation, body);
+  if (ctx.focusSection) navigation.querySelector("[aria-current]").focus();
   const localError = el("p", "", "workspace-error");
   localError.setAttribute("role", "alert");
-  const list = el("div");
-  const actions = el("div", null, "actions experience-actions");
+  const list = el("div", null, tab === "cases" ? null : "experience-entries");
+  const actions = el("div", null, "page-actions experience-actions");
   const heading = el("h2", t[tab]);
   const header = el("div", null, "experience-heading");
   header.append(heading, actions);

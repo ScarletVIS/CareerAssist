@@ -52,12 +52,12 @@ function errorText(cause, lang) {
 export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, back, afterImport, afterBatchImport}) {
   const t = labels[lang] ?? labels.ru;
   const tr = (ru, en) => lang === "en" ? en : ru;
-  const panel = el("section");
-  const status = el("p");
+  const panel = el("section", null, "catalog-panel");
+  const status = el("p", null, "import-status");
   status.setAttribute("role", "status");
   const error = el("p", "", "workspace-error");
   error.setAttribute("role", "alert");
-  toolbar.replaceChildren(el("h1", t.catalog), button(t.back, back));
+  toolbar.replaceChildren(el("h1", t.catalog), button(t.back, back, "section-back"));
   content.replaceChildren(status, error, panel);
   let site = "", email = "", token = "", page = null, busy = false;
   let publicationGeneration = 0;
@@ -76,7 +76,7 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
     status.textContent = message;
     error.textContent = "";
     try {
-      await operation();
+      return await operation();
     } catch (cause) {
       if (isCurrent()) error.textContent = errorText(cause, lang);
     } finally {
@@ -86,37 +86,45 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
     }
   }
 
-  function submit(form, caption, handler) {
+  function submit(form, caption, handler, secondary) {
     const action = el("button", caption, "primary");
     action.type = "submit";
-    form.append(action);
+    const actions = el("div", null, "actions import-decisions");
+    actions.append(action);
+    if (secondary) actions.append(secondary);
+    form.append(actions);
     form.onsubmit = event => { event.preventDefault(); return handler(); };
   }
 
   function credentials() {
     token = "";
     page = null;
-    const form = el("form", null, "workspace-form");
-    const address = field(form, t.site, el("input"));
+    const form = el("form", null, "card workspace-form");
+    const fields = el("div", null, "workspace-fields");
+    form.append(fields);
+    const address = field(fields, t.site, el("input"));
     address.type = "url";
     address.placeholder = "https://api.homeassistjob.com/api/v2";
     address.value = site;
     address.required = true;
-    const mail = field(form, t.email, el("input"));
+    const mail = field(fields, t.email, el("input"));
     mail.type = "email";
     mail.value = email;
     mail.required = true;
-    submit(form, t.requestCode, () => perform(t.sending, async () => {
-      site = address.value.trim();
-      email = mail.value.trim();
-      await invoke("catalog_request_code", {site, email});
-      if (isCurrent()) verification();
-    }));
+    submit(form, t.requestCode, async () => {
+      const code = await perform(t.sending, async () => {
+        site = address.value.trim();
+        email = mail.value.trim();
+        await invoke("catalog_request_code", {site, email});
+        if (isCurrent()) return verification();
+      });
+      if (isCurrent()) code?.focus();
+    });
     screen(form);
   }
 
   function verification() {
-    const form = el("form", null, "workspace-form");
+    const form = el("form", null, "card workspace-form");
     form.append(el("p", tr("Код отправлен на ", "Code sent to ") + email + " · " + site));
     const code = field(form, t.code, el("input"));
     code.type = "text";
@@ -130,10 +138,9 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
       code.value = "";
       showList();
       await loadPage(1);
-    }));
-    form.append(button(t.change, credentials));
+    }), button(t.change, credentials));
     screen(form);
-    code.focus();
+    return code;
   }
 
   async function loadPage(number) {
@@ -156,24 +163,28 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
       }),
       button(t.change, credentials)
     );
-    screen(el("p", site, "company"), controls);
+    const connection = el("div", null, "catalog-connection");
+    connection.append(el("p", site, "page-context"), controls);
+    screen(connection);
     if (!page) {
       controls.append(button(tr("Загрузить вакансии", "Load vacancies"), () => perform(t.loading, () => loadPage(1))));
       return;
     }
     controls.append(button(tr("Импорт со всех страниц", "Import from all pages"),
       () => perform(t.loading, prepareBatch)));
-    if (!page.items.length) panel.append(el("p", t.empty));
+    const cards = el("div", null, "import-cards");
+    panel.append(cards);
+    if (!page.items.length) cards.append(el("p", t.empty, "empty"));
     for (const row of page.items) {
-      const card = el("article", null, "card");
+      const card = el("article", null, "card catalog-entry");
       if (row.company) card.append(el("p", row.company, "company"));
       card.append(el("h3", row.title), button(t.preview, () => perform(t.opening, async () => {
         const entry = await invoke("catalog_detail", {site,token,id:row.id});
         if (isCurrent()) showPreview(entry);
       })));
-      panel.append(card);
+      cards.append(card);
     }
-    const pagination = el("div", null, "actions");
+    const pagination = el("div", null, "actions catalog-pagination");
     const previous = button(t.previous, () => perform(t.loading, () => loadPage(page.page - 1)));
     const next = button(t.next, () => perform(t.loading, () => loadPage(page.page + 1)));
     previous.disabled = page.page <= 1;
@@ -189,7 +200,7 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
   }
 
   function showPreview(row) {
-    const form = el("form", null, "workspace-form");
+    const form = el("form", null, "card workspace-form");
     if (row.company) form.append(el("p", row.company, "company"));
     form.append(el("h2", row.title));
     if (row.description) form.append(el("p", row.description));
@@ -202,8 +213,7 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
       if (!skills.length) { throw new Error(t.missing); }
       const result = await importItem(row, skills);
       await afterImport(result);
-    }));
-    form.append(button(t.returnToList, showList));
+    }), button(t.returnToList, showList));
     screen(form);
   }
 
@@ -222,7 +232,8 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
     }
     const available = [...items.values()].filter(row => row.skills.length);
     const skipped = [...items.values()].filter(row => !row.skills.length);
-    const summary = el("section", null, "workspace-form");
+    const summary = el("section", null, "card workspace-form");
+    const actions = el("div", null, "actions import-decisions");
     summary.append(el("h2", tr("Проверка импорта", "Review import")),
       el("p", tr("Вакансий с обязательными навыками", "Vacancies with required skills") + " · " + available.length));
     if (skipped.length) {
@@ -242,9 +253,10 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
       for (const row of available) list.append(el("li", row.title));
       details.append(list);
       summary.append(details);
-      summary.append(button(tr("Подтвердить импорт", "Confirm import"), () => perform(t.saving, () => runBatch(available)), "primary"));
+      actions.append(button(tr("Подтвердить импорт", "Confirm import"), () => perform(t.saving, () => runBatch(available)), "primary"));
     }
-    summary.append(button(t.returnToList, showList));
+    actions.append(button(t.returnToList, showList));
+    summary.append(actions);
     screen(summary);
   }
 
@@ -261,15 +273,17 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
     }
     if (added || existing) await afterBatchImport?.();
     if (!isCurrent()) return;
-    screen(el("h2", tr("Итог импорта", "Import results")),
+    const result = el("section", null, "card workspace-form import-result");
+    result.append(el("h2", tr("Итог импорта", "Import results")),
       el("p", tr("Добавлено", "Added") + " · " + added),
       el("p", tr("Уже в коллекции", "Already in collection") + " · " + existing));
     if (failures.length) {
       const list = el("ul");
       for (const [title, why] of failures) list.append(el("li", title + " — " + why));
-      panel.append(el("h3", tr("Не удалось добавить", "Could not import")), list);
+      result.append(el("h3", tr("Не удалось добавить", "Could not import")), list);
     }
-    panel.append(button(t.returnToList, showList));
+    result.append(button(t.returnToList, showList));
+    screen(result);
   }
 
   credentials();

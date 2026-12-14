@@ -1,0 +1,120 @@
+.experience-gaps {
+  display: grid;
+  grid-template-columns: minmax(14rem, .85fr) minmax(0, 2fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.experience-gaps-filters, .experience-gaps-results, .experience-gaps-skills {
+  display: grid;
+  gap: .75rem;
+  min-width: 0;
+}
+
+.experience-gaps-filters h2, .experience-gaps-results h2 {
+  font-size: 1.1rem;
+}
+
+.experience-gaps-filters > label {
+  display: grid;
+  gap: .25rem;
+}
+
+.experience-gaps-choices {
+  display: grid;
+  align-content: start;
+  gap: .2rem;
+  max-height: 18rem;
+  overflow: auto;
+  margin: 0;
+  padding: .2rem;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inset);
+  background: var(--inset);
+}
+
+.experience-gaps-choices label {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding: .45rem;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.experience-gaps-choices label:hover {
+  background: var(--hover);
+}
+
+.experience-gaps-choices :is(strong, small) {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.experience-gaps-choices li:not(:has(label)) {
+  padding: .45rem;
+  color: var(--sub);
+}
+
+.experience-gap-demand, .experience-gaps-status, .experience-gaps-count,
+.experience-gap-profile, .experience-gaps-choices small {
+  color: var(--sub);
+}
+
+.experience-gaps-status:empty {
+  display: none;
+}
+
+.experience-gaps-results > button, .experience-gap > button {
+  justify-self: start;
+}
+
+.experience-gaps-skills {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  align-items: start;
+}
+.experience-gap {
+  display: grid;
+  gap: .43rem;
+}
+.experience-gaps-skills article.card + article.card { margin-top: 0; }
+
+.experience-gap p {
+  margin: 0;
+}
+
+.experience-gap-case-missing {
+  color: var(--warning);
+}
+
+.experience-gap :is(summary, li) {
+  font-size: .9rem;
+}
+
+.experience-gap summary {
+  cursor: pointer;
+}
+
+.experience-gap :is(.experience-gap-cases, .experience-gap-linked) ul {
+  margin-block: .35rem;
+  padding-inline-start: 1.25rem;
+}
+
+.experience-gap-cases ul {
+  display: grid;
+  gap: .3rem;
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.experience-gap-cases button {
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+@media (max-width: 48rem) {
+  .experience-gaps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

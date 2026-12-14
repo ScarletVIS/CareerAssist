@@ -1,7 +1,7 @@
 use super::{
     Result,
     intake::{self, Draft, Review},
-    linkedin_searches, telegram_channels, vacancy_searches,
+    linkedin_searches, telegram_channels, vacancy_inbox, vacancy_searches,
 };
 use crate::{headhunter, job_boards, linkedin, telegram::channel_name};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -20,7 +20,7 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    fn key(self) -> &'static str {
+    pub(super) fn key(self) -> &'static str {
         match self {
             Self::Linkedin => "linkedin",
             Self::Hh => "hh",
@@ -593,6 +593,7 @@ pub(crate) fn save_board_post(
             ..review
         },
     )?;
+    vacancy_inbox::mark_scheduled(&tx, saved.id, provider, &original.url)?;
     let acknowledge = if provider == Provider::Linkedin {
         "dismissed=1"
     } else {

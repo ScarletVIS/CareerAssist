@@ -123,7 +123,13 @@
 .application-history p, .application-history ol { color: var(--sub); font-size: .83rem; }
 .application-history ol { display: grid; gap: .4rem; margin-bottom: 0; padding-inline-start: 1.2rem; }
 .application-history li button { text-align: start; }
-.application-editor h2 { margin-bottom: .8rem; }
+.application-editor h2 { margin-bottom: 1rem; font-size: var(--section-title); }
+.application-editor { container-type: inline-size; }
+.application-editor .actions { border-top: 1px solid var(--line); padding-top: 1rem; }
+@container (min-width: 44rem) {
+  .application-editor .workspace-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .application-editor .workspace-form > :is(.workspace-error, .actions) { grid-column: 1 / -1; }
+}
 
 @media (max-width: 900px) {
   .application-agenda { grid-template-columns: minmax(0, 1fr); }

@@ -1,6 +1,7 @@
 import {text} from "../i18n.mjs";
 import {providerError} from "./ai-draft.mjs";
-import {formatEmploymentType, formatPayBasis, formatVacancyPay, formatWorkArrangement, vacancyRequirementFacts} from "./fit.mjs";
+import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
+  formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
 
 export function vacancyAnalysisOptions(preferences) {
   const provider = preferences?.provider;
@@ -47,6 +48,8 @@ function proposalFields(item, result, lang) {
   add("location", t("vacancyRegion"), metadata.location, item.location);
   add("workFormat", t("vacancyFormat"), metadata.workFormat, formatWorkArrangement(item.workFormat, lang),
     formatWorkArrangement(metadata.workFormat, lang));
+  add("remoteScope", t("vacancyRemoteScope"), metadata.remoteScope, formatRemoteScope(item.remoteScope, lang),
+    formatRemoteScope(metadata.remoteScope, lang));
   add("employmentType", t("vacancyEmployment"), metadata.employmentType, formatEmploymentType(item.employmentType, lang),
     formatEmploymentType(metadata.employmentType, lang));
   const {salaryMin, salary, currency, period, salaryNet} = metadata;
@@ -107,7 +110,9 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
   actions.append(save, cancel);
   result.append(analysisLabel, selections, actions);
   const section = node("section", null, "vacancy-full-description vacancy-analysis");
-  section.append(heading, saved, hint, status, result);
+  const eligibility = node("p");
+  eligibility.append(node("strong", formatWorkLocation(item.workLocation, lang)));
+  section.append(heading, eligibility, saved, hint, status, result);
 
   let checks = [], pending = false;
   function setBusy(value) {
@@ -128,7 +133,12 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
       }
       draft.value = response.analysis;
       selections.replaceChildren(node("legend", tr("Какие поля обновить", "Fields to update")));
-      checks = proposalFields(item, response, lang).map(field => {
+      const fields = proposalFields(item, response, lang);
+      if (fields.some(({key}) => ["location", "workFormat", "remoteScope"].includes(key))) {
+        selections.append(node("small", tr("Подтвердите условия работы, чтобы обновить оценку по локации и результат фильтра.",
+          "Confirm the work terms to update location eligibility and filtering.")));
+      }
+      checks = fields.map(field => {
         const choice = node("label");
         const box = node("input");
         box.type = "checkbox";

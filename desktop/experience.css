@@ -1,5 +1,3 @@
-.experience-tabs { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1.6rem; }
-.experience-tabs [aria-pressed=true] { background: var(--primary); border-color: var(--field-line); color: var(--primary-ink); font-weight: 650; }
 .experience-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .6rem; margin-bottom: 1rem; }
 .experience-actions { min-width: 0; max-width: 100%; }
 .experience-actions button { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
@@ -123,3 +121,33 @@
 .experience-form .experience-wide { grid-column: 1 / -1; }
 .experience-form .experience-check { display: flex; align-items: center; gap: .5rem; }
 .experience-confirm button { margin-right: .4rem; }
+
+.experience-entries {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: 1rem;
+}
+.experience-entries > .empty { grid-column: 1 / -1; }
+.experience-entries > .experience-card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: .45rem;
+}
+.experience-card .tags:empty { display: none; }
+.experience-card .tags, .experience-card p { margin: 0; }
+.experience-card > .actions {
+  align-self: stretch;
+  border-top: 1px solid var(--line);
+  margin-top: auto;
+  padding-top: .75rem;
+}
+.experience-form > .actions { border-top: 1px solid var(--line); padding-top: 1rem; }
+.experience-form > h2, .experience-heading h2 { font-size: var(--section-title); }
+.experience-case-filters {
+  padding: var(--panel-padding);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+}

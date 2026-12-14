@@ -7,7 +7,7 @@ const copy = {
     letterAction: "Текст отклика", suggested: "Предложены по навыкам", remaining: "Остальные кейсы",
     profileHelp: "Заполните профиль или добавьте кейс, чтобы составить резюме.", skills: "Навыки",
     resume: "Резюме", letter: "Сопроводительное письмо", kind: "Тип документа",
-    cases: "Кейсы для документа", noCases: "Добавьте кейс в разделе «Кейсы», чтобы составить документ.",
+    cases: "Кейсы для документа", noCases: "Добавьте кейс в разделе «Опыт», чтобы составить документ.",
     compose: "Составить текст", save: "Сохранить версию", cancel: "Отмена", body: "Текст документа",
     history: "Сохранённые версии", empty: "Сохранённых версий пока нет.",
     sources: "Источники", version: "Версия", saved: "Сохранена", sent: "Отправлена",
@@ -21,7 +21,7 @@ const copy = {
     letterAction: "Write application message", suggested: "Suggested by matching skills", remaining: "Other cases",
     profileHelp: "Complete your profile or add a case to compose a résumé.", skills: "Skills",
     resume: "Résumé", letter: "Cover letter", kind: "Document type",
-    cases: "Cases to include", noCases: "Add a case in Cases to compose a document.",
+    cases: "Cases to include", noCases: "Add a case in Experience to compose a document.",
     compose: "Compose text", save: "Save version", cancel: "Cancel", body: "Document text",
     history: "Saved versions", empty: "No saved versions yet.",
     sources: "Source cases", version: "Version", saved: "Saved", sent: "Sent",
@@ -105,20 +105,22 @@ export async function renderDocuments(vacancyId, ctx) {
   ]);
   if (!ctx.isCurrent()) return;
   const job = general ? null : {...vacancy, description: [vacancy.description, ...sources.map(source => source.description)].filter(Boolean).join("\n")};
-  const choices = el("div", null, "actions");
+  const choices = el("div", null, "actions page-actions");
   choices.append(button(general ? t.generalAction : t.tailoredAction, () => start("resume"), "primary"));
   if (!general) choices.append(button(t.letterAction, () => start("letter")));
-  ctx.toolbar.replaceChildren(el("h1", general ? t.general : t.documents), button(ctx.backLabel ?? (general ? t.backProfile : t.back), ctx.back));
-  const editor = el("section");
-  const history = el("section", null, "card");
-  ctx.content.replaceChildren();
-  if (job) ctx.content.append(el("h2", [job.title, job.company].filter(Boolean).join(" · ")));
-  ctx.content.append(editor, history);
+  const header = el("div");
+  header.append(el("h1", general ? t.general : t.documents));
+  if (job) header.append(el("p", [job.title, job.company].filter(Boolean).join(" · "), "page-context"));
+  const back = button(ctx.backLabel ?? (general ? t.backProfile : t.back), ctx.back, "section-back");
+  ctx.toolbar.replaceChildren(back, header);
+  const editor = el("section", null, "document-editor");
+  const history = el("section", null, "card document-history");
+  ctx.content.className = "document-workspace";
+  ctx.content.replaceChildren(editor, history);
   const hasProfile = [profile.name, profile.details?.familyName, profile.role, profile.summary, profile.workFormat, profile.location, ...(profile.skills ?? [])]
     .some(value => value?.trim());
   const canCreate = ctx.library.cases.length > 0 || (general && hasProfile);
   if (canCreate) ctx.toolbar.append(choices);
-  else editor.append(el("p", general ? t.profileHelp : t.noCases));
 
   function closeEditor() {
     editor.replaceChildren();
@@ -129,7 +131,7 @@ export async function renderDocuments(vacancyId, ctx) {
   function start(kind) {
     choices.hidden = true;
     history.hidden = true;
-    const form = el("form", null, "workspace-form");
+    const form = el("form", null, "card workspace-form");
     const ranked = suggestedCases(job, ctx.library.cases);
     const chosen = new Set(ranked.filter(row => row.score > 0).map(row => row.story.id));
     const compose = button(t.compose, () => {
@@ -142,22 +144,24 @@ export async function renderDocuments(vacancyId, ctx) {
     function caseGroup(items, title) {
       if (!items.length) return;
       const group = el("fieldset");
-      const tags = el("div", null, "tags");
+      const tags = el("div", null, "document-case-options");
       group.append(el("legend", title), tags);
       for (const {story} of items) {
-        const pick = button(story.title, () => {
-          if (chosen.has(story.id)) chosen.delete(story.id);
-          else chosen.add(story.id);
-          pick.setAttribute("aria-pressed", String(chosen.has(story.id)));
-          pick.classList.toggle("primary", chosen.has(story.id));
+        const pick = el("input");
+        pick.type = "checkbox";
+        pick.checked = chosen.has(story.id);
+        pick.onchange = () => {
+          if (pick.checked) chosen.add(story.id);
+          else chosen.delete(story.id);
           compose.disabled = needsCase && !chosen.size;
-        }, chosen.has(story.id) ? "primary" : "");
-        pick.setAttribute("aria-pressed", String(chosen.has(story.id)));
-        tags.append(pick);
+        };
+        const choice = el("label");
+        choice.append(pick, el("span", story.title));
+        tags.append(choice);
       }
       form.append(group);
     }
-    form.append(el("h3", general ? t.general : kind === "resume" ? t.tailoredAction : t.letterAction));
+    form.append(el("h2", general ? t.general : kind === "resume" ? t.tailoredAction : t.letterAction));
     const recommended = ranked.filter(item => item.score > 0);
     caseGroup(recommended, t.suggested);
     caseGroup(ranked.filter(item => item.score === 0), recommended.length ? t.remaining : t.cases);
@@ -165,13 +169,13 @@ export async function renderDocuments(vacancyId, ctx) {
     actions.append(compose, button(t.cancel, closeEditor));
     form.append(actions);
     editor.replaceChildren(form);
-    form.querySelector("button").focus();
+    form.querySelector("input, button").focus();
   }
 
   function editText(kind, sources, initialText) {
     choices.hidden = true;
     history.hidden = true;
-    const form = el("form", null, "workspace-form");
+    const form = el("form", null, "card workspace-form");
     const text = el("textarea");
     text.rows = 12;
     text.required = true;
@@ -182,7 +186,7 @@ export async function renderDocuments(vacancyId, ctx) {
     error.setAttribute("role", "alert");
     const actions = el("div", null, "actions");
     actions.append(save, button(t.cancel, closeEditor));
-    form.append(el("h3", general ? t.general : t[kind]), field(t.body, text), createAiDraft(text, ctx));
+    form.append(el("h2", general ? t.general : t[kind]), field(t.body, text), createAiDraft(text, ctx));
     if (sources.length) form.append(el("p", t.sources + " — " + sources.map(s => s.title).join(", ")));
     form.append(error, actions);
     form.onsubmit = async event => {
@@ -206,15 +210,18 @@ export async function renderDocuments(vacancyId, ctx) {
   }
 
   function showHistory(openId) {
-    history.replaceChildren(el("h3", t.history));
-    if (!versions.length) history.append(el("p", t.empty));
+    history.replaceChildren(el("h2", t.history));
+    if (!versions.length) history.append(el("p", t.empty, "company"));
+    if (!canCreate) history.append(el("p", general ? t.profileHelp : t.noCases, "document-guidance"));
     for (const version of versions) {
-      const detail = el("details", null, "card");
+      const detail = el("details", null, "document-version");
       const title = t[version.kind] + " · " + t.version + " #" + version.id;
       const status = version.sentAt == null ? t.saved
         : t.sent + " " + new Date(version.sentAt * 1000).toLocaleString(ctx.lang);
       detail.open = version.id === openId;
-      detail.append(el("summary", title + " · " + status));
+      const summary = el("summary");
+      summary.append(el("strong", title), el("small", status));
+      detail.append(summary);
       const body = el("textarea");
       body.setAttribute("aria-label", title);
       body.readOnly = true;

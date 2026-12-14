@@ -83,6 +83,223 @@ fn later_schema_is_preserved() {
 }
 
 #[test]
+fn v18_keeps_the_report_and_only_backfills_discovered_vacancies() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("inbox.sqlite3");
+    let mut db = open(&path).unwrap();
+    drop_v18_tables(&db);
+    db.execute_batch("PRAGMA user_version=17").unwrap();
+    let posting = intake::Draft {
+        title: "Platform engineer".into(),
+        company: "Sample Workshop".into(),
+        skills: vec!["Rust".into()],
+        description: "Build application services.".into(),
+        url: "https://www.linkedin.com/jobs/view/123".into(),
+        metadata: None,
+    };
+    let vacancy = intake::save(&mut db, &posting).unwrap().id;
+    let manual = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    db.execute_batch(
+        "INSERT INTO linkedin_search(id,input,interval_minutes,result_limit,enabled,next_at)
+         VALUES(1,'platform',60,20,0,0);
+         INSERT INTO linkedin_search_post(search_id,url,has_description,dismissed,draft)
+         VALUES(1,'https://www.linkedin.com/jobs/view/123',1,1,'{}');",
+    )
+    .unwrap();
+    let original = report(&mut db, vacancy).unwrap();
+    drop(db);
+    let mut db = open(&path).unwrap();
+    assert_eq!(report(&mut db, vacancy).unwrap(), original);
+    assert_eq!(
+        db.query_row(
+            "SELECT provider,status FROM vacancy_inbox WHERE vacancy_id=?1",
+            [vacancy],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        ("linkedin".into(), "new".into()),
+    );
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vacancy_inbox WHERE vacancy_id=?1)",
+            [manual],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert!(application_replies::list(&db).unwrap().is_empty());
+}
+
+#[test]
+fn v19_preserves_existing_preparation_and_reopens_saved_screening() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("interview.sqlite3");
+    let mut db = open(&path).unwrap();
+    drop_v19_tables(&db);
+    db.execute_batch("PRAGMA user_version=18").unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    let preparation = interview::save(
+        &mut db,
+        id,
+        None,
+        vec![interview::Question {
+            question: "How did you migrate the queue?".into(),
+            case_ids: Vec::new(),
+            answer: "I moved the events.".into(),
+            follow_up: None,
+            clarifications: Vec::new(),
+        }],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        SCHEMA_VERSION
+    );
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    assert_eq!(interview::get(&db, id).unwrap(), Some(preparation));
+    assert_eq!(interview::screening::get(&db, id).unwrap(), None);
+    let saved =
+        interview::screening::save(&mut db, id, None, "HR: Can you start on Monday?").unwrap();
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    assert_eq!(interview::screening::get(&db, id).unwrap(), Some(saved));
+    delete_job(&mut db, id).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM interview_screening", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+fn test_wav(path: &Path) -> Vec<u8> {
+    let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\x02\0";
+    std::fs::write(path, wav).unwrap();
+    wav.to_vec()
+}
+
+#[test]
+fn v20_keeps_existing_screening_and_reopens_application_audio() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("audio.sqlite3");
+    let wav = folder.path().join("call.wav");
+    let bytes = test_wav(&wav);
+    let mut db = open(&path).unwrap();
+    drop_v20_tables(&db);
+    db.execute_batch("PRAGMA user_version=19").unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    let other = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let screening = interview::screening::save(&mut db, id, None, "A synthetic call").unwrap();
+    let before = report(&mut db, id).unwrap();
+    db.execute(
+        "UPDATE application SET status='interview',next_action='Review' WHERE vacancy_id=?1",
+        [id],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    assert_eq!(interview::screening::get(&db, id).unwrap(), Some(screening));
+    let source = interview_audio::capture_source(&db, id).unwrap();
+    let first = interview_audio::save(&mut db, id, &wav, false, &source).unwrap();
+    let second = interview_audio::save(&mut db, id, &wav, true, &source).unwrap();
+    assert_eq!(first.bytes, bytes.len() as i64);
+    assert!(second.interrupted);
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    let application = workspace::list_applications(&db).unwrap().remove(0);
+    assert!(matches!(application.status, workspace::Status::Interview));
+    assert_eq!(application.next_action, "Review");
+    let mut data = Vec::new();
+    assert!(interview_audio::copy_to(&db, other, first.id, &mut data).is_err());
+    assert!(interview_audio::delete(&db, other, first.id).is_err());
+    interview_audio::copy_to(&db, id, first.id, &mut data).unwrap();
+    assert_eq!(data, bytes);
+    let first_id = first.id;
+    assert_eq!(interview_audio::list(&db, id).unwrap(), [second, first]);
+    interview_audio::delete(&db, id, first_id).unwrap();
+    assert_eq!(interview_audio::list(&db, id).unwrap().len(), 1);
+    delete_job(&mut db, id).unwrap();
+    assert!(interview_audio::list(&db, id).unwrap().is_empty());
+}
+
+#[test]
+fn failed_audio_insert_rolls_back_creation_of_a_planned_application() {
+    let folder = tempfile::tempdir().unwrap();
+    let wav = folder.path().join("call.wav");
+    test_wav(&wav);
+    let mut db = open(Path::new(":memory:")).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    let source = interview_audio::capture_source(&db, id).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER fail_audio_save BEFORE INSERT ON interview_audio
+         BEGIN SELECT RAISE(ABORT, 'Could not save audio'); END;",
+    )
+    .unwrap();
+    assert!(interview_audio::save(&mut db, id, &wav, false, &source).is_err());
+    assert!(workspace::list_applications(&db).unwrap().is_empty());
+    assert!(interview_audio::list(&db, id).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER fail_audio_save").unwrap();
+    interview_audio::save(&mut db, id, &wav, false, &source).unwrap();
+    let application = workspace::list_applications(&db).unwrap().remove(0);
+    assert!(matches!(application.status, workspace::Status::Planned));
+}
+
+#[test]
+fn restoring_collection_discards_local_audio_and_invalidates_in_flight_capture() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("audio.sqlite3");
+    let wav = folder.path().join("call.wav");
+    test_wav(&wav);
+    let mut recording_profile = open(&path).unwrap();
+    let id = save_job(&mut recording_profile, job()).unwrap();
+    let source = interview_audio::capture_source(&recording_profile, id).unwrap();
+    let saved = interview_audio::save(&mut recording_profile, id, &wav, false, &source).unwrap();
+    let mut restoring_profile = open(&path).unwrap();
+    let portable = backup::export(&mut restoring_profile).unwrap();
+    backup::restore(&mut restoring_profile, &portable).unwrap();
+    assert!(
+        interview_audio::list(&recording_profile, id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(interview_audio::save(&mut recording_profile, id, &wav, false, &source).is_err());
+    let source = interview_audio::capture_source(&recording_profile, id).unwrap();
+    let new = interview_audio::save(&mut recording_profile, id, &wav, false, &source).unwrap();
+    assert!(new.id > saved.id);
+}
+
+#[test]
+fn replacing_a_vacancy_at_the_same_id_cannot_attach_an_in_flight_recording() {
+    let folder = tempfile::tempdir().unwrap();
+    let wav = folder.path().join("call.wav");
+    test_wav(&wav);
+    let mut db = open(Path::new(":memory:")).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    let source = interview_audio::capture_source(&db, id).unwrap();
+    delete_job(&mut db, id).unwrap();
+    db.execute(
+        "INSERT INTO vacancy(id,title,company) VALUES (?1,'Designer','Another company')",
+        [id],
+    )
+    .unwrap();
+    assert!(interview_audio::save(&mut db, id, &wav, false, &source).is_err());
+    assert!(interview_audio::list(&db, id).unwrap().is_empty());
+    assert!(workspace::list_applications(&db).unwrap().is_empty());
+}
+
+#[test]
 fn deleting_a_vacancy_removes_its_local_records_without_reusing_its_id() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("delete-vacancy.sqlite3");

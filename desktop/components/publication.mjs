@@ -8,16 +8,24 @@ function label(text,input){const l=el("label");l.append(input,document.createTex
 export async function renderPublication({site,token,lang,invoke,content,isCurrent,back}) {
   const t=words[lang]??words.ru;
   const section=el("section");
+  section.className="publication-panel";
   content.replaceChildren(section);
   const active=()=>isCurrent() && section.isConnected;
   let busy=false,stopped=false;
   const goBack=btn(t.back,()=>{stopped=true;back();});
-  section.append(el("h2",t.title),el("p",site),goBack);
+  const heading=el("div");
+  heading.className="catalog-connection";
+  goBack.className="section-back";
+  heading.append(el("h2",t.title),goBack);
+  const destination=el("p",site);
+  destination.className="page-context";
+  section.append(heading,destination);
   const rows=await invoke("publication_preview",{site});
   if(!active())return;
   const status=el("p");status.setAttribute("role","status");
   const items=[];
   const list=el("div"),controls=el("div");
+  list.className="import-cards";
   controls.className="actions";
   const publish=btn(t.publish,async()=>{
     if(busy)return;
@@ -49,12 +57,13 @@ export async function renderPublication({site,token,lang,invoke,content,isCurren
     }finally{busy=false;controls.inert=false;list.inert=false;stop.hidden=true;update();}
   });
   const stop=btn(t.stop,()=>{stopped=true;});stop.hidden=true;
+  publish.className="primary";
   function update(){const n=items.filter(r=>r.pick.checked&&!r.pick.disabled).length;publish.textContent=t.publish+" ("+n+")";publish.disabled=n===0||busy;}
   controls.append(btn(t.all,()=>{for(const r of items)if(!r.pick.disabled)r.pick.checked=true;update();}),btn(t.none,()=>{for(const r of items)r.pick.checked=false;update();}),publish);
   section.append(el("p",t.audience),controls,stop,status,list);
-  if(!rows.length)list.append(el("p",t.empty));
+  if(!rows.length){const empty=el("p",t.empty);empty.className="empty";list.append(empty);}
   for(const row of rows){
-    const card=el("article");card.className="card";
+    const card=el("article");card.className="card publication-entry";
     const pick=el("input");pick.type="checkbox";pick.onchange=update;
     const note=el("p"), detail=el("details"), description=el("textarea");description.setAttribute("aria-label", t.description+" · "+row.title);description.value=row.description;description.rows=4;
     const summary=el("summary",t.description);
@@ -79,7 +88,10 @@ export async function renderPublication({site,token,lang,invoke,content,isCurren
       link.disabled=true;
       try{markLinked(await invoke("resolve_publication",{site,token,item:item(),remoteId:id}));}catch(e){note.textContent=String(e);}finally{link.disabled=false;update();}
     });
-    recovery.append(retryLabel,remote,link);
+    recovery.className="publication-recovery";
+    const remoteLabel=el("label",t.remote);
+    remoteLabel.append(remote);
+    recovery.append(retryLabel,remoteLabel,link);
     card.append(label([row.title,row.company].filter(Boolean).join(" · "),pick),detail,note,recovery);list.append(card);
     items.push({pick,retry,item,markLinked,configureRecovery,note});
     recovery.hidden=true;note.textContent=t.ready;

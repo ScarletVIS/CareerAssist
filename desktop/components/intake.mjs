@@ -85,7 +85,7 @@ function mergeSkills(known, suggested) {
 
 function suggestedTerms(known, suggested) {
   const result = {...known};
-  for (const key of ["location", "workFormat", "employmentType"]) {
+  for (const key of ["location", "workFormat", "employmentType", "remoteScope"]) {
     if (!known[key] && suggested[key]) result[key] = suggested[key];
   }
   // Keep amounts, currency and period from one offer together.
@@ -111,7 +111,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     return;
   }
   const controls = node("div", null, "actions");
-  const cards = node("div");
+  const cards = node("div", null, "import-cards");
   const progress = node("p");
   progress.setAttribute("role", "status");
   const entries = rows.map(item => {
@@ -250,7 +250,9 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       const metadata = {...item.metadata};
       const edited = readTerms();
       for (const [key, value] of Object.entries(edited)) {
-        if ((value ?? null) !== (baseTerms[key] ?? null)) metadata[key] = value;
+        const changed = key === "remoteScope" ? JSON.stringify(value) !== JSON.stringify(baseTerms[key])
+          : (value ?? null) !== (baseTerms[key] ?? null);
+        if (changed) metadata[key] = value;
       }
       if (baseTerms.salaryBasisUnknown && !edited.salaryBasisUnknown) metadata.salaryBasisUnknown = false;
       if (edited.salaryBasisUnknown && (edited.salary != null || edited.salaryMin != null)) metadata.salaryBasisUnknown = true;
@@ -379,7 +381,9 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       updateAnalysisControls();
     }
   }
-  const save = button(panel, tr("Сохранить выбранные", "Save selected"), async () => {
+  const decisions = node("div", null, "actions import-decisions");
+  panel.append(decisions);
+  const save = button(decisions, tr("Сохранить выбранные", "Save selected"), async () => {
     if (saving || analyzing || loadingDescription) return;
     const selected = entries.filter(e => e.checked.checked && !e.done);
     if (!selected.length) { notify(tr("Выберите вакансии для сохранения.", "Select vacancies to save.")); return; }
@@ -437,7 +441,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     finally { saving = false; setBusy(false); panel.inert = false; updateAnalysisControls(); }
   }, "primary");
   if (dismissScheduled) {
-    button(panel, tr("Пропустить выбранные", "Dismiss selected"), async () => {
+    button(decisions, tr("Пропустить выбранные", "Dismiss selected"), async () => {
       if (saving || analyzing || loadingDescription || !isCurrent()) return;
       const selected = entries.filter(entry => entry.checked.checked && !entry.done);
       if (!selected.length) {
@@ -472,8 +476,8 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
 export async function renderLinkedInInbox({content, toolbar, lang, invoke, back, isCurrent, refresh, aiPreferences}, id) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   toolbar.replaceChildren(node("h1", tr("Очередь LinkedIn", "LinkedIn queue")));
-  const backButton = button(toolbar, tr("К поиску по расписанию", "Back to scheduled search"), back);
-  const status = node("p");
+  const backButton = button(toolbar, tr("К поиску по расписанию", "Back to scheduled search"), back, "section-back");
+  const status = node("p", null, "import-status");
   status.setAttribute("role", "status");
   const panel = node("section", null, "workspace-form intake-review");
   content.replaceChildren(status, panel);
@@ -510,9 +514,10 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     : tr("Добавление вакансий", "Add vacancies");
   toolbar.replaceChildren(node("h1",heading));
   button(toolbar, feedsOnly ? tr("К поиску по расписанию", "Back to scheduled search")
-    : tr("К вакансиям","Back to vacancies"), back);
-  const form = node("form",null,"workspace-form");
-  const provider = field(form,tr("Источник","Source"),"select");
+    : tr("К вакансиям","Back to vacancies"), back, "section-back");
+  const form = node("form",null,"card workspace-form intake-form");
+  const source = node("div", null, "intake-source");
+  const provider = field(source,tr("Источник","Source"),"select");
   const available = feedsOnly ? ["wwr", "himalayas", "custom"]
     : manual ? ["paste", ...Object.keys(postingPaths)] : Object.keys(providers);
   for (const id of available) provider.add(new Option(tr(...providers[id]),id));
@@ -532,8 +537,15 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       "The local Ollama model processes the posting text.")
       : tr(`Текст объявления отправляется в ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`,
         `The posting text is sent to ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`);
-  form.append(config, ai, node("small", aiHint), action);
-  const status = node("p");
+  const sourceOptions = node("div", null, "intake-analysis-options");
+  sourceOptions.append(ai, node("small", aiHint));
+  source.append(sourceOptions);
+  const editor = node("div", null, "intake-input");
+  const actions = node("div", null, "actions import-decisions");
+  actions.append(action);
+  editor.append(config, actions);
+  form.append(source, editor);
+  const status = node("p", null, "import-status");
   status.setAttribute("role","status");
   const panel = node("section",null,"workspace-form intake-review");
   const schedules = node("div");

@@ -14,8 +14,10 @@ const labels = {
     dueDate: "Срок следующего действия", overdue: "Просрочено", today: "Сегодня",
     upcoming: "Предстоит", closedApplications: "Закрытые отклики", agenda: "Задачи по откликам",
     applicationDetails: "Детали отклика", editApplication: "Изменить отклик", openVacancy: "Открыть вакансию",
-    history: "История отклика", documents: "Документы", noHistory: "Изменений пока нет.",
+    history: "История отклика", documents: "Документы", openInterview: "Собеседование", noHistory: "Изменений пока нет.",
     sentDocuments: "Отправленные документы",
+    markReply: "Отметить ответ работодателя",
+    undoReply: "Снять отметку об ответе", replyMarked: "Ответ работодателя отмечен",
     resume: "Резюме", letter: "Сопроводительное письмо", sent: "Отправлена версия",
     noDeadline: "Без срока", noAction: "Без следующего действия",
     noJobs: "Чтобы начать отслеживать отклики, добавьте вакансию в раздел «Вакансии».",
@@ -34,8 +36,10 @@ const labels = {
     dueDate: "Next action due", overdue: "Overdue", today: "Today",
     upcoming: "Upcoming", closedApplications: "Closed applications", agenda: "Application tasks",
     applicationDetails: "Application details", editApplication: "Edit application", openVacancy: "Open vacancy",
-    history: "Application history", documents: "Documents", noHistory: "No changes recorded yet.",
+    history: "Application history", documents: "Documents", openInterview: "Interview", noHistory: "No changes recorded yet.",
     sentDocuments: "Sent documents",
+    markReply: "Record employer reply",
+    undoReply: "Remove reply mark", replyMarked: "Employer reply recorded",
     resume: "Résumé", letter: "Cover letter", sent: "Sent version",
     noDeadline: "No due date", noAction: "No next action",
     noJobs: "Add a vacancy in Vacancies to start tracking your applications.",
@@ -94,7 +98,10 @@ async function showProfile(ctx, text) {
   const [profile, conditions] = await Promise.all([ctx.invoke("get_profile"), ctx.invoke("get_profile_conditions")]);
   if (!ctx.isCurrent()) return;
   const form = element("form", null, "workspace-form profile-form");
-  const readFields = profileFields(form, profile, conditions, ctx.lang);
+  const personal = element("div", null, "profile-column");
+  const preferences = element("div", null, "profile-column");
+  form.append(personal, preferences);
+  const readFields = profileFields(personal, preferences, profile, conditions, ctx.lang);
   const group = element("fieldset");
   group.append(element("legend", text.skills));
   const chips = element("div", null, "workspace-chips");
@@ -107,7 +114,7 @@ async function showProfile(ctx, text) {
   entry.append(input, addButton);
   const suggestions = element("div", null, "workspace-suggestions");
   group.append(chips, entry, suggestions);
-  form.append(group);
+  preferences.append(group);
   const picker = createSkillPicker({
     input, addButton, chips, suggestions,
     createButton: action, onChange() {}, removeLabel: name => text.remove + " " + name,
@@ -226,8 +233,9 @@ function historyList(entries, item, ctx, text) {
 }
 
 async function showApplications(ctx, text) {
-  const [applications, details, sentVersions] = await Promise.all([
+  const [applications, details, sentVersions, knownReplies] = await Promise.all([
     ctx.invoke("list_applications"), ctx.invoke("tracker_details"), ctx.invoke("sent_versions"),
+    ctx.loadReplies?.(),
   ]);
   if (!ctx.isCurrent()) return;
   const jobs = new Map(ctx.library.vacancies.map(job => [job.id, job]));
@@ -236,8 +244,10 @@ async function showApplications(ctx, text) {
   const tracked = new Set(applications.map(item => item.vacancyId));
   const available = ctx.library.vacancies.filter(job => !tracked.has(job.id));
   const records = applications.filter(item => jobs.has(item.vacancyId));
+  const replied = new Set((knownReplies ?? []).map(item => item.vacancyId));
+  const markingReplies = new Set();
   const view = ctx.applicationView ?? {id: null};
-  const editor = element("section", null, "application-editor");
+  const editor = element("section", null, "card application-editor");
   editor.hidden = true;
   const agenda = element("div", null, "application-agenda");
   const list = element("section", null, "card application-schedule");
@@ -353,7 +363,41 @@ async function showApplications(ctx, text) {
     actions.append(edit);
     if (ctx.openVacancy) actions.append(action(text.openVacancy, () => ctx.openVacancy(item.vacancyId)));
     if (ctx.openDocuments) actions.append(action(text.documents, () => ctx.openDocuments(item.vacancyId)));
-    inspector.append(actions, historyList(entries, item, ctx, text));
+    if (ctx.openInterview) actions.append(action(text.openInterview, () => ctx.openInterview(item.vacancyId)));
+    if (ctx.setReply) {
+      const {vacancyId} = item;
+      const replyError = element("p", null, "workspace-error");
+      replyError.setAttribute("role", "alert");
+      const toggle = action(replied.has(vacancyId) ? text.undoReply : text.markReply, async () => {
+        if (markingReplies.has(vacancyId)) return;
+        const next = !replied.has(vacancyId);
+        markingReplies.add(vacancyId);
+        toggle.disabled = true;
+        replyError.textContent = "";
+        try {
+          await ctx.setReply(vacancyId, next);
+          if (next) replied.add(vacancyId);
+          else replied.delete(vacancyId);
+          if (ctx.isCurrent() && next) ctx.notice(text.replyMarked);
+        } catch (error) {
+          if (ctx.isCurrent()) {
+            if (replyError.isConnected) replyError.textContent = String(error);
+            else ctx.notice(String(error));
+          }
+        } finally {
+          markingReplies.delete(vacancyId);
+          const active = inspector.querySelector("[data-reply-action]");
+          if (active?.dataset.replyAction === String(vacancyId)) {
+            active.disabled = false;
+            active.textContent = replied.has(vacancyId) ? text.undoReply : text.markReply;
+          }
+        }
+      });
+      toggle.dataset.replyAction = String(vacancyId);
+      toggle.disabled = markingReplies.has(vacancyId);
+      actions.append(toggle);
+      inspector.append(actions, replyError, historyList(entries, item, ctx, text));
+    } else inspector.append(actions, historyList(entries, item, ctx, text));
     updateInspectorDate(item, now);
   }
 

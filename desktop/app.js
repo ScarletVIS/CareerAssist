@@ -4,8 +4,12 @@ import {renderScheduledSources} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
+import {renderInterview} from "./components/interview.mjs";
+import {renderApplicationSummary} from "./components/application-summary.mjs";
+import {renderExperienceGaps} from "./components/experience-gaps.mjs";
+import {renderVacancyInbox} from "./components/vacancy-inbox.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
-import {createVacancyRemoval, vacancyDetail} from "./components/vacancy-cards.mjs";
+import {createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
 import {createVacancyAnalysis, vacancyAnalysisOptions} from "./components/vacancy-analysis.mjs";
 import {refreshApplicationAgenda, renderWorkspace, stopApplicationAgenda} from "./components/workspace.mjs";
@@ -35,17 +39,22 @@ const pages = {jobs: "vacancies", "scheduled-search": "scheduled-search", experi
 const editor = byId("editor");
 const form = byId("form");
 const vacancyFields = byId("vacancy-fields");
+const leaveInterview = byId("leave-interview-dialog");
 let library = {vacancies: [], cases: [], skills: []};
 let libraryRequest = 0;
-const vacancyFilters = {query: "", source: "", format: "", skill: ""};
+const vacancyFilters = {query: "", source: "", format: "", workLocation: "", skill: ""};
 const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
+const gapSelection = {ids: null};
 const applicationView = {id: null};
 let reloadVacancyCollection;
 let closeVacancyAddMenu;
 let closeScheduledSources;
 let experienceChat;
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
-let documentsOrigin = "vacancies", vacancyOrigin = "vacancies";
+const vacancyViews = ["vacancy", "report", "documents", "chat", "interview"];
+let vacancyOrigin = "vacancies", inboxLetter = false;
+let interviewDraftPending = false;
+let screeningWritePending = false, callRecordingPending = false;
 let editKind, editId, readDetails, saving = false;
 const picker = createSkillPicker({
   input: byId("skill"),
@@ -117,12 +126,35 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
 function navigate(next, id = null, versionId = null) {
-  const returnFocusId = next === "vacancies" && page === "vacancy" ? activeId : null;
-  if (next === "documents" && page !== "documents") {
-    documentsOrigin = ["applications", "vacancy"].includes(page) ? page : "vacancies";
+  if (callRecordingPending) {
+    notice(t("finishScreeningRecording"));
+    return;
   }
-  if (next === "vacancy" && !["vacancy", "report", "chat", "documents"].includes(page)) {
-    vacancyOrigin = page === "applications" ? "applications" : "vacancies";
+  if (screeningWritePending) {
+    notice(t("waitScreeningWrite"));
+    return;
+  }
+  if (page === "interview" && interviewDraftPending) {
+    if (!leaveInterview.open) {
+      byId("stay-in-interview").onclick = () => leaveInterview.close();
+      byId("discard-interview").onclick = () => {
+        interviewDraftPending = false;
+        leaveInterview.close();
+        navigate(next, id, versionId);
+      };
+      leaveInterview.showModal();
+    }
+    return;
+  }
+  const inVacancy = id != null && vacancyViews.includes(next);
+  const wasInVacancy = activeId != null && vacancyViews.includes(page);
+  const viewChanged = next !== page || id !== activeId || versionId !== activeVersion;
+  const returnFocusId = next === "vacancies" && wasInVacancy ? activeId : null;
+  if (inVacancy && !wasInVacancy) {
+    vacancyOrigin = ["applications", "vacancy-inbox"].includes(page) ? page : "vacancies";
+  }
+  if (next !== "documents" || page !== "documents") {
+    inboxLetter = next === "documents" && page === "vacancy-inbox";
   }
   page = next;
   activeId = id;
@@ -135,17 +167,32 @@ function navigate(next, id = null, versionId = null) {
   stopApplicationAgenda();
   const current = ++generation;
   message("error", "");
-  const content = byId("content");
+  const focusExperienceSection = next === "experience" && Boolean(document.activeElement.closest(".experience-tabs"));
+  const content = node("div");
+  content.id = "content";
+  byId("content").replaceWith(content);
+  if (current > 1 && viewChanged && window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+    content.dataset.arrival = inVacancy && !wasInVacancy ? "forward"
+      : wasInVacancy && next === vacancyOrigin ? "back" : "section";
+    const finishArrival = event => {
+      if (event.animationName !== "page-enter") return;
+      delete content.dataset.arrival;
+      content.removeEventListener("animationend", finishArrival);
+      content.removeEventListener("animationcancel", finishArrival);
+    };
+    content.addEventListener("animationend", finishArrival);
+    content.addEventListener("animationcancel", finishArrival);
+  }
   content.parentElement.classList.toggle("vacancy-collection", next === "vacancies");
   content.parentElement.classList.toggle("experience-chat-page", next === "experience-chat");
-  content.className = "";
-  content.replaceChildren();
   byId("toolbar").replaceChildren();
   let owner = page;
-  if (["vacancy", "report", "chat"].includes(page)) owner = vacancyOrigin;
-  if (["catalog", "intake"].includes(page)) owner = "vacancies";
+  if (inVacancy) owner = vacancyOrigin;
+  if (["catalog", "intake", "vacancy-inbox", "experience-gaps"].includes(page)) owner = "vacancies";
+  if (page === "application-summary") owner = "applications";
   if (page === "saved-feeds" || page === "linkedin-inbox") owner = "scheduled-search";
-  if (page === "documents") owner = id == null ? "profile" : documentsOrigin === "vacancy" ? vacancyOrigin : documentsOrigin;
+  if (page === "documents" && id == null) owner = "profile";
+  if (owner === "vacancy-inbox") owner = "vacancies";
   for (const [tab, target] of Object.entries(pages)) {
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
@@ -159,7 +206,20 @@ function navigate(next, id = null, versionId = null) {
     await initialLibrary.catch(() => {});
     if (isCurrent()) return render({...context, library});
   };
-  const backToVacancy = () => navigate("vacancy", id);
+  const originBack = () => navigate(vacancyOrigin);
+  const backToApplications = () => navigate("applications");
+  const openApplication = vacancyId => {
+    applicationView.id = vacancyId;
+    backToApplications();
+  };
+  const backLabelFor = origin => t({
+    vacancy: "backToVacancy", applications: "backToApplications", "vacancy-inbox": "backToVacancyInbox",
+  }[origin] ?? "backToJobs");
+  if (inVacancy) {
+    context.back = originBack;
+    context.backLabel = backLabelFor(vacancyOrigin);
+  }
+  renderSectionNavigation(next, inVacancy ? id : null);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
   const openCv = () => openCvImport({
     lang, invoke, notice, aiPreferences: () => settings.aiPreferences,
@@ -173,6 +233,38 @@ function navigate(next, id = null, versionId = null) {
   const openAiExperience = () => navigate("experience-chat");
   if (page === "intake") {
     renderIntake({...context, refresh, view: "manual"});
+  } else if (page === "vacancy-inbox") {
+    renderVacancyInbox({...context, back: null,
+      openVacancy: vacancyId => navigate("vacancy", vacancyId),
+      async prepareApplication(vacancyId) {
+        try {
+          if (!library.vacancies.some(item => item.id === vacancyId)) await refresh();
+          if (!isCurrent()) return;
+          if (!library.vacancies.some(item => item.id === vacancyId)) throw new Error(t("vacancyNotFound"));
+          navigate("documents", vacancyId);
+        } catch (error) { showError(error); }
+      },
+      onChanged: refresh,
+      openScheduled: () => navigate("scheduled-search"),
+    }).catch(showError);
+  } else if (page === "experience-gaps") {
+    withLibrary(async view => {
+      const favoriteIds = await invoke("vacancy_inbox_favorite_ids");
+      if (!isCurrent()) return;
+      await renderExperienceGaps({...view, favoriteIds, selection: gapSelection, back: null,
+        openCase(caseId) {
+          experienceCaseView.reveal = caseId;
+          navigate("experience", "cases");
+        },
+        openExperienceChat(prompt) {
+          navigate("experience-chat");
+          if (prompt && !experienceChat.startWith(prompt)) notice(t("waitExperienceChat"));
+        },
+      });
+    }).catch(showError);
+  } else if (page === "application-summary") {
+    renderApplicationSummary({...context, back: null, openApplication})
+      .catch(showError);
   } else if (page === "scheduled-search") {
     closeScheduledSources = renderScheduledSources({...context, settings, onImported: refreshScheduledVacancies,
       onAnalysisChanged: syncScheduledSources,
@@ -194,20 +286,43 @@ function navigate(next, id = null, versionId = null) {
     });
     content.append(experienceChat.element);
     experienceChat.activate(lang);
-  } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage});
-  else if (page === "vacancy") showVacancy({...context, back: () => navigate(vacancyOrigin),
-    backLabel: t(vacancyOrigin === "applications" ? "backToApplications" : "backToJobs")}, id).catch(showError);
-  else if (page === "chat") renderChat({...context, id, back: backToVacancy, backLabel: t("backToVacancy")}).catch(showError);
-  else if (page === "report") showReport(id, current);
+  } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage,
+    focusTranscription: id === "transcription"});
+  else if (page === "vacancy") showVacancy(context, id).catch(showError);
+  else if (page === "chat") renderChat({...context, id}).catch(showError);
+  else if (page === "interview") {
+    renderInterview({...context, id,
+      getAiPreferences: () => settings.aiPreferences,
+      openSettings: () => navigate("settings"),
+      openTranscriptionSettings: () => navigate("settings", "transcription"),
+      setDraftPending(pending) { if (isCurrent()) interviewDraftPending = pending; },
+      setScreeningWritePending(pending) {
+        if (!isCurrent()) return;
+        screeningWritePending = pending;
+        byId("open-backup").disabled = callRecordingPending || screeningWritePending;
+      },
+      setRecordingPending(pending) {
+        if (!isCurrent()) return;
+        callRecordingPending = pending;
+        byId("open-backup").disabled = callRecordingPending || screeningWritePending;
+        byId("check-updates").disabled = pending;
+        byId("view-update").disabled = pending;
+      },
+      onSaved: refreshReminders,
+      openApplication: () => openApplication(id),
+    }).catch(showError);
+  }
+  else if (page === "report") showReport(context, id, current);
   else if (page === "documents") {
-    const origin = id == null ? "profile" : documentsOrigin;
-    renderDocuments(id, {...context, openVersionId: versionId,
-      backLabel: origin === "vacancy" ? t("backToVacancy") : origin === "applications" ? t("backToApplications") : null,
-      back: origin === "vacancy" ? backToVacancy : () => navigate(origin)})
+    renderDocuments(id, {...context, openVersionId: versionId, createKind: inboxLetter ? "letter" : null,
+      back: id == null ? () => navigate("profile") : originBack})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
     withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, onTrackerChange: refreshReminders,
-      openVacancy: id => navigate("vacancy", id), openDocuments: (id, version) => navigate("documents", id, version)}))
+      openVacancy: id => navigate("vacancy", id), openDocuments: (id, version) => navigate("documents", id, version),
+      openInterview: id => navigate("interview", id),
+      loadReplies: () => invoke("application_replies"),
+      setReply: (id, replied) => invoke("set_application_reply", {id, replied})}))
       .then(canImport => {
         if (!isCurrent() || next !== "profile") return;
         const actions = node("div", null, "actions");
@@ -220,7 +335,7 @@ function navigate(next, id = null, versionId = null) {
       })
       .catch(showError);
   } else if (page === "experience") {
-    withLibrary(view => renderExperience({...view, tab: id ?? "cases", openTab: tab => navigate("experience", tab), caseView: experienceCaseView,
+    withLibrary(view => renderExperience({...view, focusSection: focusExperienceSection, tab: id ?? "cases", openTab: tab => navigate("experience", tab), caseView: experienceCaseView,
       editCase: (item, snapshot) => edit("cases", item, snapshot), importCases: () => importCollection("experience"),
       openProfile: () => navigate("profile"), openAiExperience, refresh, notice}))
       .then(() => { if (isCurrent()) context.toolbar.append(button(t("importCv"), openCv)); })
@@ -234,6 +349,44 @@ async function importCollection(kind) {
       navigate(page, activeId, activeVersion);
     }});
   } catch (error) { message("error", String(error)); }
+}
+
+function renderSectionNavigation(view, vacancyId) {
+  const container = byId("section-navigation");
+  const restoreFocus = container.contains(document.activeElement);
+  container.replaceChildren();
+  let label, sections;
+  if (vacancyId != null) {
+    label = lang === "en" ? "Vacancy sections" : "Разделы вакансии";
+    sections = [
+      ["vacancy", lang === "en" ? "Overview" : "Обзор"],
+      ["report", t("vacancyReport")], ["documents", t("documents")],
+      ["chat", t("vacancyChat")], ["interview", t("interview")],
+    ];
+  } else if (["vacancies", "vacancy-inbox", "experience-gaps"].includes(view)) {
+    label = t("vacancies");
+    sections = [
+      ["vacancies", lang === "en" ? "Collection" : "Коллекция"],
+      ["vacancy-inbox", t("newVacancyInbox")], ["experience-gaps", t("experienceGaps")],
+    ];
+  } else if (["applications", "application-summary"].includes(view)) {
+    label = t("applications");
+    sections = [
+      ["applications", lang === "en" ? "Tracker" : "Трекер"],
+      ["application-summary", lang === "en" ? "Weekly summary" : "Недельная сводка"],
+    ];
+  } else return;
+  const navigation = node("nav", null, "section-navigation");
+  navigation.setAttribute("aria-label", label);
+  for (const [target, caption] of sections) {
+    const control = button(caption, () => {
+      if (target !== view) navigate(target, vacancyId);
+    });
+    if (target === view) control.setAttribute("aria-current", "page");
+    navigation.append(control);
+  }
+  container.append(navigation);
+  if (restoreFocus) navigation.querySelector("[aria-current]").focus();
 }
 
 function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
@@ -255,7 +408,7 @@ function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
       loaded = true;
     } catch (error) {
       if (!isCurrent() || serial !== request) return;
-      if (!loaded && library.vacancies.length && !vacancyFilters.source && !vacancyFilters.format) {
+      if (!loaded && library.vacancies.length && !vacancyFilters.source && !vacancyFilters.format && !vacancyFilters.workLocation) {
         collection.update(library.vacancies, focusId);
       }
       throw error;
@@ -282,7 +435,7 @@ async function syncScheduledSources() {
 }
 async function showVacancy(context, id) {
   const {content, toolbar, lang, isCurrent, back, backLabel} = context;
-  toolbar.append(button(backLabel, back));
+  toolbar.append(button(backLabel, back, "section-back"));
   const [[item], sources, analysis] = await Promise.all([
     invoke("vacancy_cards", {id}),
     invoke("vacancy_sources", {id}),
@@ -301,36 +454,51 @@ async function showVacancy(context, id) {
       notice(t("vacancyDeleted"));
     }
   }});
-  const actions = node("div", null, "actions");
+  const actions = node("div", null, "page-actions vacancy-record-actions");
   actions.append(
-    button(t("vacancyReport"), () => navigate("report", id), "primary"),
-    button(t("documents"), () => navigate("documents", id)),
-    button(t("vacancyChat"), () => navigate("chat", id)),
     button(t("edit"), () => edit("vacancies", item)),
     removal.trigger
   );
-  toolbar.append(actions);
+  const heading = vacancyHeading(item, lang);
+  toolbar.append(heading, actions);
   const analysisPanel = createVacancyAnalysis({...context, item, sources, analysis,
     async onSaved() {
       await refresh();
       if (isCurrent()) navigate("vacancy", id);
     }});
   content.append(vacancyDetail(item, sources, lang, analysisPanel), removal.dialog);
-  content.querySelector("h1").focus();
+  if (!byId("section-navigation").contains(document.activeElement)) heading.querySelector("h1").focus();
 }
-async function showReport(id, current) {
-  byId("toolbar").append(button(t("backToVacancy"), () => navigate("vacancy", id)), button(t("addCase"), () => edit("cases")));
+async function showReport({toolbar, back, backLabel}, id, current) {
+  const heading = node("div");
+  heading.append(node("h1", t("vacancyReport")));
+  const actions = node("div", null, "actions page-actions");
+  actions.append(button(t("addCase"), () => edit("cases")));
+  toolbar.append(button(backLabel, back, "section-back"), heading, actions);
   try {
     const html = await invoke("report", {id, lang});
     if (generation !== current) return;
     const doc = new DOMParser().parseFromString(html, "text/html");
+    const main = doc.querySelector("main");
+    const identity = [main.querySelector("h1"), main.querySelector(".company")].filter(Boolean);
+    heading.append(node("p", identity.map(el => el.textContent).join(" · "), "page-context"));
+    identity.forEach(el => el.remove());
     const content = byId("content");
     content.className = "report";
-    content.replaceChildren(...doc.querySelector("main").children);
+    const sections = node("div", null, "report-sections");
+    let section;
+    for (const child of Array.from(main.children)) {
+      if (child.tagName === "H2") {
+        section = node("section", null, "card report-section");
+        sections.append(section);
+      }
+      (section ?? content).append(child);
+    }
+    content.append(sections);
     const sources = await invoke("vacancy_sources",{id});
     if (generation !== current) return;
     for (const source of sources.filter(s => s.description || s.url)) {
-      const original=node("details");
+      const original=node("details", null, "card report-source");
       original.append(node("summary",t("vacancyOriginal")),node("p",source.description),node("small",source.url || source.site));
       content.append(original);
     }
@@ -394,7 +562,9 @@ form.onsubmit = async e => {
   finally { saving = false; submit.disabled = false; }
 };
 for (const [tab, target] of Object.entries(pages)) {
-  byId(tab).onclick = () => navigate(target);
+  byId(tab).onclick = () => {
+    if (!generation || target !== page || activeId !== null || !byId("error").hidden) navigate(target);
+  };
 }
 const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang});
 localizePage(lang);
@@ -423,7 +593,9 @@ bindBackupDialog({
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
     library = {vacancies: [], cases: [], skills: []};
     experienceCaseView.id = experienceCaseView.reveal = applicationView.id = null;
+    gapSelection.ids = null;
     experienceChat = undefined;
+    interviewDraftPending = false;
     updateCounts();
     navigate("vacancies");
     try {

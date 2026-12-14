@@ -82,6 +82,23 @@ test("provider and save failures permit a retry without removing the previous an
   assert.ok(view.find("Legacy analysis"));
 });
 
+test("analysis displays saved eligibility and allows accepting the extracted remote scope", async t => {
+  const remoteScope = {kind:"restricted", countries:["US"], cities:["Toronto"]};
+  const view = screen(t, command => command === "ai_analyze_vacancy" ? {
+    analysis:"Work remotely from the US or Toronto.", metadata:{remoteScope},
+  } : undefined, {item:{...item, workLocation:"relocationRequired"}});
+  assert.ok(view.find("Relocation required"));
+  await view.find("Run analysis again").onclick();
+  assert.ok(view.find("Countries — US · Cities — Toronto"));
+  const scope = view.box("Remote work eligibility");
+  assert.equal(scope.checked, false);
+  scope.checked = true;
+  await view.find("Save analysis").onclick();
+  assert.deepEqual(view.calls[1], ["save_vacancy_analysis", {
+    id:17, analysis:"Work remotely from the US or Toronto.", suggestions:{remoteScope},
+  }]);
+});
+
 test("ignores repeated clicks and replies arriving after navigation", async t => {
   let finish;
   const view = screen(t, () => new Promise(resolve => { finish = resolve; }));

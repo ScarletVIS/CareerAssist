@@ -453,7 +453,22 @@ pub(crate) fn save_review(
     review: Review<'_>,
 ) -> Result<Imported> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let url = review.original.unwrap_or(draft).url.trim();
     let imported = save_review_in_transaction(&tx, draft, review)?;
+    if crate::linkedin::is_canonical_posting(url)
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linkedin_search_post WHERE url=?1)",
+            [url],
+            |row| row.get(0),
+        )?
+    {
+        super::vacancy_inbox::mark_scheduled(
+            &tx,
+            imported.id,
+            super::scheduled_sources::Provider::Linkedin,
+            url,
+        )?;
+    }
     tx.commit()?;
     Ok(imported)
 }
@@ -497,6 +512,9 @@ pub(super) fn save_review_in_transaction(
                 ],
             )? != 0;
             if description_updated {
+                if let Some(details) = &draft.metadata {
+                    fit::fill_vacancy_location(tx, id, details)?;
+                }
                 insert_dedup_keys(
                     tx,
                     id,

@@ -43,7 +43,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     confirmReset.hidden = true;
     (switchToId == null ? restart : historySelect).focus();
   });
-  const confirm = button(null, () => openChat(switchToId), "primary");
+  const confirm = button(null, () => openChat(switchToId, switchDraft), "primary");
   confirmReset.append(resetPrompt, cancelReset, confirm);
   confirmReset.hidden = true;
 
@@ -103,7 +103,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
 
   let id = null, revision, chat;
   let chats = [], listRequest = 0;
-  let switchToId, proposal, reviewMatches, reviewEdited = false, pendingReply;
+  let switchToId, switchDraft, proposal, reviewMatches, reviewEdited = false, pendingReply;
   let operation = "", mayReload = false;
   function renderHistory() {
     const placeholder = node("option", chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet"));
@@ -228,22 +228,24 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     syncHistorySelection();
   }
 
-  function requestSwitch(nextId) {
+  function requestSwitch(nextId, draftText) {
     syncHistorySelection();
     const reload = nextId != null && id === nextId;
     if (operation || (reload && !mayReload)) return;
-    if (!reviewEdited && (reload || (!input.value.trim() && !pendingReply))) return openChat(nextId);
+    if (!reviewEdited && (reload || (!input.value.trim() && !pendingReply))) return openChat(nextId, draftText);
     switchToId = nextId;
+    switchDraft = draftText;
     confirmReset.hidden = false;
     cancelReset.focus();
   }
 
-  async function openChat(nextId) {
+  async function openChat(nextId, draftText = "") {
     if (operation) return;
     confirmReset.hidden = true;
     error.textContent = "";
     if (nextId == null) {
       setChat(null);
+      input.value = draftText;
       sync();
       input.focus();
       return;
@@ -477,5 +479,11 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     return historyReady;
   }
 
-  return {element, activate};
+  function startWith(draftText) {
+    if (operation) return false;
+    requestSwitch(null, draftText);
+    return true;
+  }
+
+  return {element, activate, startWith};
 }

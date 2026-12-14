@@ -93,7 +93,8 @@ test("AI enriches pasted vacancies before confirmation and keeps the source stab
   const description = "HIRING\nStudio North builds tools in Tbilisi. Rust required. 4,000 GEL monthly.";
   const ui = setup(command => command === "ai_analyze_vacancy" ? {
     title: "Platform engineer", company: "Studio North", skills: ["Rust"],
-    metadata: {location: "Tbilisi", salaryMin: 4000, salary: 4000, currency: "GEL", period: "month"},
+    metadata: {location: "Tbilisi", workFormat: "remote", remoteScope: {kind:"restricted", countries:["GE"], cities:["Yerevan"]},
+      salaryMin: 4000, salary: 4000, currency: "GEL", period: "month"},
     conditions: {months: 24, seniority: "middle", languages: [{code: "en", level: "b2"}]},
     analysis: "Build tools. Ask about the tax basis.",
   } : {id: 12, existing: false}, {provider:"codex"});
@@ -104,12 +105,16 @@ test("AI enriches pasted vacancies before confirmation and keeps the source stab
   assert.equal(ui.field("Vacancy title").value, "Platform engineer");
   assert.equal(ui.field("Required skills, comma-separated").value, "Rust");
   assert.equal(ui.field("City or region").value, "Tbilisi");
+  assert.equal(ui.field("Remote work eligibility").value, "restricted");
+  assert.equal(ui.field("Eligible cities (separated by semicolons)").value, "Yerevan");
   assert.equal(ui.field("AI analysis").value, "Build tools. Ask about the tax basis.");
+  ui.field("Eligible countries (codes, e.g. US, CA)").value = "GE, AM";
   ui.field("Company").value = "Studio North Ltd.";
   await ui.click("Save selected");
   assert.deepEqual(ui.calls[1], ["save_intake", {
     item: {title: "Platform engineer", company: "Studio North Ltd.", skills: ["Rust"], url: "", description,
-      metadata: {location: "Tbilisi", salaryMin: 4000, salary: 4000, currency: "GEL", period: "month", salaryBasisUnknown: true}},
+      metadata: {location: "Tbilisi", workFormat: "remote", remoteScope: {kind:"restricted", countries:["GE", "AM"], cities:["Yerevan"]},
+        salaryMin: 4000, salary: 4000, currency: "GEL", period: "month", salaryBasisUnknown: true}},
     original: {title: "HIRING", company: "", skills: [], url: "", description},
     conditions: {months: 24, seniority: "middle", languages: [{code: "en", level: "b2", certificate: ""}]},
     analysis: "Build tools. Ask about the tax basis.",
@@ -167,7 +172,7 @@ test("editing posting text clears unchanged AI suggestions and keeps reviewed pa
   installDom(t);
   const ui = setup(command => command === "ai_analyze_vacancy" ? {
     title: "Engineer", company: "Example", skills: ["Rust"],
-    metadata: {location: "Tbilisi", salary: 4000, currency: "GEL", period: "month"},
+    metadata: {location: "Tbilisi", salary: 4000, currency: "GEL", period: "month", remoteScope:{kind:"worldwide"}},
     conditions: {months: 24, languages: [{code: "en", level: "b2"}]},
     analysis: "Build tools.",
   } : {id: 1, existing: false}, {provider: "codex"});
@@ -181,6 +186,7 @@ test("editing posting text clears unchanged AI suggestions and keeps reviewed pa
   ui.field("Description").value = "Different duties and requirements.";
   ui.field("Description").oninput();
   assert.equal(ui.field("City or region").value, "");
+  assert.equal(ui.field("Remote work eligibility").value, "");
   assert.equal(ui.field("Experience in months").value, "");
   assert.equal(ui.field("Company").value, "Reviewed company");
   assert.equal(ui.field("Maximum pay offered").valueAsNumber, 4500);

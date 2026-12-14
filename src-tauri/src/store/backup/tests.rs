@@ -64,6 +64,169 @@ fn empty_library_and_copy_without_workspace_fields_can_be_restored() {
 }
 
 #[test]
+fn interview_backup_preserves_answers_and_invalidates_old_revisions() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    let mut old: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    old["version"] = json!(10);
+    let questions = vec![interview::Question {
+        question: "What did you measure?".into(),
+        case_ids: vec![8, 999],
+        answer: "I compared time before and after the migration.".into(),
+        follow_up: None,
+        clarifications: vec![interview::Clarification {
+            question: "What did you compare?".into(),
+            answer: "Time per operation.".into(),
+        }],
+    }];
+    let original = interview::save(&mut db, 7, None, questions.clone()).unwrap();
+    let snapshot = export(&mut db).unwrap();
+    let json: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(json["interviewPreparations"][0]["vacancyId"], 7);
+    assert!(json["interviewPreparations"][0].get("revision").is_none());
+
+    restore(&mut db, &snapshot).unwrap();
+    let restored = interview::get(&db, 7).unwrap().unwrap();
+    assert_eq!(restored.questions, questions);
+    assert_ne!(restored.revision, original.revision);
+    assert!(interview::save(&mut db, 7, Some(&original.revision), questions).is_err());
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+
+    let mut invalid = json;
+    invalid["interviewPreparations"][0]["vacancyId"] = json!(7_000);
+    assert!(restore(&mut db, &invalid.to_string()).is_err());
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+    restore(&mut db, &old.to_string()).unwrap();
+    assert_eq!(interview::get(&db, 7).unwrap(), None);
+}
+
+#[test]
+fn screening_backup_preserves_transcript_and_analysis_and_accepts_v12() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    let mut old: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    old["version"] = json!(12);
+    let transcript = "HR: Please send your portfolio by Thursday.";
+    let analysis = json!({
+        "summary": "HR asked for a portfolio.",
+        "questions": [],
+        "agreements": [],
+        "improvements": [],
+        "nextSteps": ["Send the portfolio by Thursday."],
+    });
+    let source = screening::begin_analysis(&mut db, 7, None).unwrap();
+    let original = screening::finish_analysis(
+        &mut db,
+        7,
+        None,
+        transcript,
+        &source,
+        serde_json::from_value(analysis.clone()).unwrap(),
+    )
+    .unwrap();
+    let snapshot = export(&mut db).unwrap();
+    let json: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(
+        json["interviewScreenings"],
+        json!([{
+            "vacancyId": 7,
+            "transcript": transcript,
+            "analysis": analysis,
+        }])
+    );
+    restore(&mut db, &snapshot).unwrap();
+    assert_ne!(
+        screening::get(&db, 7).unwrap().unwrap().revision,
+        original.revision
+    );
+    assert!(screening::save(&mut db, 7, Some(&original.revision), transcript).is_err());
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+
+    let mut invalid = json;
+    invalid["interviewScreenings"][0]["vacancyId"] = json!(99);
+    assert!(restore(&mut db, &invalid.to_string()).is_err());
+    assert_eq!(export(&mut db).unwrap(), snapshot);
+    restore(&mut db, &old.to_string()).unwrap();
+    assert_eq!(screening::get(&db, 7).unwrap(), None);
+}
+
+#[test]
+fn restore_from_another_connection_invalidates_in_flight_first_screening_analysis() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("screening.sqlite3");
+    let mut analysis_db = open(&path).unwrap();
+    let mut other_db = open(&path).unwrap();
+    let backup = example().to_string();
+    restore(&mut other_db, &backup).unwrap();
+    let source = screening::begin_analysis(&mut analysis_db, 7, None).unwrap();
+    restore(&mut other_db, &backup).unwrap();
+    let result = json!({
+        "summary": "They discussed Rust services.",
+        "questions": [],
+        "agreements": [],
+        "improvements": [],
+        "nextSteps": [],
+    });
+    let transcript = "HR: Have you used Rust for services?";
+    let error = screening::finish_analysis(
+        &mut analysis_db,
+        7,
+        None,
+        transcript,
+        &source,
+        serde_json::from_value(result.clone()).unwrap(),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("local collection has changed"));
+    assert_eq!(screening::get(&analysis_db, 7).unwrap(), None);
+
+    let new_source = screening::begin_analysis(&mut analysis_db, 7, None).unwrap();
+    other_db
+        .execute(
+            "UPDATE application SET next_action='Send portfolio' WHERE vacancy_id=7",
+            [],
+        )
+        .unwrap();
+    screening::finish_analysis(
+        &mut analysis_db,
+        7,
+        None,
+        transcript,
+        &new_source,
+        serde_json::from_value(result).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        workspace::list_applications(&other_db).unwrap()[0].next_action,
+        "Send portfolio"
+    );
+}
+
+#[test]
+fn inbox_and_reply_marks_round_trip_and_reject_dangling_applications() {
+    let mut db = database();
+    restore(&mut db, &example().to_string()).unwrap();
+    let mut legacy: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
+    legacy["version"] = json!(11);
+    db.execute_batch(
+        "INSERT INTO vacancy_inbox(vacancy_id,provider,status) VALUES (7,'linkedin','favorite');
+         INSERT INTO application_reply(vacancy_id,received_at) VALUES (7,42);",
+    )
+    .unwrap();
+    let saved = export(&mut db).unwrap();
+    let mut invalid: Value = serde_json::from_str(&saved).unwrap();
+    invalid["applicationReplies"][0]["vacancyId"] = json!(98);
+    assert!(restore(&mut db, &invalid.to_string()).is_err());
+    assert_eq!(export(&mut db).unwrap(), saved);
+    let mut target = database();
+    restore(&mut target, &saved).unwrap();
+    assert_eq!(export(&mut target).unwrap(), saved);
+    restore(&mut target, &legacy.to_string()).unwrap();
+    assert!(application_replies::list(&target).unwrap().is_empty());
+    assert!(vacancy_inbox::snapshot(&target).unwrap().is_empty());
+}
+
+#[test]
 fn channels_and_repeated_analysis_round_trip_with_the_original_vacancy_id() {
     let mut source = database();
     restore(&mut source, &example().to_string()).unwrap();

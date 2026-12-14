@@ -1,13 +1,14 @@
 use super::{
-    MAX_SAFE_ID, Result, catalog, chat, documents, experience, fit, intake, telegram_channels,
-    vacancy_analysis,
+    MAX_SAFE_ID, Result, application_replies, catalog, chat, documents, experience, fit, intake,
+    interview::{self, screening},
+    telegram_channels, vacancy_analysis, vacancy_inbox,
     workspace::{self, Application, Profile},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 10;
+const VERSION: u32 = 13;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +19,30 @@ struct Backup {
     cases: Vec<Case>,
     profile: Profile,
     applications: Vec<Application>,
+    #[serde(
+        default,
+        rename = "applicationReplies",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    application_replies: Vec<application_replies::Reply>,
+    #[serde(
+        default,
+        rename = "vacancyInbox",
+        skip_serializing_if = "Option::is_none"
+    )]
+    vacancy_inbox: Option<vacancy_inbox::Snapshot>,
+    #[serde(
+        default,
+        rename = "interviewPreparations",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    interview_preparations: Vec<interview::Snapshot>,
+    #[serde(
+        default,
+        rename = "interviewScreenings",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    interview_screenings: Vec<screening::Snapshot>,
     documents: Vec<documents::Document>,
     tracker: workspace::TrackerDetails,
     fit: fit::BackupFit,
@@ -121,6 +146,10 @@ impl Backup {
                 cases: old.cases,
                 profile: old.profile,
                 applications: old.applications,
+                application_replies: Vec::new(),
+                vacancy_inbox: None,
+                interview_preparations: Vec::new(),
+                interview_screenings: Vec::new(),
                 documents: Vec::new(),
                 tracker: Default::default(),
                 fit: Default::default(),
@@ -194,6 +223,25 @@ impl Backup {
         }
         documents::validate(&self.documents, &vacancy_ids, &case_ids, &tracked)?;
         self.tracker.validate(&tracked)?;
+        if self.version < 11 && !self.interview_preparations.is_empty() {
+            return Err("Ошибка структуры резервной копии: interviewPreparations.".into());
+        }
+        interview::validate_snapshot(&self.interview_preparations, &tracked)?;
+        if self.version < 13 && !self.interview_screenings.is_empty() {
+            return Err("Ошибка структуры резервной копии: interviewScreenings.".into());
+        }
+        screening::validate_snapshot(&self.interview_screenings, &tracked)?;
+        if self.version < 12
+            && (!self.application_replies.is_empty() || self.vacancy_inbox.is_some())
+        {
+            return Err(
+                "Ошибка структуры резервной копии: applicationReplies/vacancyInbox.".into(),
+            );
+        }
+        application_replies::validate(&self.application_replies, &tracked)?;
+        if let Some(inbox) = &self.vacancy_inbox {
+            vacancy_inbox::validate(inbox, &vacancy_ids)?;
+        }
         fit::validate(&self.fit, &vacancy_ids)?;
         match (
             self.version,
@@ -289,6 +337,11 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
         .collect::<rusqlite::Result<_>>()?;
     let profile = workspace::get_profile(&tx)?;
     let applications = workspace::list_applications(&tx)?;
+    let interview_preparations = interview::snapshot(&tx)?;
+    let interview_screenings = screening::snapshot(&tx)?;
+    let application_replies = application_replies::list(&tx)?;
+    let inbox = vacancy_inbox::snapshot(&tx)?;
+    let vacancy_inbox = (!inbox.is_empty()).then_some(inbox);
     let mut vacancy_links = read_links(
         &tx,
         "SELECT vacancy_id,skill_id FROM vacancy_skill ORDER BY vacancy_id,skill_id",
@@ -344,6 +397,10 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
         cases,
         profile,
         applications,
+        application_replies,
+        vacancy_inbox,
+        interview_preparations,
+        interview_screenings,
         documents,
         tracker,
         fit,
@@ -414,6 +471,12 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     for application in &backup.applications {
         workspace::write_application(&tx, application)?;
     }
+    interview::restore(&tx, &backup.interview_preparations)?;
+    screening::restore(&tx, &backup.interview_screenings)?;
+    application_replies::restore(&tx, &backup.application_replies)?;
+    if let Some(inbox) = &backup.vacancy_inbox {
+        vacancy_inbox::restore(&tx, inbox)?;
+    }
     workspace::restore_tracker(&tx, &backup.tracker)?;
     documents::restore(&tx, &backup.documents)?;
     fit::restore(&tx, &backup.fit)?;
@@ -435,6 +498,10 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
             .telegram_channels
             .as_ref()
             .unwrap_or(&Default::default()),
+    )?;
+    tx.execute(
+        "UPDATE collection_restore_state SET revision=lower(hex(randomblob(16))) WHERE singleton=1",
+        [],
     )?;
     tx.commit()?;
     Ok(backup.summary())

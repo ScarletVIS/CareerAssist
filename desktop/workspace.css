@@ -1,4 +1,6 @@
-.workspace-form{max-width:44rem;display:grid;gap:1rem}
+.workspace-form{min-width:0;display:grid;gap:1rem}
+.workspace-form > button { justify-self: start; }
+
 .workspace-form label{display:grid;gap:.3rem;font-weight:580;align-content:start}
 .workspace-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
 .workspace-form fieldset{margin:0}
@@ -11,7 +13,6 @@
 .workspace-card button{display:block;margin-top:.5rem}
 @media(max-width:800px){.workspace-fields{grid-template-columns:1fr}}
 
-#applications{flex-direction:column}
 #due-count:not(:empty){margin-top:.25rem;color:var(--warning);font-size:.78rem}
 
 .intake-config,.intake-review,.intake-card details[open]{display:grid;gap:.75rem}
@@ -30,9 +31,44 @@
 .telegram-channel .actions{margin-top:.35rem}
 .telegram-import-progress{width:100%;height:.75rem;accent-color:var(--accent)}
 
-.profile-form{max-width:52rem}
-.profile-section{min-width:0;display:grid;gap:.8rem;border-top:1px solid var(--line);padding:.65rem 0 .5rem}
-.profile-section>legend{padding-right:.8rem;font-size:1.18rem}
+#content:has(> .profile-form) { container-type: inline-size; }
+.profile-form {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+@container (max-width: 51rem) {
+  .profile-form { grid-template-columns: minmax(0, 1fr); }
+}
+.profile-column { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; min-width: 0; }
+.profile-column > fieldset {
+  display: grid;
+  gap: .8rem;
+  min-width: 0;
+  padding: var(--panel-padding);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.profile-column > fieldset > legend {
+  float: left;
+  width: 100%;
+  margin-bottom: .5rem;
+  font-size: var(--section-title);
+  font-weight: 650;
+}
+.profile-form > .workspace-error, .profile-form > .actions { grid-column: 1 / -1; }
+.profile-form > .actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: .65rem 0;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+.profile-form :is(input, button, select, textarea) { scroll-margin-bottom: 4rem; }
+.profile-form > .workspace-error { scroll-margin-bottom: 4rem; }
+
+.profile-section{min-width:0;display:grid;gap:.8rem}
 .profile-section .profile-section{padding:0;border:0}
 .profile-section .profile-section>legend{font-size:1rem}
 .profile-section>button,.profile-row>button{justify-self:start}
@@ -40,9 +76,47 @@
 .profile-row{padding:.85rem;border:1px solid var(--line);border-radius:var(--radius-inset);background:var(--inset)}
 .profile-form .profile-check{display:flex;align-items:center;gap:.45rem;font-weight:400}
 
-.settings-page{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,21rem),1fr));gap:1rem;align-items:start;max-width:52rem}
-.settings-section{padding:clamp(1rem,2vw,1.5rem);min-width:0}
-.settings-section h2{margin-bottom:1rem}
+.settings-page {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.1rem;
+  align-items: start;
+  container-type: inline-size;
+}
+.settings-section {
+  grid-column: 1 / -1;
+}
+.settings-section{padding:clamp(1rem,2vw,1.4rem);min-width:0}
+.settings-section h2{margin-bottom:1rem;font-size:var(--section-title)}
+.settings-section .workspace-form{gap:.85rem}
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
+.settings-section .workspace-form>button{justify-self:start}
 .settings-section .workspace-form [role=status]:empty{display:none}
 .settings-section .workspace-form .codex-account{overflow-wrap:anywhere}
+.settings-appearance>.workspace-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}
+@container (min-width: 54rem) {
+  .settings-section:not(.settings-appearance) { grid-column: auto; }
+  .settings-appearance {
+    display: grid;
+    grid-template-columns: minmax(10rem, 1fr) minmax(0, 2fr);
+    gap: 1rem;
+    align-items: start;
+  }
+  .settings-appearance h2 { margin: .2rem 0 0; }
+  .settings-page:has(> .settings-section[hidden]) > .settings-appearance {
+    display: block;
+    grid-column: auto;
+  }
+  .settings-page:has(> .settings-section[hidden]) > .settings-appearance h2 { margin-bottom: 1rem; }
+}
+.settings-section .settings-whisper-install{gap:.5rem .8rem}
+.settings-section .settings-whisper-ready{color:var(--ink);font-weight:600}
+.settings-whisper-progress{width:min(100%,20rem);height:.7rem;accent-color:var(--accent)}
+.settings-whisper-manual{border-top:1px solid var(--line);padding-top:.65rem}
+.settings-whisper-manual>summary{cursor:pointer;font-weight:550}
+.settings-whisper-manual[open]>.workspace-form{margin-top:.75rem}
+.settings-whisper-path{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:.35rem .6rem}
+@container(max-width:34rem){
+  .settings-appearance>.workspace-form,.settings-whisper-path{grid-template-columns:minmax(0,1fr)}
+  .settings-whisper-path>button{justify-self:start}
+}

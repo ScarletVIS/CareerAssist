@@ -166,7 +166,7 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
   }
   const details = node("details");
   details.open = expanded;
-  details.append(node("summary", tr("Просмотреть и исправить", "Review and edit"), "cv-import-disclosure"));
+  details.append(node("summary", tr("Просмотреть и исправить", "Review and edit"), "detail-disclosure"));
   const inputs = keys.map(key => field(details, key, item[key === "languageLevel" ? "level" : key], tr, links[key]));
   for (const binding of inputs) binding.input.required = required.includes(binding.name);
   const project = inputs.find(({name}) => name === "projectKey")?.input;
@@ -356,8 +356,10 @@ export function openCvImport({lang, invoke, aiPreferences, afterImport, notice})
   const save = action(t.save, "primary");
   const close = action(t.close);
   const footer = node("footer");
-  footer.append(save, close);
-  dialog.append(heading, source, status, review, errors, footer);
+  footer.append(close, save);
+  const body = node("div", null, "import-dialog-content");
+  body.append(source, status, review);
+  dialog.append(heading, body, errors, footer);
   document.body.append(dialog);
 
   let revision = 0, reading = false, analyzing = false, saving = false, proposal;

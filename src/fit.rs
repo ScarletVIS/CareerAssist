@@ -11,7 +11,11 @@ pub struct Conditions {
     pub months: Option<u32>,
     pub languages: Vec<Language>,
     pub location: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
     pub work_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_scope: Option<RemoteScope>,
     pub relocation: bool,
     pub salary: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -26,6 +30,47 @@ pub struct Conditions {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RemoteScope {
+    Worldwide,
+    Restricted {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        countries: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cities: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<String>,
+    },
+}
+
+impl RemoteScope {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Self::Restricted {
+            countries,
+            cities,
+            locations,
+        } = self
+            && ((countries.is_empty() && cities.is_empty() && locations.is_empty())
+                || countries.len() > 250
+                || cities.len() + locations.len() > 50
+                || countries.iter().any(|code| {
+                    code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase())
+                })
+                || cities.iter().chain(locations).any(|place| {
+                    place.trim().is_empty()
+                        || place.chars().count() > 300
+                        || place.chars().any(char::is_control)
+                }))
+        {
+            return Err(
+                "Проверьте географию удалённой работы. / Check the eligible remote work locations.",
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Language {
     pub code: String,
@@ -36,6 +81,9 @@ pub struct Language {
 
 impl Conditions {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(scope) = &self.remote_scope {
+            scope.validate()?;
+        }
         if !self.seniority.is_empty() && !GRADES.contains(&self.seniority.as_str()) {
             return Err("Недопустимый грейд.");
         }
@@ -70,13 +118,23 @@ impl Conditions {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkLocation {
+    RelocationRequired,
+    Unknown,
+    CurrentLocation,
+}
+
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Assessment {
     pub overall: Option<u32>,
     pub skills: Option<u32>,
     pub experience: Option<u32>,
     pub language: Option<u32>,
     pub location: Option<u32>,
+    pub work_location: WorkLocation,
     pub salary: Option<u32>,
     pub seniority: Option<u32>,
 }
@@ -122,7 +180,130 @@ fn format_key(value: &str) -> Option<&'static str> {
     }
 }
 
-fn location_score(candidate: &Conditions, vacancy: &Conditions) -> Option<u32> {
+fn place_key(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace('ё', "е")
+}
+
+fn city_match(
+    candidate: &Conditions,
+    options: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Option<WorkLocation> {
+    let (city, qualifiers) = city_and_qualifiers(&candidate.location);
+    let script = city_script(&city);
+    options
+        .into_iter()
+        .filter_map(|option| {
+            let (other_city, other_qualifiers) = city_and_qualifiers(option.as_ref());
+            if other_city.is_empty() {
+                return None;
+            }
+            let result = if city == other_city {
+                let different_qualifiers = !qualifiers.is_empty()
+                    && !other_qualifiers.is_empty()
+                    && qualifiers != other_qualifiers;
+                let different_country = other_qualifiers.len() == 2
+                    && !candidate.country.is_empty()
+                    && other_qualifiers != candidate.country.to_ascii_lowercase();
+                if different_qualifiers || different_country {
+                    WorkLocation::Unknown
+                } else {
+                    WorkLocation::CurrentLocation
+                }
+            } else if script.is_none()
+                || script != city_script(&other_city)
+                || qualifiers
+                    .split(',')
+                    .map(str::trim)
+                    .any(|part| part == other_city)
+            {
+                WorkLocation::Unknown
+            } else {
+                WorkLocation::RelocationRequired
+            };
+            Some(result)
+        })
+        .max()
+}
+
+fn city_script(value: &str) -> Option<&'static str> {
+    match value.chars().find(|ch| ch.is_alphabetic())? {
+        'a'..='z' | '\u{00c0}'..='\u{024f}' => Some("latin"),
+        '\u{0400}'..='\u{052f}' => Some("cyrillic"),
+        _ => None,
+    }
+}
+
+fn city_and_qualifiers(value: &str) -> (String, String) {
+    let (city, qualifiers) = value.split_once(',').unwrap_or((value, ""));
+    (place_key(city), place_key(qualifiers))
+}
+
+fn remote_location(candidate: &Conditions, scope: Option<&RemoteScope>) -> WorkLocation {
+    let Some(scope) = scope else {
+        return WorkLocation::Unknown;
+    };
+    let RemoteScope::Restricted {
+        countries,
+        cities,
+        locations,
+    } = scope
+    else {
+        return WorkLocation::CurrentLocation;
+    };
+    let country = (!countries.is_empty()).then(|| {
+        if candidate.country.is_empty() {
+            WorkLocation::Unknown
+        } else if countries
+            .iter()
+            .any(|code| code.eq_ignore_ascii_case(&candidate.country))
+        {
+            WorkLocation::CurrentLocation
+        } else {
+            WorkLocation::RelocationRequired
+        }
+    });
+    let city = city_match(candidate, cities);
+    let place = place_key(&candidate.location);
+    let region = (!locations.is_empty()).then(|| {
+        if locations
+            .iter()
+            .map(|location| place_key(location))
+            .any(|location| {
+                location == place || place.split(',').map(str::trim).any(|part| part == location)
+            })
+        {
+            WorkLocation::CurrentLocation
+        } else {
+            WorkLocation::Unknown
+        }
+    });
+    [country, city, region]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(WorkLocation::Unknown)
+}
+
+fn work_location(candidate: &Conditions, vacancy: &Conditions) -> WorkLocation {
+    match format_key(&vacancy.work_format) {
+        Some("remote") => remote_location(candidate, vacancy.remote_scope.as_ref()),
+        Some("office" | "hybrid") => {
+            city_match(candidate, vacancy.location.split(';')).unwrap_or(WorkLocation::Unknown)
+        }
+        _ => WorkLocation::Unknown,
+    }
+}
+
+fn location_score(
+    candidate: &Conditions,
+    vacancy: &Conditions,
+    work_location: WorkLocation,
+) -> Option<u32> {
     let offered = format_key(&vacancy.work_format)?;
     let mut known_preferences = false;
     let mut matches = false;
@@ -138,20 +319,10 @@ fn location_score(candidate: &Conditions, vacancy: &Conditions) -> Option<u32> {
     if !matches {
         return (known_preferences && !unknown).then_some(0);
     }
-    if offered == "remote" {
-        return Some(100);
-    }
-    let city = candidate.location.trim().to_lowercase();
-    let workplace = vacancy.location.trim().to_lowercase();
-    if city.is_empty() || workplace.is_empty() {
-        return None;
-    }
-    if workplace.split([',', ';']).any(|part| part.trim() == city) {
-        Some(100)
-    } else if candidate.relocation {
-        Some(50)
-    } else {
-        Some(0)
+    match work_location {
+        WorkLocation::CurrentLocation => Some(100),
+        WorkLocation::RelocationRequired => Some(if candidate.relocation { 50 } else { 0 }),
+        WorkLocation::Unknown => None,
     }
 }
 
@@ -168,7 +339,8 @@ pub fn assess(
         .zip(vacancy.months)
         .map(|(have, need)| percentage(have.into(), need.into()));
     let language = language_score(&candidate.languages, &vacancy.languages);
-    let location = location_score(candidate, vacancy);
+    let work_location = work_location(candidate, vacancy);
+    let location = location_score(candidate, vacancy, work_location);
     let salary = candidate
         .salary
         .filter(|_| {
@@ -210,6 +382,7 @@ pub fn assess(
         experience,
         language,
         location,
+        work_location,
         salary,
         seniority,
     }
@@ -223,7 +396,7 @@ mod tests {
     #[test]
     fn six_known_scores_follow_jobassist_weights_and_ranks() {
         let candidate: Conditions = serde_json::from_value(json!({"months":24,"languages":[{"code":"en","level":"b1"}],"workFormat":"Удалённо, гибрид","currency":"EUR","period":"month","salary":5000,"seniority":"middle"})).unwrap();
-        let vacancy: Conditions = serde_json::from_value(json!({"months":48,"languages":[{"code":"en","level":"b2"}],"workFormat":"remote","currency":"EUR","period":"month","salary":4000,"seniority":"senior"})).unwrap();
+        let vacancy: Conditions = serde_json::from_value(json!({"months":48,"languages":[{"code":"en","level":"b2"}],"workFormat":"remote","remoteScope":{"kind":"worldwide"},"currency":"EUR","period":"month","salary":4000,"seniority":"senior"})).unwrap();
         let result = assess(&candidate, &vacancy, 1, 2);
         assert_eq!(
             [
@@ -324,14 +497,89 @@ mod tests {
             work_format: "office".into(),
             ..Default::default()
         };
-        assert_eq!(location_score(&candidate, &vacancy), None);
-        vacancy.location = "ТОМСК, Россия".into();
-        assert_eq!(location_score(&candidate, &vacancy), Some(100));
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).location, None);
+        vacancy.location = "Новосибирск; ТОМСК, Россия".into();
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).location, Some(100));
         vacancy.location = "Омск".into();
-        assert_eq!(location_score(&candidate, &vacancy), Some(0));
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).location, Some(0));
         candidate.relocation = true;
-        assert_eq!(location_score(&candidate, &vacancy), Some(50));
+        assert_eq!(assess(&candidate, &vacancy, 0, 0).location, Some(50));
         candidate.work_format = "by appointment".into();
-        assert_eq!(location_score(&candidate, &vacancy), None);
+        let result = assess(&candidate, &vacancy, 0, 0);
+        assert_eq!(result.location, None);
+        assert_eq!(result.work_location, WorkLocation::RelocationRequired);
+        vacancy.work_format = "hybrid".into();
+        candidate.location = "Омск, Россия".into();
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::CurrentLocation
+        );
+        candidate.location = "London, Ontario".into();
+        vacancy.location = "London, UK".into();
+        assert_eq!(work_location(&candidate, &vacancy), WorkLocation::Unknown);
+        candidate.location = "Moscow".into();
+        vacancy.location = "Москва, Россия".into();
+        assert_eq!(work_location(&candidate, &vacancy), WorkLocation::Unknown);
+    }
+
+    #[test]
+    fn remote_eligibility_distinguishes_worldwide_restricted_and_unspecified() {
+        let mut candidate = Conditions {
+            location: "Королёв, Московская область".into(),
+            country: "RU".into(),
+            work_format: "remote".into(),
+            ..Default::default()
+        };
+        let mut vacancy = Conditions {
+            location: "Berlin".into(),
+            work_format: "remote".into(),
+            ..Default::default()
+        };
+        let result = assess(&candidate, &vacancy, 0, 0);
+        assert_eq!(result.work_location, WorkLocation::Unknown);
+        assert_eq!(result.location, None);
+        vacancy.remote_scope = Some(RemoteScope::Worldwide);
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::CurrentLocation
+        );
+        vacancy.remote_scope = Some(RemoteScope::Restricted {
+            countries: vec!["DE".into()],
+            cities: vec![],
+            locations: vec![],
+        });
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::RelocationRequired
+        );
+        candidate.country.clear();
+        assert_eq!(work_location(&candidate, &vacancy), WorkLocation::Unknown);
+        candidate.country = "DE".into();
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::CurrentLocation
+        );
+        vacancy.remote_scope = Some(RemoteScope::Restricted {
+            countries: vec![],
+            cities: vec![],
+            locations: vec!["Bavaria".into()],
+        });
+        candidate.location = "Munich".into();
+        assert_eq!(work_location(&candidate, &vacancy), WorkLocation::Unknown);
+        vacancy.remote_scope = Some(RemoteScope::Restricted {
+            countries: vec![],
+            cities: vec!["Королев".into()],
+            locations: vec![],
+        });
+        candidate.location = "Казань".into();
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::RelocationRequired
+        );
+        candidate.location = "Королёв, Московская область".into();
+        assert_eq!(
+            work_location(&candidate, &vacancy),
+            WorkLocation::CurrentLocation
+        );
     }
 }

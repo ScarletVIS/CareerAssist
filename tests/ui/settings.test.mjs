@@ -12,6 +12,8 @@ class Element extends EventTarget {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = value; }
+  focus() { this.focused = true; }
+  scrollIntoView(options) { this.scrolled = options; }
   querySelector(tagName) { return [...this.walk()].find(node => node.tagName === tagName); }
   *walk() {
     yield this;
@@ -26,13 +28,153 @@ function settingsScreen(t) {
     constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
-  return (invoke, settings) => {
+  return (invoke, settings, {transcription = false, focusTranscription = false} = {}) => {
     const content = new Element("main");
-    renderSettings({toolbar: new Element("header"), content, lang: "en", invoke, isCurrent: () => true, settings});
+    const settingsInvoke = (command, args) => !transcription && command === "interview_whisper_get"
+      ? Promise.resolve({supported: false}) : invoke(command, args);
+    renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
+      isCurrent: () => true, settings, focusTranscription});
     const label = [...content.walk()].find(node => node.textContent === "Codex model");
     return {codex: label.querySelector("select"), label, content};
   };
 }
+
+test("Whisper paths are chosen or entered, retained on failure, and loaded on reopening Settings", async t => {
+  const screen = settingsScreen(t);
+  let saved = {supported: true, executablePath: null, modelPath: null};
+  const selections = [];
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "interview_whisper_get") return saved;
+    if (command === "interview_whisper_choose") {
+      selections.push(args.kind);
+      return "/models/multilingual.bin";
+    }
+    assert.equal(command, "interview_whisper_save");
+    if (args.executablePath === "/broken") throw Error("Выберите программу Whisper. / Choose a Whisper executable.");
+    saved = {...saved, ...args};
+    return saved;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {transcription: true});
+  const find = (root, predicate) => [...root.content.walk()].find(predicate);
+  const control = title => find(view, node => node.tagName === "button" && node.textContent === title);
+  await new Promise(setImmediate);
+  const executable = find(view, node => node.id === "settings-whisper-executable");
+  const model = find(view, node => node.id === "settings-whisper-model");
+  const save = control("Save Whisper settings");
+  assert.equal(save.disabled, true);
+  await control("Choose Whisper model").onclick();
+  assert.deepEqual(selections, ["model"]);
+  assert.equal(model.value, "/models/multilingual.bin");
+  assert.equal(saved.modelPath, null);
+  executable.value = "/broken";
+  executable.oninput();
+  await save.onclick();
+  assert.equal(find(view, node => node.attributes.role === "alert" && !node.hidden).textContent, "Choose a Whisper executable.");
+  assert.equal(model.value, "/models/multilingual.bin");
+  executable.value = "/opt/whisper/whisper-cli";
+  executable.oninput();
+  await save.onclick();
+  assert.deepEqual(saved, {supported: true, executablePath: "/opt/whisper/whisper-cli", modelPath: "/models/multilingual.bin"});
+  const reopened = screen(invoke, settings, {transcription: true});
+  await new Promise(setImmediate);
+  assert.equal(find(reopened, node => node.id === executable.id).value, saved.executablePath);
+  assert.equal(find(reopened, node => node.id === model.id).value, saved.modelPath);
+});
+
+test("Whisper is downloaded only after a click and becomes available without manual paths", async t => {
+  const screen = settingsScreen(t);
+  let pendingInstall;
+  let installs = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "interview_whisper_get") return {supported: true, installSupported: true, configured: false};
+    assert.equal(command, "interview_whisper_install");
+    installs++;
+    return new Promise(resolve => { pendingInstall = resolve; });
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {transcription: true, focusTranscription: true});
+  await new Promise(setImmediate);
+  const nodes = [...view.content.walk()];
+  const title = nodes.find(node => node.textContent === "Interview transcription");
+  const installActions = nodes.find(node => node.className?.includes("settings-whisper-install"));
+  const install = nodes.find(node => node.textContent === "Install Whisper");
+  const progress = nodes.find(node => node.tagName === "progress");
+  const manual = nodes.find(node => node.tagName === "details");
+  assert.equal(installs, 0);
+  assert.equal(installActions.hidden, false);
+  assert.equal(manual.open, false);
+  assert.equal(title.focused, true);
+  assert.deepEqual(title.scrolled, {block: "start"});
+  const operation = install.onclick();
+  assert.equal(install.disabled, true);
+  assert.equal(progress.hidden, false);
+  await install.onclick();
+  assert.equal(installs, 1);
+  pendingInstall({supported: true, installSupported: true, configured: true, managedInstalled: true,
+    executablePath: "/managed/whisper-cli", modelPath: "/managed/ggml-base.bin"});
+  await operation;
+  assert.equal(progress.hidden, true);
+  assert.equal(installActions.hidden, true);
+  assert.equal(nodes.find(node => node.textContent === "Whisper is ready to transcribe").hidden, false);
+});
+
+test("failed installation can be retried and preserves an existing manual setup", async t => {
+  const screen = settingsScreen(t);
+  let installs = 0;
+  const saved = {supported: true, installSupported: true, configured: true,
+    executablePath: "/local/whisper-cli", modelPath: "/local/model.bin"};
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "interview_whisper_get") return saved;
+    assert.equal(command, "interview_whisper_install");
+    installs++;
+    throw Error("Не удалось скачать модель. / Model download failed.");
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {transcription: true});
+  await new Promise(setImmediate);
+  const nodes = [...view.content.walk()];
+  const installActions = nodes.find(node => node.className?.includes("settings-whisper-install"));
+  const install = nodes.find(node => node.textContent === "Install Whisper");
+  const model = nodes.find(node => node.id === "settings-whisper-model");
+  assert.equal(installActions.hidden, false);
+  await install.onclick();
+  assert.equal(installs, 1);
+  assert.equal(install.textContent, "Retry installation");
+  assert.equal(install.disabled, false);
+  assert.equal(model.value, saved.modelPath);
+  assert.equal(nodes.find(node => node.textContent === "Whisper is ready to transcribe").hidden, false);
+  assert.equal(nodes.find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Model download failed.");
+  await install.onclick();
+  assert.equal(installs, 2);
+});
+
+test("an unreadable Whisper preferences file can be repaired in Settings", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "interview_whisper_get") throw Error("Invalid preferences");
+    assert.equal(command, "interview_whisper_save");
+    assert.deepEqual(args, {executablePath: null, modelPath: "/models/fixed.bin"});
+    return {supported: true, ...args};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {transcription: true});
+  await new Promise(setImmediate);
+  const nodes = [...view.content.walk()];
+  const model = nodes.find(node => node.id === "settings-whisper-model");
+  const save = nodes.find(node => node.textContent === "Save Whisper settings");
+  assert.equal(nodes.find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Invalid preferences");
+  assert.equal(model.disabled, false);
+  model.value = "/models/fixed.bin";
+  model.oninput();
+  await save.onclick();
+  assert.equal(model.value, "/models/fixed.bin");
+  assert.equal(save.disabled, true);
+});
 
 test("appearance and AI defaults reopen without the Claude session key", async () => {
   const values = new Map();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {editVacancyDetails, formatVacancyPay} from "../../desktop/components/fit.mjs";
+import {editVacancyDetails, formatVacancyPay, renderFit} from "../../desktop/components/fit.mjs";
 import {createVacancyRemoval, vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
@@ -15,6 +15,9 @@ class Element {
   }
   add(option) { this.append(option); }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  createTHead() { const head = new Element("thead"); this.append(head); return head; }
+  createTBody() { const body = new Element("tbody"); this.append(body); return body; }
+  insertRow() { const row = new Element("tr"); this.append(row); return row; }
   focus() { document.activeElement = this; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -31,8 +34,7 @@ test("the add button opens and dismisses all four existing vacancy actions", t =
     add: () => actions.push("manual"), paste: () => actions.push("paste"),
     importFile: () => actions.push("file"), openCatalog: () => actions.push("catalog")});
   const [trigger, options] = element.children;
-  assert.equal(trigger.textContent, "+");
-  assert.equal(trigger.attributes["aria-label"], "Add vacancy");
+  assert.equal(trigger.textContent, "Add vacancy");
   assert.equal(options.hidden, true);
 
   trigger.onclick();
@@ -143,11 +145,11 @@ test("card previews highlight matched skills, cap tags, show zero and omit unava
 test("both views share search and filters, preserve the selected skill, and open the same vacancy", () => {
   const items = [
     {id: 10, title: "Platform engineer", company: "Example", skills: ["Rust", "C++"], matchedSkills: ["Rust"],
-      source:"t.me", workFormat:"remote", score: 63},
-    {id: 11, title: "Data engineer", company: "Example", skills: ["SQL"], source:"hh.ru", workFormat:"hybrid", score: 0},
-    {id: 12, title: "Office engineer", company: "Local", skills: ["Rust"], sourceKind:"manual", workFormat:"office"},
+      source:"t.me", workFormat:"remote", workLocation:"currentLocation", score: 63},
+    {id: 11, title: "Data engineer", company: "Example", skills: ["SQL"], source:"hh.ru", workFormat:"hybrid", workLocation:"relocationRequired", score: 0},
+    {id: 12, title: "Office engineer", company: "Local", skills: ["Rust"], sourceKind:"manual", workFormat:"office", workLocation:"unknown"},
   ];
-  const filters = {query:"", source:"", format:"", skill:""};
+  const filters = {query:"", source:"", format:"", workLocation:"", skill:""};
   const modes = [], visits = [];
   let root;
   globalThis.document = {createElement: tag => new Element(tag),
@@ -166,6 +168,14 @@ test("both views share search and filters, preserve the selected skill, and open
     view.update(items);
     assert.ok(table());
     assert.deepEqual(field("Source").children.map(node => node.textContent), ["All sources", "hh.ru", "Local entry", "Telegram"]);
+    change("Location eligibility", "relocationRequired");
+    assert.ok(byText("button", "Data engineer"));
+    assert.ok(byText("small", "Relocation required"));
+    assert.equal(byText("button", "Platform engineer"), undefined);
+    change("Location eligibility", "unknown");
+    assert.ok(byText("button", "Office engineer"));
+    assert.equal(byText("button", "Data engineer"), undefined);
+    change("Location eligibility", "currentLocation");
     change("Source", "telegram");
     change("Work format", "remote");
     const search = field("Search");
@@ -184,6 +194,8 @@ test("both views share search and filters, preserve the selected skill, and open
     assert.equal(search.value, "EXAMPLE  C＋＋");
     assert.equal(field("Source").value, "telegram");
     assert.equal(field("Work format").value, "remote");
+    assert.equal(field("Location eligibility").value, "currentLocation");
+    assert.ok(byText("span", "Can work from your location"));
     assert.equal(rust().attributes["aria-pressed"], "true");
     rust().focus();
     view.update([...items, {...items[0], id:14, title:"New platform vacancy"}]);
@@ -192,12 +204,16 @@ test("both views share search and filters, preserve the selected skill, and open
     assert.deepEqual(visits, [10]);
     view.update(items, 10);
     assert.equal(document.activeElement, byText("button", "Platform engineer"));
+    view.update(items.slice(1));
+    assert.equal(field("Location eligibility").value, "currentLocation");
+    assert.ok(byText("h2", "No matching vacancies"));
+    view.update(items);
 
     search.value = "DOES NOT EXIST";
     search.oninput();
     assert.ok(byText("h2", "No matching vacancies"));
     byText("button", "Clear filters").onclick();
-    assert.deepEqual(filters, {query:"", source:"", format:"", skill:""});
+    assert.deepEqual(filters, {query:"", source:"", format:"", workLocation:"", skill:""});
     assert.equal(document.activeElement, search);
     assert.equal(root.descendants().filter(node => node.tagName === "article").length, 3);
     byText("button", "List").onclick();
@@ -260,4 +276,60 @@ test("vacancy details save and clear employment independently of work arrangemen
     delete globalThis.document;
     delete globalThis.Option;
   }
+});
+
+test("vacancy details restore and clear remote location restrictions", t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  globalThis.Option = class Option {
+    constructor(text, value) { this.textContent = text; this.value = value; }
+  };
+  t.after(() => { delete globalThis.document; delete globalThis.Option; });
+  const fields = new Element("div");
+  const remoteScope = {kind: "restricted", countries: ["CA"], cities: ["New York, NY"]};
+  const readDetails = editVacancyDetails(fields, {workFormat: "remote", remoteScope}, "en", "Description");
+  const field = label => fields.children.find(node => node.textContent === label).children[0];
+  const scope = field("Remote work eligibility");
+  const countries = field("Eligible countries (codes, e.g. US, CA)");
+  const cities = field("Eligible cities (separated by semicolons)");
+  const locations = field("Eligible regions (separated by semicolons)");
+  assert.equal(scope.value, "restricted");
+  assert.equal(countries.value, "CA");
+  assert.equal(cities.value, "New York, NY");
+  assert.equal(locations.value, "");
+  countries.value = "ca, us, ca";
+  cities.value += "; Austin";
+  locations.value = "Quebec";
+  assert.deepEqual(readDetails().remoteScope, {kind:"restricted", countries:["CA", "US"], cities:["New York, NY", "Austin"], locations:["Quebec"]});
+  cities.value = "";
+  assert.deepEqual(readDetails().remoteScope, {kind:"restricted", countries:["CA", "US"], locations:["Quebec"]});
+  scope.value = "worldwide";
+  scope.onchange();
+  assert.equal(countries.disabled, true);
+  assert.equal(locations.parentElement.hidden, true);
+  assert.deepEqual(readDetails().remoteScope, {kind:"worldwide"});
+  scope.value = "";
+  assert.equal(readDetails().remoteScope, null);
+});
+
+test("the vacancy fit report displays and preserves remote eligibility when saving requirements", async t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  globalThis.Option = class Option extends Element {
+    constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
+  };
+  t.after(() => { delete globalThis.document; delete globalThis.Option; });
+  const content = new Element("div"), calls = [];
+  const remoteScope = {kind:"worldwide"};
+  await renderFit({content, id:17, isCurrent:() => true, lang:"en", async invoke(command, args) {
+    calls.push([command, args]);
+    if (command === "get_fit") return {profile:{country:"CA", languages:[]}, vacancy:{workFormat:"remote", languages:[], remoteScope},
+      coveredSkills:0, requiredSkills:0, assessment:{overall:null, workLocation:"currentLocation"}};
+  }});
+  assert.ok(content.descendants().some(node => node.textContent === "Can work from your location"));
+  assert.ok(content.descendants().some(node => node.textContent === "Remote · From any country"));
+  const [profile, vacancy] = content.descendants().filter(node => node.tagName === "form");
+  await profile.onsubmit({preventDefault() {}});
+  assert.equal(calls[1][0], "save_fit");
+  assert.ok(!Object.hasOwn(calls[1][1].item, "country"));
+  await vacancy.onsubmit({preventDefault() {}});
+  assert.deepEqual(calls[3][1].item.remoteScope, remoteScope);
 });

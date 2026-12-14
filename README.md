@@ -26,6 +26,11 @@ To upgrade from 0.6.0 or earlier, install a release package with a configured up
 2. Open **Vacancies**, add a role and its required skills, and select **Open report**. The report shows which requirements have concrete examples and which skills are listed only in your profile.
 3. Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Review the suggested cases, keep at least one, and select **Compose text**. Drafts are assembled locally from your own material. After you send an application, mark the version you sent.
 4. In **Applications**, set a status, a next action, and a due date. The app keeps the application history and sent versions, and the navigation shows actions due today or overdue while the app is open.
+5. Open **Interview → HR screening** from a vacancy or application. Type notes or paste a transcript and save it locally. **Analyze with AI** sends the text, vacancy title, and company to the configured provider for a summary, questions, agreements, feedback on your answers, and next steps.
+
+On Linux, **Call recording** in HR screening uses `ffmpeg` and `pactl` (from `pulseaudio-utils` on Ubuntu and Debian). It captures the microphone and all audio sent to the default output through PulseAudio or PipeWire's PulseAudio service. Tell the other participants before starting. **Stop and save recording** keeps the WAV in the application. You can transcribe or export it after restarting CareerAssist.
+
+Open **Settings → Interview transcription** and select **Install Whisper**. CareerAssist downloads the runtime and the multilingual `base` model to its local profile. Transcription works offline after installation. Use **Manual setup** to select an existing `whisper-cli` and `.bin` model. Leave the executable path blank if `whisper-cli` is already on your `PATH`. The transcript appears in the screening editor for review and saving. Export WAV files separately for transfer. The JSON backup includes saved screening text and analysis. [Whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases)
 
 In **Settings → Appearance**, choose the interface language and a light, dark, or system theme. CareerAssist remembers these choices on this device.
 

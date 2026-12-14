@@ -3,7 +3,7 @@ use crate::store::{
     fit::{Requirements, VacancyDetails},
     intake::Draft,
 };
-use careerassist::fit::{GRADES, LEVELS, Language};
+use careerassist::fit::{GRADES, LEVELS, Language, RemoteScope};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use tauri::AppHandle;
@@ -30,6 +30,8 @@ struct Metadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     work_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_scope: Option<RemoteScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     employment_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     salary_min: Option<u32>,
@@ -47,6 +49,23 @@ impl Metadata {
     fn normalize(&mut self) {
         self.location = self.location.take().and_then(clean_label);
         keep_supported(&mut self.work_format, &["remote", "office", "hybrid"]);
+        if let Some(RemoteScope::Restricted {
+            countries,
+            cities,
+            locations,
+        }) = &mut self.remote_scope
+        {
+            for code in countries {
+                *code = code.trim().to_ascii_uppercase();
+            }
+            for location in cities.iter_mut().chain(locations) {
+                *location = location.trim().to_owned();
+            }
+        }
+        self.remote_scope = self
+            .remote_scope
+            .take()
+            .filter(|scope| scope.validate().is_ok());
         keep_supported(
             &mut self.employment_type,
             &["fullTime", "partTime", "internship"],
@@ -194,6 +213,8 @@ Allowed fields and value formats:
 • title, company: strings
 • skills: array of up to 50 skill names (strings)
 • metadata: object with location (string), workFormat ("remote", "office", or "hybrid"), employmentType ("fullTime", "partTime", or "internship"), salaryMin (lower bound), salary (upper bound, or exact amount), currency (ISO 4217 code), period ("hour", "month", or "year"), salaryNet (true after tax, false before tax, omit when unspecified). Salary values must be positive whole numbers. For an exact amount use both salary fields. Preserve currency, amount and pay period without converting or guessing.
+• For office and hybrid roles, metadata.location names the required in-person city. If more than one city is offered, separate alternatives with semicolons. A comma may separate the city from its region or country.
+• For remote roles, metadata.remoteScope is {{"kind":"worldwide"}} only when work from anywhere is explicitly allowed. Use {{"kind":"restricted","countries":["DE"],"cities":["Paris"],"locations":["Ontario"]}} for an explicit exhaustive list of eligible places. A country code (ISO 3166-1 alpha-2) allows the entire country, a city name allows just that city, and a region name in locations allows just that region. Only include independent eligible options and omit empty arrays. Omit remoteScope when the listing only says remote, gives a company office location, specifies time zones without eligible places, or leaves the geographic policy unclear. Mention important geographic restrictions or relocation terms in the analysis.
 • conditions: object with months (minimum explicitly required experience, converted to whole months), seniority ("intern", "junior", "middle", "senior", "lead", or "principal"), languages (array of objects with code: lowercase ISO 639-1 and level: "a1", "a2", "b1", "b2", "c1", "c2", "native", or "" for a language requirement without an explicit level).
 • analysis: concise plain text in {language}, up to {MAX_ANALYSIS} characters. Explain the responsibilities, essential requirements, work terms and important missing details where relevant. Identify uncertainty or multiple roles when the text is ambiguous. Do not assess a candidate.
 
@@ -264,6 +285,7 @@ fn apply_metadata(original: Option<VacancyDetails>, suggestion: Metadata) -> Vac
     if details.work_format.is_empty() {
         details.work_format = suggestion.work_format.unwrap_or_default();
     }
+    details.remote_scope = details.remote_scope.or(suggestion.remote_scope);
     details.employment_type = details.employment_type.or(suggestion.employment_type);
     if details.salary_min.is_none() && details.salary.is_none() {
         details.salary_min = suggestion.salary_min;
@@ -452,6 +474,39 @@ mod tests {
         );
         assert!(parse_analysis(r#"{"analysis":" "}"#).is_err());
         assert!(parse_analysis(r#"Here is the result: {"analysis":"Ready"}"#).is_err());
+    }
+
+    #[test]
+    fn scheduled_analysis_carries_explicit_remote_eligibility() {
+        let original = Draft {
+            title: "Platform engineer".into(),
+            company: String::new(),
+            skills: Vec::new(),
+            description: "Applicants may work remotely from anywhere in Germany.".into(),
+            url: String::new(),
+            metadata: None,
+        };
+        let analysis = parse_analysis(
+            r#"{"metadata":{"workFormat":"remote","remoteScope":{"kind":"restricted","countries":[" de "]}},"analysis":"Remote within Germany."}"#,
+        )
+        .unwrap();
+        let result = enrich_posting(analysis, &original, original.title.clone(), String::new());
+        let metadata = result.draft.metadata.unwrap();
+        assert_eq!(metadata.work_format, "remote");
+        assert_eq!(
+            metadata.remote_scope,
+            Some(RemoteScope::Restricted {
+                countries: vec!["DE".into()],
+                cities: Vec::new(),
+                locations: Vec::new(),
+            })
+        );
+
+        let analysis = parse_analysis(
+            r#"{"metadata":{"workFormat":"remote","remoteScope":{"kind":"restricted"}},"analysis":"Remote."}"#,
+        )
+        .unwrap();
+        assert_eq!(analysis.metadata.unwrap().remote_scope, None);
     }
 
     #[test]

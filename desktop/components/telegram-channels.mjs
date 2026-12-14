@@ -31,9 +31,9 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
   const options = vacancyAnalysisOptions(aiPreferences);
   const heading = tr("Telegram-каналы", "Telegram channels");
   toolbar.replaceChildren(node("h1", heading));
-  button(toolbar, tr("К вакансиям", "Back to vacancies"), back);
+  button(toolbar, tr("К вакансиям", "Back to vacancies"), back, "section-back");
 
-  const form = node("form", null, "workspace-form telegram-channel-form");
+  const form = node("form", null, "card workspace-form telegram-channel-form");
   const formHeading = node("h2");
   form.append(formHeading);
   const address = field(form, tr("Публичный канал", "Public channel"), "text");
@@ -62,7 +62,7 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
       `With automatic analysis, ${providerName[options.provider]} analyzes posts and vacancies are saved automatically.`)
     : tr("Подключите ИИ в настройках и запустите проверку ещё раз, чтобы разобрать ожидающие посты.",
       "Set up AI in Settings, then run another check to analyze waiting posts."));
-  const formActions = node("div", null, "actions");
+  const formActions = node("div", null, "actions import-decisions");
   const save = node("button", null, "primary");
   save.type = "submit";
   formActions.append(save);

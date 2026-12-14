@@ -26,9 +26,9 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
   const tr = (ru, en) => lang === "en" ? en : ru;
   const linkedIn = provider === "linkedin";
   const latest = tr("Последние вакансии", "Latest vacancies");
-  const section = node("details", null, "workspace-form");
+  const section = node("details", null, "card import-saved-searches");
   section.append(node("summary", tr("Поиск по расписанию", "Scheduled searches")));
-  const form = node("form");
+  const form = node("form", null, "workspace-form");
   const fields = node("div", null, "workspace-fields");
   const query = field(fields, tr("Запрос для расписания", "Scheduled search query"), "text");
   query.required = linkedIn || provider === "hh";

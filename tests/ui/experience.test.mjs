@@ -73,8 +73,8 @@ test("кейсы открываются первыми и показывают �
   const byText = (tag, value) => content.descendants().find(node => node.tag === tag && node.textContent === value);
   const choices = () => content.descendants().filter(node => node.className === "experience-case-choice");
   assert.equal(sent[0], "list_experience");
-  assert.deepEqual(byClass("experience-tabs").children.map(node => [node.textContent, node.attributes["aria-pressed"]]),
-    [["Кейсы", "true"], ["Места работы", "false"], ["Проекты", "false"], ["Достижения", "false"], ["Навыки", "false"]]);
+  assert.deepEqual(byClass("experience-tabs").children.map(node => [node.textContent, node.attributes["aria-current"]]),
+    [["Кейсы", "page"], ["Места работы", undefined], ["Проекты", undefined], ["Достижения", undefined], ["Навыки", undefined]]);
   assert.equal(byClass("experience-case-outcome").children[1].textContent, "28 минут");
   assert.ok(byText("dd", "Ночной импорт"));
   assert.ok(byText("dd", "Пропустила проверку"));

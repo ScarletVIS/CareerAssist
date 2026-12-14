@@ -4,7 +4,7 @@ use super::{
     intake::normalized_analysis,
     read_jobs, write_job,
 };
-use careerassist::fit::Language;
+use careerassist::fit::{Language, RemoteScope};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -20,6 +20,7 @@ pub(crate) struct Suggestions {
     skills: Option<Vec<String>>,
     location: Option<String>,
     work_format: Option<String>,
+    remote_scope: Option<RemoteScope>,
     employment_type: Option<String>,
     pay: Option<Pay>,
     months: Option<u32>,
@@ -81,6 +82,7 @@ fn apply(tx: &Transaction<'_>, id: i64, suggestions: Suggestions) -> Result<()> 
         skills,
         location,
         work_format,
+        remote_scope,
         employment_type,
         pay,
         months,
@@ -97,6 +99,7 @@ fn apply(tx: &Transaction<'_>, id: i64, suggestions: Suggestions) -> Result<()> 
     }
     if location.is_some()
         || work_format.is_some()
+        || remote_scope.is_some()
         || employment_type.is_some()
         || pay.is_some()
         || months.is_some()
@@ -111,6 +114,7 @@ fn apply(tx: &Transaction<'_>, id: i64, suggestions: Suggestions) -> Result<()> 
             description: current.description,
             location: location.unwrap_or(conditions.location),
             work_format: work_format.unwrap_or(conditions.work_format),
+            remote_scope: remote_scope.or(conditions.remote_scope),
             employment_type: employment_type.or(current.employment_type),
             salary_min: conditions.salary_min,
             salary: conditions.salary,
@@ -184,7 +188,9 @@ pub(super) fn restore(tx: &Transaction<'_>, entries: &[Entry]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Job, intake, open, save_job_with_details};
+    use crate::store::{
+        Job, backup, intake, open, save_job_with_details, vacancy_cards, workspace,
+    };
     use serde_json::json;
 
     #[test]
@@ -247,6 +253,109 @@ mod tests {
         assert_eq!(original.url, draft.url);
         assert_eq!(original.description, draft.description);
         assert!(intake::save(&mut conn, &draft).unwrap().existing);
+    }
+
+    #[test]
+    fn reviewed_remote_scope_is_used_by_reports_and_cards_after_reopen_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.sqlite3");
+        let mut conn = open(&path).unwrap();
+        let id = save_job_with_details(
+            &mut conn,
+            Job {
+                id: None,
+                title: "Developer".into(),
+                company: "Example".into(),
+                skills: vec!["Rust".into()],
+            },
+            Some(&VacancyDetails {
+                work_format: "remote".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let mut profile = workspace::Profile {
+            location: "Tomsk".into(),
+            work_format: "remote".into(),
+            ..Default::default()
+        };
+        profile.details = Some(serde_json::from_value(json!({"country":"RU"})).unwrap());
+        workspace::save_profile(&mut conn, profile.clone()).unwrap();
+        let status = |conn: &mut Connection| {
+            let report = serde_json::to_value(fit::get(conn, id).unwrap()).unwrap();
+            let cards = serde_json::to_value(vacancy_cards::list(conn, None).unwrap()).unwrap();
+            assert_eq!(
+                report["assessment"]["workLocation"],
+                cards[0]["workLocation"]
+            );
+            assert_eq!(report["assessment"]["overall"], cards[0]["score"]);
+            report["assessment"]["workLocation"].clone()
+        };
+        assert_eq!(status(&mut conn), "unknown");
+
+        let selected = serde_json::from_value(json!({
+            "remoteScope":{"kind":"restricted","countries":["DE"]}
+        }))
+        .unwrap();
+        save(
+            &mut conn,
+            id,
+            "Remote anywhere within Germany",
+            Some(selected),
+        )
+        .unwrap();
+        save(&mut conn, id, "Edited analysis text", None).unwrap();
+        drop(conn);
+        let mut conn = open(&path).unwrap();
+        assert_eq!(status(&mut conn), "relocationRequired");
+        profile.details.as_mut().unwrap().country = "DE".into();
+        workspace::save_profile(&mut conn, profile).unwrap();
+        assert_eq!(status(&mut conn), "currentLocation");
+
+        let exported = backup::export(&mut conn).unwrap();
+        let mut restored = open(std::path::Path::new(":memory:")).unwrap();
+        backup::restore(&mut restored, &exported).unwrap();
+        assert_eq!(status(&mut restored), "currentLocation");
+    }
+
+    #[test]
+    fn completing_a_linkedin_stub_fills_missing_geography_without_overwriting_existing_terms() {
+        let mut conn = open(std::path::Path::new(":memory:")).unwrap();
+        let mut draft = intake::Draft {
+            title: "Developer".into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+            description: String::new(),
+            url: "https://www.linkedin.com/jobs/view/12345".into(),
+            metadata: Some(VacancyDetails {
+                location: "Berlin".into(),
+                salary: Some(60_000),
+                ..Default::default()
+            }),
+        };
+        let id = intake::save(&mut conn, &draft).unwrap().id;
+        draft.description = "You can work from anywhere in the world.".into();
+        draft.metadata = Some(VacancyDetails {
+            location: "Hamburg".into(),
+            work_format: "remote".into(),
+            remote_scope: Some(RemoteScope::Worldwide),
+            ..Default::default()
+        });
+        let saved = intake::save_review(
+            &mut conn,
+            &draft,
+            intake::Review {
+                analysis: Some("Worldwide remote"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.id, id);
+        assert!(saved.description_updated);
+        let report = serde_json::to_value(fit::get(&mut conn, id).unwrap()).unwrap();
+        assert_eq!(report["vacancy"]["location"], "Berlin");
+        assert_eq!(report["vacancy"]["salary"], 60_000);
+        assert_eq!(report["assessment"]["workLocation"], "currentLocation");
     }
 
     #[test]

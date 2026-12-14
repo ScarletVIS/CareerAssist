@@ -1,6 +1,6 @@
 use super::Result;
 pub(crate) use careerassist::fit::Conditions;
-use careerassist::fit::{Assessment, Language, assess};
+use careerassist::fit::{Assessment, Language, RemoteScope, assess};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -29,6 +29,8 @@ pub(crate) struct VacancyDetails {
     pub description: String,
     pub location: String,
     pub work_format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_scope: Option<RemoteScope>,
     pub employment_type: Option<String>,
     pub salary_min: Option<u32>,
     pub salary: Option<u32>,
@@ -76,10 +78,11 @@ pub(crate) fn profile_conditions(conn: &Connection) -> Result<Conditions> {
 
 pub(super) fn assessment_profile(conn: &Connection) -> Result<Conditions> {
     let mut profile = profile_conditions(conn)?;
-    (profile.location, profile.work_format) = conn.query_row(
-        "SELECT location, work_format FROM profile WHERE id=1",
+    (profile.location, profile.work_format, profile.country) = conn.query_row(
+        "SELECT location, work_format, COALESCE(json_extract(details, '$.country'), '')
+         FROM profile WHERE id=1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     Ok(profile)
 }
@@ -151,8 +154,13 @@ pub(crate) fn get(conn: &mut Connection, id: i64) -> Result<Report> {
 
 fn validate_conditions(id: Option<i64>, item: &Conditions) -> Result<()> {
     item.validate()?;
-    if id.is_none() && (!item.location.is_empty() || !item.work_format.is_empty()) {
-        return Err("Город и формат работы изменяются в профиле.".into());
+    if !item.country.is_empty()
+        || (id.is_none() && (!item.location.is_empty() || !item.work_format.is_empty()))
+    {
+        return Err("Страна, город и формат работы изменяются в профиле.".into());
+    }
+    if id.is_none() && item.remote_scope.is_some() {
+        return Err("География удалённой работы задаётся в вакансии. / Set eligible remote work locations on the vacancy.".into());
     }
     if id.is_none() && item.salary_min.is_some() {
         return Err(
@@ -212,22 +220,45 @@ fn write_card_fields(
     Ok(())
 }
 
-pub(super) fn save_vacancy_details(
-    conn: &Connection,
-    id: i64,
-    details: &VacancyDetails,
-    requirements: Option<&Requirements>,
-) -> Result<()> {
-    let mut conditions = decode(
+fn vacancy_conditions(conn: &Connection, id: i64) -> Result<Conditions> {
+    decode(
         conn.query_row(
             "SELECT conditions FROM fit_vacancy WHERE vacancy_id=?1",
             [id],
             |row| row.get(0),
         )
         .optional()?,
-    )?;
+    )
+}
+
+pub(super) fn fill_vacancy_location(
+    conn: &Connection,
+    id: i64,
+    details: &VacancyDetails,
+) -> Result<()> {
+    let mut conditions = vacancy_conditions(conn, id)?;
+    if conditions.location.is_empty() {
+        conditions.location = details.location.trim().to_owned();
+    }
+    if conditions.work_format.is_empty() {
+        conditions.work_format = details.work_format.trim().to_owned();
+    }
+    if conditions.remote_scope.is_none() {
+        conditions.remote_scope.clone_from(&details.remote_scope);
+    }
+    save(conn, Some(id), &conditions)
+}
+
+pub(super) fn save_vacancy_details(
+    conn: &Connection,
+    id: i64,
+    details: &VacancyDetails,
+    requirements: Option<&Requirements>,
+) -> Result<()> {
+    let mut conditions = vacancy_conditions(conn, id)?;
     conditions.location = details.location.trim().to_owned();
     conditions.work_format = details.work_format.trim().to_owned();
+    conditions.remote_scope.clone_from(&details.remote_scope);
     conditions.salary_min = details.salary_min;
     conditions.salary = details.salary;
     conditions.currency = details.currency.trim().to_ascii_uppercase();
@@ -343,6 +374,7 @@ mod tests {
         let job = Conditions {
             months: Some(24),
             work_format: "remote".into(),
+            remote_scope: Some(RemoteScope::Worldwide),
             ..Default::default()
         };
         save(&db, Some(id), &job).unwrap();

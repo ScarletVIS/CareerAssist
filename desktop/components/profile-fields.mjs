@@ -48,10 +48,10 @@ function el(tag, text, cls) {
   return node;
 }
 
-export function profileFields(form, profile, fit, lang) {
+export function profileFields(personalColumn, preferenceColumn, profile, fit, lang) {
   const t = words[lang] ?? words.ru;
   const details = profile.details ?? {};
-  function group(key, parent = form) {
+  function group(key, parent) {
     const section = el("fieldset", null, "profile-section");
     section.append(el("legend", t[key]));
     parent.append(section);
@@ -96,8 +96,8 @@ export function profileFields(form, profile, fit, lang) {
     parent.append(label);
     return box;
   }
-  function rows(key, items, createRow) {
-    const section = group(key);
+  function rows(parent, key, items, createRow) {
+    const section = group(key, parent);
     const list = el("div", null, "profile-rows");
     const readers = new Map();
     const add = el("button", t.add);
@@ -126,7 +126,7 @@ export function profileFields(form, profile, fit, lang) {
     return () => [...readers.values()].map(read => read());
   }
 
-  const identity = group("identity");
+  const identity = group("identity", personalColumn);
   const names = grid(identity);
   const name = input(names, "name", profile.name);
   const family = input(names, "familyName", details.familyName);
@@ -141,7 +141,7 @@ export function profileFields(form, profile, fit, lang) {
   const months = quantity(personal, "months", fit.months == null ? null : fit.months % 12, 11);
   const writing = select(identity, "writingForm", details.writingForm, ["masculine", "feminine", "neutral"]);
 
-  const search = group("search");
+  const search = group("search", preferenceColumn);
   const preferences = grid(search);
   const work = input(preferences, "workFormat", profile.workFormat, {placeholder: [t.remote, t.hybrid, t.office].join(", ")});
   const seniority = select(preferences, "seniority", fit.seniority, grades);
@@ -153,7 +153,7 @@ export function profileFields(form, profile, fit, lang) {
   const types = employmentTypes.map(key => [key, check(choices, key, details.employment?.includes(key))]);
   const relocation = check(search, "relocation", fit.relocation);
 
-  const pay = group("pay");
+  const pay = group("pay", preferenceColumn);
   const amounts = grid(pay);
   const minimum = quantity(amounts, "salary", fit.salary);
   const desired = quantity(amounts, "desiredSalary", details.desiredSalary);
@@ -161,30 +161,30 @@ export function profileFields(form, profile, fit, lang) {
   const period = select(amounts, "period", fit.period, ["hour", "month", "year"]);
   const net = check(pay, "salaryNet", fit.salaryNet);
 
-  const positions = rows("positions", details.positions, (row, item) => {
+  const positions = rows(preferenceColumn, "positions", details.positions, (row, item) => {
     const title = input(row, "title", item.title, {required: true});
     const level = select(row, "level", item.level, grades);
     return () => ({title: title.value.trim(), level: level.value});
   });
-  const contacts = rows("contacts", details.contacts, (row, item) => {
+  const contacts = rows(personalColumn, "contacts", details.contacts, (row, item) => {
     const kind = select(row, "kind", item.kind ?? "email", ["telegram", "linkedin", "github", "email", "phone", "website", "other"], false);
     const value = input(row, "value", item.value, {required: true});
     const primary = check(row, "primary", item.primary);
     primary.name = "primaryContact";
     primary.onchange = () => {
       if (primary.checked) {
-        for (const box of form.querySelectorAll('input[name="primaryContact"]')) box.checked = box === primary;
+        for (const box of personalColumn.querySelectorAll('input[name="primaryContact"]')) box.checked = box === primary;
       }
     };
     return () => ({kind: kind.value, value: value.value.trim(), primary: primary.checked});
   });
-  const languages = rows("languages", fit.languages, (row, item) => {
+  const languages = rows(preferenceColumn, "languages", fit.languages, (row, item) => {
     const code = input(row, "code", item.code, {required: true, pattern: "[A-Za-z]{2}", placeholder: "en"});
     const level = select(row, "level", item.level, ["a1", "a2", "b1", "b2", "c1", "c2", "native"]);
     const certificate = input(row, "certificate", item.certificate, {placeholder: "IELTS 7.0"});
     return () => ({code: code.value.trim().toLowerCase(), level: level.value, certificate: certificate.value.trim()});
   });
-  const education = rows("education", details.education, (row, item) => {
+  const education = rows(personalColumn, "education", details.education, (row, item) => {
     const school = input(row, "institution", item.institution, {required: true});
     const degree = input(row, "degree", item.degree);
     const specialty = input(row, "specialty", item.specialty);

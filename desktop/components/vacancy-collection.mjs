@@ -1,5 +1,5 @@
 import {text} from "../i18n.mjs";
-import {formatWorkArrangement} from "./fit.mjs";
+import {formatWorkArrangement, formatWorkLocation, workLocationStatuses} from "./fit.mjs";
 import {vacancyCards, vacancyList, vacancySkillKey, vacancySource} from "./vacancy-cards.mjs";
 
 function node(tag, copy, className) {
@@ -30,9 +30,7 @@ export function createVacancyAddMenu({lang, add, paste, importFile, openCatalog}
   options.hidden = true;
   options.setAttribute("role", "group");
   options.setAttribute("aria-label", t("addJob"));
-  const trigger = button("+", toggle, "vacancy-add-trigger primary");
-  trigger.title = t("addJob");
-  trigger.setAttribute("aria-label", t("addJob"));
+  const trigger = button(t("addJob"), toggle, "vacancy-add-trigger primary");
   trigger.setAttribute("aria-controls", options.id);
   trigger.setAttribute("aria-expanded", "false");
   let listeners;
@@ -105,6 +103,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   const selects = [
     ["source", t("vacancySource"), tr("Все источники", "All sources")],
     ["format", tr("Формат работы", "Work format"), tr("Любой формат", "Any format")],
+    ["workLocation", t("vacancyWorkLocation"), tr("Все варианты", "All locations")],
     ["skill", tr("Навык", "Skill"), tr("Любой навык", "Any skill")],
   ].map(([key, label, defaultLabel]) => {
     const input = node("select");
@@ -131,7 +130,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   const check = node("span", "✓");
   check.setAttribute("aria-hidden", "true");
   legend.append(check, node("span", tr("Есть в профиле или опыте", "In profile or experience")));
-  const switcher = node("div", null, "vacancy-view-switch");
+  const switcher = node("div", null, "view-switch vacancy-view-switch");
   switcher.setAttribute("role", "group");
   switcher.setAttribute("aria-label", tr("Вид вакансий", "Vacancy view"));
   const modes = [
@@ -174,6 +173,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     const filtered = vacancies.filter(row =>
       (!filters.source || row.source.key === filters.source) &&
       (!filters.format || row.format === filters.format) &&
+      (!filters.workLocation || row.item.workLocation === filters.workLocation) &&
       (!filters.skill || row.skills.has(filters.skill)) &&
       query.every(term => row.searchable.includes(term)));
     const total = vacancies.length;
@@ -209,11 +209,13 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       if (format) formats.set(format, formatWorkArrangement(format, lang));
       for (const name of item.skills) skills.set(vacancySkillKey(name), name);
     }
-    const choices = {source: sources, format: formats, skill: skills};
+    const workLocations = new Map(workLocationStatuses.map(key => [key, formatWorkLocation(key, lang)]));
+    const choices = {source: sources, format: formats, workLocation: workLocations, skill: skills};
     for (const {key, defaultLabel, input} of selects) {
       const list = choices[key];
       if (vacancies.length && !list.has(filters[key])) filters[key] = "";
-      const options = [...list].sort(([, left], [, right]) => collator.compare(left, right));
+      const options = [...list];
+      if (key !== "workLocation") options.sort(([, left], [, right]) => collator.compare(left, right));
       input.replaceChildren(new Option(defaultLabel, ""), ...options.map(([value, label]) => new Option(label, value)));
       input.value = filters[key];
     }

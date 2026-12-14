@@ -10,7 +10,7 @@ class Control extends EventTarget {
 }
 
 function setup(respond, values = new Map()) {
-  const nodes = new Map(), calls = [];
+  const nodes = new Map(), calls = [], notifications = [];
   function byId(id) {
     if (!nodes.has(id)) nodes.set(id, new Control());
     return nodes.get(id);
@@ -18,8 +18,9 @@ function setup(respond, values = new Map()) {
   let lang = "en";
   const api = bindUpdateDialog({byId, language: () => lang, t: key => text(lang, key),
     storage: {getItem: key => values.get(key), setItem: (key, value) => values.set(key, value)},
+    onAvailable: update => notifications.push(update),
     invoke: async (command, args) => { calls.push([command, args]); return respond(command, args); }});
-  return {byId, calls, click: id => byId(id).onclick(), background: api.checkInBackground,
+  return {byId, calls, notifications, click: id => byId(id).onclick(), background: api.checkInBackground,
     language: value => {lang = value; api.render();}};
 }
 
@@ -39,15 +40,20 @@ test("a background check announces a new release without opening a dialog or rep
   assert.ok(!ui.byId("update-dialog").open);
   assert.equal(ui.byId("update-notification").hidden, false);
   assert.match(ui.byId("update-announcement").textContent, /0\.7\.0/);
+  assert.equal(ui.notifications[0].version, version);
+  await ui.background();
+  assert.equal(ui.notifications.length, 1);
   editor.close();
-  ui.click("view-update");
+  assert.equal(ui.notifications[0].open(), true);
   assert.equal(ui.byId("update-notes").textContent, "First line\n<b>Literal release notes</b>");
   ui.click("defer-update");
   assert.equal(ui.byId("update-notification").hidden, true);
+  assert.equal(ui.notifications[0].open(), false);
 
   const nextLaunch = setup(() => available(version), stored);
   await nextLaunch.background();
   assert.equal(nextLaunch.byId("update-notification").hidden, true);
+  assert.equal(nextLaunch.notifications.length, 0);
   await nextLaunch.click("check-updates");
   assert.match(nextLaunch.byId("update-status").textContent, /0\.7\.0/);
   assert.equal(nextLaunch.byId("prepare-update").hidden, false);
@@ -56,6 +62,8 @@ test("a background check announces a new release without opening a dialog or rep
   await nextLaunch.background();
   assert.equal(nextLaunch.byId("update-notification").hidden, false);
   assert.match(nextLaunch.byId("update-announcement").textContent, /0\.7\.1/);
+  assert.deepEqual(nextLaunch.notifications.map(update => update.version), ["0.7.1"]);
+  assert.equal(nextLaunch.click("view-update"), true);
 });
 
 test("opening a pending check reuses it and current and unconfigured states are explicit", async () => {
@@ -73,6 +81,7 @@ test("opening a pending check reuses it and current and unconfigured states are 
   finish({currentVersion: "0.6.0", configured: true, update: null});
   await second;
   assert.match(ui.byId("update-status").textContent, /latest version/);
+  assert.equal(ui.notifications.length, 0);
   assert.equal(ui.byId("prepare-update").hidden, true);
 });
 
@@ -114,6 +123,7 @@ test("network and installation errors allow a fresh check without installing on 
   await ui.background();
   assert.ok(!ui.byId("update-dialog").open);
   assert.equal(ui.byId("update-notification").hidden, true);
+  assert.equal(ui.notifications.length, 0);
   await ui.click("check-updates");
   assert.equal(ui.byId("update-error").textContent, "Network unavailable");
   ui.language("ru");
@@ -127,4 +137,17 @@ test("network and installation errors allow a fresh check without installing on 
   await ui.click("retry-update");
   assert.equal(ui.byId("prepare-update").hidden, false);
   assert.equal(ui.calls.filter(([name]) => name === "install_update").length, 1);
+  assert.deepEqual(ui.notifications.map(update => update.version), ["0.7.2"]);
+});
+
+test("an older release notification cannot open the dialog for a different version", async () => {
+  let version = "0.7.0";
+  const ui = setup(() => available(version));
+  await ui.background();
+  version = "0.7.1";
+  await ui.background();
+  assert.equal(ui.notifications[0].open(), false);
+  assert.ok(!ui.byId("update-dialog").open);
+  assert.equal(ui.notifications[1].open(), true);
+  assert.match(ui.byId("update-status").textContent, /0\.7\.1/);
 });

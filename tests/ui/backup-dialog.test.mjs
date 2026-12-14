@@ -10,7 +10,7 @@ class Control extends EventTarget {
 }
 
 function setup(respond) {
-  const calls = [], notices = [], nodes = new Map();
+  const calls = [], notices = [], exports = [], nodes = new Map();
   const byId = id => {
     if (!nodes.has(id)) nodes.set(id, new Control());
     return nodes.get(id);
@@ -19,11 +19,12 @@ function setup(respond) {
     byId, t: key => text("en", key),
     invoke: (name, args) => { calls.push([name, args]); return respond(name, args); },
     afterRestore: () => calls.push(["refresh"]),
+    afterExport: () => exports.push(true),
     notice: value => notices.push(value)
   });
   const click = id => byId(id).onclick();
   click("open-backup");
-  return {byId, click, calls, notices};
+  return {byId, click, calls, notices, exports};
 }
 
 const preview = {token: "picked-file", vacancies: 4, cases: 7, experience: 3, skills: 9, applications: 6, documents: 2};
@@ -78,10 +79,18 @@ test("ошибка восстановления оставляет выбор ф
 });
 
 test("отмена системного диалога сохраняет коллекцию и не показывает сообщение об успехе", async () => {
-  const {click, byId, notices} = setup(name => name === "choose_backup" ? null : false);
+  const {click, byId, notices, exports} = setup(name => name === "choose_backup" ? null : false);
   await click("choose-backup");
   await click("export-backup");
   assert.equal(byId("backup-preview").hidden, true);
   assert.equal(byId("backup-dialog").open, true);
   assert.deepEqual(notices, []);
+  assert.deepEqual(exports, []);
+});
+
+test("успешный экспорт сообщает о сохранении копии", async () => {
+  const {click, byId, exports} = setup(name => name === "export_backup");
+  await click("export-backup");
+  assert.equal(byId("backup-dialog").open, false);
+  assert.deepEqual(exports, [true]);
 });

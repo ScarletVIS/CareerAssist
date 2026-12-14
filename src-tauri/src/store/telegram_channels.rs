@@ -76,10 +76,7 @@ fn check_settings(interval_minutes: i64, filter: &str) -> Result<()> {
                 .into(),
         );
     }
-    if filter.chars().count() > 200 || filter.chars().any(char::is_control) {
-        return Err("Введите фильтр длиной до 200 символов в одной строке. / Enter a single-line filter up to 200 characters.".into());
-    }
-    Ok(())
+    super::scheduled_sources::validate_filter(filter)
 }
 
 pub(crate) fn save(

@@ -26,6 +26,10 @@ fn details(s: &Source) -> impl Iterator<Item = (&'static str, &str)> {
     })
 }
 
+fn example_key(kind: &str, id: u64) -> String {
+    format!("{}-{id}", escape(kind))
+}
+
 pub fn html(b: &Brief<'_>) -> String {
     html_localized(b, false)
 }
@@ -77,18 +81,20 @@ pub fn html_localized(b: &Brief<'_>, english: bool) -> String {
         )
         .unwrap();
         for &i in &row.sources {
+            let (kind, source) = b.examples[i];
             write!(
                 out,
-                "<a href=\"#example-{i}\">{}</a>",
-                escape(&b.examples[i].1.title)
+                "<a href=\"#example-{i}\" data-example-key=\"{}\">{}</a>",
+                example_key(kind, source.id),
+                escape(&source.title)
             )
             .unwrap();
         }
         out.push_str("</div></li>");
     }
     out.push_str(ui(
-        "</ul><h2>Что рассказать на интервью</h2>",
-        "</ul><h2>Examples for your interview</h2>",
+        "</ul><section id=\"interview-examples\"><h2>Что рассказать на интервью</h2>",
+        "</ul><section id=\"interview-examples\"><h2>Examples for your interview</h2>",
     ));
     let relevant = b.relevant();
     if relevant.is_empty() {
@@ -99,6 +105,7 @@ pub fn html_localized(b: &Brief<'_>, english: bool) -> String {
     }
     for i in relevant {
         let (kind, s) = b.examples[i];
+        let key = example_key(kind, s.id);
         let kind = if english {
             match kind {
                 "Кейс" => "Case",
@@ -110,7 +117,7 @@ pub fn html_localized(b: &Brief<'_>, english: bool) -> String {
         };
         write!(
             out,
-            "<article id=\"example-{i}\"><small>{kind} · #{}</small><h3>{}</h3>",
+            "<article id=\"example-{i}\" data-example-key=\"{key}\"><small>{kind} · #{}</small><h3>{}</h3>",
             s.id,
             escape(&s.title)
         )
@@ -130,7 +137,7 @@ pub fn html_localized(b: &Brief<'_>, english: bool) -> String {
         }
         out.push_str("</article>");
     }
-    out.push_str("</main></body></html>\n");
+    out.push_str("</section></main></body></html>\n");
     out
 }
 

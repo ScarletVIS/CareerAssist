@@ -1,6 +1,6 @@
 use crate::{
     Db,
-    boards::Listing,
+    boards::{self, Listing},
     headhunter, job_boards,
     linkedin_searches::now,
     scheduled_sources::Cancellation,
@@ -42,17 +42,28 @@ impl Drop for Running<'_> {
     }
 }
 
-fn board_provider(provider: Provider) -> Option<job_boards::Provider> {
-    match provider {
-        Provider::Hh => None,
-        Provider::Geekjob => Some(job_boards::Provider::Geekjob),
-        Provider::Getmatch => Some(job_boards::Provider::Getmatch),
+enum Source {
+    Hh,
+    Catalog(job_boards::Provider),
+    Company(boards::Provider),
+}
+
+impl From<Provider> for Source {
+    fn from(provider: Provider) -> Self {
+        match provider {
+            Provider::Hh => Self::Hh,
+            Provider::Geekjob => Self::Catalog(job_boards::Provider::Geekjob),
+            Provider::Getmatch => Self::Catalog(job_boards::Provider::Getmatch),
+            Provider::Greenhouse => Self::Company(boards::Provider::Greenhouse),
+            Provider::Lever => Self::Company(boards::Provider::Lever),
+            Provider::Ashby => Self::Company(boards::Provider::Ashby),
+        }
     }
 }
 
 async fn collect(app: &AppHandle, claim: &Claim) -> Result<(Vec<Listing>, Option<String>), String> {
-    match board_provider(claim.provider) {
-        Some(provider) => {
+    match Source::from(claim.provider) {
+        Source::Catalog(provider) => {
             let found = job_boards::scheduled_board_vacancies(
                 app,
                 provider,
@@ -63,8 +74,12 @@ async fn collect(app: &AppHandle, claim: &Claim) -> Result<(Vec<Listing>, Option
             .await?;
             Ok((found.rows, found.message))
         }
-        None => {
+        Source::Hh => {
             let rows = headhunter::scheduled_vacancies(app, &claim.input, claim.limit).await?;
+            Ok((rows, None))
+        }
+        Source::Company(provider) => {
+            let rows = boards::scheduled_vacancies(app, provider, claim).await?;
             Ok((rows, None))
         }
     }
@@ -131,9 +146,10 @@ pub(crate) async fn run(
 }
 
 pub(crate) fn validate(provider: Provider, input: &str, limit: u32) -> Result<(), String> {
-    match board_provider(provider) {
-        Some(board) => job_boards::validate_search(board, input, limit),
-        None => headhunter::validate_scheduled_search(input, limit),
+    match Source::from(provider) {
+        Source::Catalog(board) => job_boards::validate_search(board, input, limit),
+        Source::Hh => headhunter::validate_scheduled_search(input, limit),
+        Source::Company(board) => boards::validate_search(board, input, limit),
     }
 }
 

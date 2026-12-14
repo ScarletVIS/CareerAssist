@@ -26,7 +26,7 @@ const row = {id:17, title:"Database engineer", company:"Example", skills:["SQL"]
 async function screen(respond, chat = false) {
   const content = new Element("div"), toolbar = new Element("div");
   let current = true;
-  const calls = [], imported = [];
+  const calls = [], imported = [], replies = [], batchResults = [];
   const ctx = {lang:"en", content, toolbar, isCurrent:() => current, back() {},
     async invoke(command, args) {
       calls.push([command, args]);
@@ -35,6 +35,7 @@ async function screen(respond, chat = false) {
       return respond(command, args);
     },
     afterImport: result => imported.push(result), afterBatchImport: () => imported.push("batch"),
+    onBatchComplete: result => batchResults.push(result), onReply: result => replies.push(result),
   };
   if (chat) await renderChat({...ctx,id:17,library:{vacancies:[row]}});
   else await renderCatalog(ctx);
@@ -53,7 +54,7 @@ async function screen(respond, chat = false) {
     input("Code from your email").value = "123456";
     await submit();
   }
-  return {input,click,submit,login,calls,imported,content,find,leave:() => { current = false; }};
+  return {input,click,submit,login,calls,imported,replies,batchResults,content,find,leave:() => { current = false; }};
 }
 
 test("opening a catalog is local; import previews details and commits manually entered skills once", async () => {
@@ -99,6 +100,24 @@ test("bulk import previews every page, skips missing skills and reports existing
   assert.deepEqual(ui.calls.filter(([cmd]) => cmd === "catalog_import").map(([,args]) => args.remoteId), [17,91]);
   assert.ok(ui.find(node => node.textContent === "Already in collection · 1"));
   assert.deepEqual(ui.imported, ["batch"]);
+  assert.deepEqual(ui.batchResults, [{added:1, existing:1, failed:0, remaining:0}]);
+});
+
+test("bulk import reports completed records when leaving the catalog before the batch ends", async () => {
+  let finish;
+  const ui = await screen(command => {
+    if (command === "catalog_list") return {page:1, lastPage:1, items:[row,{...row,id:90}]};
+    if (command === "catalog_import") return new Promise(done => { finish = done; });
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Import from all pages");
+  const pending = ui.click("Confirm import");
+  ui.leave();
+  finish({id:17, existing:false});
+  await pending;
+  assert.deepEqual(ui.batchResults, [{added:1, existing:0, failed:0, remaining:1}]);
+  assert.equal(ui.calls.filter(([command]) => command === "catalog_import").length, 1);
 });
 
 test("stale details cannot reopen a closed catalog", async () => {
@@ -128,6 +147,7 @@ test("chat sends only on request, keeps text during a failed turn and confirms c
   ui.input("Model name").value = "local-test";
   await ui.click("Send to local model");
   assert.equal(ui.input("Message").value, "Question");
+  assert.deepEqual(ui.replies, [{id:17, title:row.title, company:row.company, failed:true, error:"Offline"}]);
   fail = false;
   await ui.click("Send to local model");
   assert.deepEqual(ui.calls.at(-1), ["chat_send",{question:{id:17,text:"Question",language:"en",provider:"ollama",model:"local-test",apiKey:null}}]);
@@ -139,6 +159,24 @@ test("chat sends only on request, keeps text during a failed turn and confirms c
   await ui.click("Delete history");
   assert.deepEqual(ui.calls.at(-1), ["chat_clear",{id:17}]);
   assert.equal(tree(ui.content).some(el => el.textContent === "Example answer"), false);
+});
+
+test("vacancy chat reports a saved reply after leaving without exposing its content", async () => {
+  let finish;
+  const ui = await screen(command => {
+    if (command === "chat_history" || command === "vacancy_sources") return [];
+    if (command === "chat_send") return new Promise(done => { finish = done; });
+    throw Error(command);
+  }, true);
+  ui.input("Message").value = "A private question";
+  ui.input("Model name").value = "local-test";
+  const pending = ui.click("Send to local model");
+  assert.deepEqual(ui.replies, []);
+  ui.leave();
+  finish([{role:"assistant", content:"A private answer"}]);
+  await pending;
+  assert.deepEqual(ui.replies, [{id:17, title:row.title, company:row.company, failed:false}]);
+  assert.ok(!tree(ui.content).some(node => node.textContent === "A private answer"));
 });
 
 test("publishing continues after a definitive rejection and retry skips successful records", async () => {

@@ -4,7 +4,9 @@ import {renderScheduledSources} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
-import {renderInterview} from "./components/interview.mjs";
+import {createDocumentWorkspace} from "./components/document-workspace.mjs";
+import {createInterviewGeneration, renderInterview} from "./components/interview.mjs";
+import {providerError} from "./components/ai-draft.mjs";
 import {renderApplicationSummary} from "./components/application-summary.mjs";
 import {renderExperienceGaps} from "./components/experience-gaps.mjs";
 import {renderVacancyInbox} from "./components/vacancy-inbox.mjs";
@@ -18,10 +20,13 @@ import {openCvImport} from "./components/cv-import.mjs";
 import {createExperienceChat} from "./components/experience-ai.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
 import {bindUpdateDialog} from "./components/updates.mjs";
+import {bindTaskNotifications} from "./components/task-notifications.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
 import {renderExperience} from "./components/experience.mjs";
 import {editCaseDetails} from "./components/case-details.mjs";
 import {openSettings, renderSettings} from "./components/settings.mjs";
+import {renderOnboarding} from "./components/onboarding.mjs";
+import {createOnboardingProgress} from "./components/onboarding-progress.mjs";
 const byId = id => document.getElementById(id);
 async function invoke(command, args) {
   try {
@@ -32,10 +37,12 @@ async function invoke(command, args) {
 }
 let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
 const settings = await openSettings(localStorage, document.documentElement, invoke);
+const onboarding = createOnboardingProgress(localStorage);
+const documentWorkspace = createDocumentWorkspace(localStorage);
 const t = key => text(lang, key);
 const pages = {jobs: "vacancies", "scheduled-search": "scheduled-search", experience: "experience",
   "experience-chat": "experience-chat",
-  profile: "profile", applications: "applications", settings: "settings"};
+  profile: "profile", applications: "applications", settings: "settings", onboarding: "onboarding"};
 const editor = byId("editor");
 const form = byId("form");
 const vacancyFields = byId("vacancy-fields");
@@ -43,12 +50,14 @@ const leaveInterview = byId("leave-interview-dialog");
 let library = {vacancies: [], cases: [], skills: []};
 let libraryRequest = 0;
 const vacancyFilters = {query: "", source: "", format: "", workLocation: "", skill: ""};
+const vacancyCollectionView = {start: 0};
 const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
 const gapSelection = {ids: null};
 const applicationView = {id: null};
 let reloadVacancyCollection;
 let closeVacancyAddMenu;
 let closeScheduledSources;
+let documentsView;
 let experienceChat;
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
 const vacancyViews = ["vacancy", "report", "documents", "chat", "interview"];
@@ -56,6 +65,55 @@ let vacancyOrigin = "vacancies", inboxLetter = false;
 let interviewDraftPending = false;
 let screeningWritePending = false, callRecordingPending = false;
 let editKind, editId, readDetails, saving = false;
+const taskNotifications = bindTaskNotifications({
+  trigger: byId("task-notifications"), dialog: byId("task-notifications-dialog"), getLanguage: () => lang,
+});
+let collectionRevision = 0;
+
+function collectionNotifier() {
+  const revision = collectionRevision;
+  return notification => {
+    if (revision === collectionRevision) taskNotifications.push(notification);
+  };
+}
+
+function openTaskPage(target, id = null) {
+  if (page !== target || activeId !== id) navigate(target, id);
+}
+
+function focusTaskSection(id) {
+  const heading = byId(id);
+  heading?.focus({preventScroll: true});
+  heading?.scrollIntoView({block: "start"});
+}
+
+function importDetails({added, existing, failed, remaining, profileUpdated}) {
+  return [
+    [`Добавлено — ${added}`, existing && `Уже есть — ${existing}`, failed && `Ошибок — ${failed}`,
+      remaining && `Не обработано — ${remaining}`, profileUpdated && "Профиль дополнен"],
+    [`Added — ${added}`, existing && `Already present — ${existing}`, failed && `Failed — ${failed}`,
+      remaining && `Unprocessed — ${remaining}`, profileUpdated && "Profile updated"],
+  ].map(parts => parts.filter(Boolean).join(" · "));
+}
+
+const interviewGeneration = createInterviewGeneration({
+  invoke,
+  makeChannel: () => new window.__TAURI__.core.Channel(),
+  onComplete({id, failed, vacancyTitle, company}) {
+    taskNotifications.push({
+      title: failed ? ["Не удалось подобрать вопросы", "Could not prepare interview questions"]
+        : ["Вопросы для собеседования готовы", "Interview questions ready"],
+      detail: [vacancyTitle, company].filter(Boolean).join(" · "),
+      open() {
+        if (page === "interview" && activeId === id) {
+          byId("interview-jump-to-preparation")?.click();
+          return;
+        }
+        navigate("interview", id);
+      },
+    });
+  },
+});
 const picker = createSkillPicker({
   input: byId("skill"),
   addButton: byId("add-skill"),
@@ -125,7 +183,7 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
-function navigate(next, id = null, versionId = null) {
+function navigate(next, id = null, {versionId = null, exampleKey = null, restoreVacancyFocus = true} = {}) {
   if (callRecordingPending) {
     notice(t("finishScreeningRecording"));
     return;
@@ -140,7 +198,7 @@ function navigate(next, id = null, versionId = null) {
       byId("discard-interview").onclick = () => {
         interviewDraftPending = false;
         leaveInterview.close();
-        navigate(next, id, versionId);
+        navigate(next, id, {versionId, exampleKey});
       };
       leaveInterview.showModal();
     }
@@ -149,9 +207,11 @@ function navigate(next, id = null, versionId = null) {
   const inVacancy = id != null && vacancyViews.includes(next);
   const wasInVacancy = activeId != null && vacancyViews.includes(page);
   const viewChanged = next !== page || id !== activeId || versionId !== activeVersion;
-  const returnFocusId = next === "vacancies" && wasInVacancy ? activeId : null;
+  const returnFocusId = restoreVacancyFocus && next === "vacancies" && wasInVacancy ? activeId : null;
+  const returnFocusKey = next === "scheduled-search" && page === "linkedin-inbox" && activeId != null
+    ? `linkedin-${activeId}` : undefined;
   if (inVacancy && !wasInVacancy) {
-    vacancyOrigin = ["applications", "vacancy-inbox"].includes(page) ? page : "vacancies";
+    vacancyOrigin = ["applications", "vacancy-inbox", "onboarding"].includes(page) ? page : "vacancies";
   }
   if (next !== "documents" || page !== "documents") {
     inboxLetter = next === "documents" && page === "vacancy-inbox";
@@ -164,6 +224,8 @@ function navigate(next, id = null, versionId = null) {
   closeVacancyAddMenu = undefined;
   closeScheduledSources?.();
   closeScheduledSources = undefined;
+  documentsView?.abort();
+  documentsView = undefined;
   stopApplicationAgenda();
   const current = ++generation;
   message("error", "");
@@ -189,6 +251,8 @@ function navigate(next, id = null, versionId = null) {
   let owner = page;
   if (inVacancy) owner = vacancyOrigin;
   if (["catalog", "intake", "vacancy-inbox", "experience-gaps"].includes(page)) owner = "vacancies";
+  const onboardingIntake = page === "intake" && id === "onboarding";
+  if (page === "onboarding-sample" || onboardingIntake) owner = "onboarding";
   if (page === "application-summary") owner = "applications";
   if (page === "saved-feeds" || page === "linkedin-inbox") owner = "scheduled-search";
   if (page === "documents" && id == null) owner = "profile";
@@ -214,6 +278,7 @@ function navigate(next, id = null, versionId = null) {
   };
   const backLabelFor = origin => t({
     vacancy: "backToVacancy", applications: "backToApplications", "vacancy-inbox": "backToVacancyInbox",
+    onboarding: "backToOnboarding",
   }[origin] ?? "backToJobs");
   if (inVacancy) {
     context.back = originBack;
@@ -221,9 +286,12 @@ function navigate(next, id = null, versionId = null) {
   }
   renderSectionNavigation(next, inVacancy ? id : null);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
+  const notifyCollection = collectionNotifier();
   const openCv = () => openCvImport({
     lang, invoke, notice, aiPreferences: () => settings.aiPreferences,
-    async afterImport() {
+    async afterImport(result) {
+      notifyCollection({title: ["Импорт резюме завершён", "Résumé import complete"], detail: importDetails(result),
+        open: () => openTaskPage(result.profileUpdated && !result.added ? "profile" : "experience")});
       try {
         await refresh();
         if (isCurrent()) navigate(next, id);
@@ -231,8 +299,40 @@ function navigate(next, id = null, versionId = null) {
     },
   });
   const openAiExperience = () => navigate("experience-chat");
-  if (page === "intake") {
-    renderIntake({...context, refresh, view: "manual"});
+  if (page === "onboarding") {
+    withLibrary(view => {
+      const [vacancy] = view.library.vacancies;
+      const reportVacancy = view.library.vacancies.find(item => item.skills.length);
+      const hasCase = view.library.cases.length > 0;
+      const heading = renderOnboarding({...view, hasCase, hasVacancy: Boolean(vacancy),
+        reportViewed: hasCase && Boolean(reportVacancy) && onboarding.reportViewed,
+        onDemo: () => navigate("onboarding-sample"),
+        onAddCase: () => edit("cases"),
+        onAddVacancy: () => edit("vacancies"),
+        onPasteVacancy: () => navigate("intake", "onboarding"),
+        onAddVacancySkills: vacancy && !reportVacancy ? () => edit("vacancies", vacancy) : undefined,
+        onReport: reportVacancy ? () => navigate("report", reportVacancy.id) : undefined,
+        onDismiss: () => {
+          onboarding.dismiss();
+          navigate("vacancies");
+          const title = byId("toolbar").querySelector("h1");
+          title.tabIndex = -1;
+          title.focus({preventScroll: true});
+        },
+      });
+      heading.focus({preventScroll: true});
+    }).catch(showError);
+  } else if (page === "onboarding-sample") {
+    showOnboardingSample(context).catch(showError);
+  } else if (page === "intake") {
+    const guideOptions = onboardingIntake ? {back: () => navigate("onboarding"),
+      backLabel: t("backToOnboarding"), enableAnalysisByDefault: false} : {};
+    renderIntake({...context, ...guideOptions, refresh: refreshImportedVacancies, view: "manual"});
+    if (onboardingIntake) {
+      const title = context.toolbar.querySelector("h1");
+      title.tabIndex = -1;
+      title.focus({preventScroll: true});
+    }
   } else if (page === "vacancy-inbox") {
     renderVacancyInbox({...context, back: null,
       openVacancy: vacancyId => navigate("vacancy", vacancyId),
@@ -266,32 +366,86 @@ function navigate(next, id = null, versionId = null) {
     renderApplicationSummary({...context, back: null, openApplication})
       .catch(showError);
   } else if (page === "scheduled-search") {
-    closeScheduledSources = renderScheduledSources({...context, settings, onImported: refreshScheduledVacancies,
+    closeScheduledSources = renderScheduledSources({...context, settings, returnFocusKey, onImported: refreshScheduledVacancies,
       onAnalysisChanged: syncScheduledSources,
+      onScanComplete({source, found, imported, linkedinReady, error}) {
+        const title = error ? ["Ошибка проверки источника", "Source check reported an error"]
+          : ["Проверка источника завершена", "Source check complete"];
+        const name = source.name || source.query;
+        const detail = [
+          [name, found != null && `Найдено — ${found}`, imported != null && `Добавлено — ${imported}`,
+            linkedinReady && `На проверку — ${linkedinReady}`, error && providerError(error, "ru")],
+          [name, found != null && `Found — ${found}`, imported != null && `Added — ${imported}`,
+            linkedinReady && `Ready for review — ${linkedinReady}`, error && providerError(error, "en")],
+        ].map(parts => parts.filter(Boolean).join(" · "));
+        notifyCollection({title, detail, open: () => !error && linkedinReady
+          ? openTaskPage("linkedin-inbox", source.id) : openTaskPage("scheduled-search")});
+      },
       openSettings: () => navigate("settings"), openFeeds: () => navigate("saved-feeds"),
       openLinkedInInbox: id => navigate("linkedin-inbox", id)});
   } else if (page === "linkedin-inbox") {
     renderLinkedInInbox({...context, refresh, back: () => navigate("scheduled-search")}, id);
   } else if (page === "saved-feeds") {
-    renderIntake({...context, refresh, view: "feeds", back: () => navigate("scheduled-search")});
+    renderIntake({...context, refresh: refreshImportedVacancies, view: "feeds", back: () => navigate("scheduled-search")});
   } else if (page === "catalog") {
-    renderCatalog({...context, afterBatchImport: refresh, afterImport: async result => {
-      await refresh();
-      if (isCurrent()) { navigate("vacancy",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
-    }}).catch(showError);
+    renderCatalog({...context, async afterBatchImport() {
+      await refreshImportedVacancies();
+      if (page === "vacancies") await reloadVacancyCollection?.();
+    },
+      onBatchComplete(result) {
+        notifyCollection({title: result.remaining ? ["Импорт из каталога прерван", "Catalog import interrupted"]
+          : ["Импорт из каталога завершён", "Catalog import complete"], detail: importDetails(result),
+          open: () => openTaskPage("vacancies")});
+      },
+      async afterImport(result) {
+        await refresh();
+        if (isCurrent()) { navigate("vacancy",result.id); notice(t(result.existing ? "existingJob" : "imported")); }
+      },
+    }).catch(showError);
   } else if (page === "experience-chat") {
     experienceChat ??= createExperienceChat({
       invoke, getAiPreferences: () => settings.aiPreferences, afterSave: refresh,
       openExperience: tab => navigate("experience", tab), openSettings: () => navigate("settings"),
+      onReply({id, failed, hasDraft, error}) {
+        notifyCollection({title: failed ? ["Не удалось получить ответ в чате об опыте", "Experience chat could not get a reply"]
+          : hasDraft ? ["В чате об опыте готов черновик", "Draft ready in experience chat"]
+            : ["Новый ответ в чате об опыте", "New reply in experience chat"],
+        detail: error,
+        open() {
+          if (page === "experience-chat" && id != null) {
+            if (!experienceChat.openChat(id)) notice(t("waitExperienceChat"));
+          } else if (id == null) openTaskPage("experience-chat");
+          else navigate("experience-chat", id);
+        }});
+      },
     });
     content.append(experienceChat.element);
-    experienceChat.activate(lang);
+    const chat = experienceChat;
+    Promise.resolve(chat.activate(lang)).then(() => {
+      if (id != null && isCurrent() && !chat.openChat(id)) notice(t("waitExperienceChat"));
+    }).catch(showError);
   } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage,
-    focusTranscription: id === "transcription"});
+    focusTranscription: id === "transcription",
+    onWhisperInstallComplete(succeeded) {
+      taskNotifications.push({title: succeeded ? ["Whisper установлен", "Whisper installed"]
+        : ["Не удалось установить Whisper", "Could not install Whisper"], collection: false,
+      open() {
+        if (page === "settings") focusTaskSection("settings-whisper-title");
+        else navigate("settings", "transcription");
+      }});
+    },
+  });
   else if (page === "vacancy") showVacancy(context, id).catch(showError);
-  else if (page === "chat") renderChat({...context, id}).catch(showError);
+  else if (page === "chat") renderChat({...context, id,
+    onReply({failed, title, company, error}) {
+      notifyCollection({title: failed ? ["Не удалось получить ответ по вакансии", "Vacancy chat could not get a reply"]
+        : ["Новый ответ в чате по вакансии", "New reply in vacancy chat"],
+      detail: [title, company, error].filter(Boolean).join(" · "), open: () => openTaskPage("chat", id)});
+    },
+  }).catch(showError);
   else if (page === "interview") {
-    renderInterview({...context, id,
+    renderInterview({...context, id, exampleKey, interviewGeneration,
+      loadExamples: async () => (await loadReport(id, lang)).getElementById("interview-examples"),
       getAiPreferences: () => settings.aiPreferences,
       openSettings: () => navigate("settings"),
       openTranscriptionSettings: () => navigate("settings", "transcription"),
@@ -308,18 +462,30 @@ function navigate(next, id = null, versionId = null) {
         byId("check-updates").disabled = pending;
         byId("view-update").disabled = pending;
       },
+      onScreeningTaskComplete({kind, succeeded, vacancyTitle, company}) {
+        const title = kind === "analysis" ? (succeeded ? ["Анализ HR-скрининга готов", "HR screening analysis ready"]
+          : ["Не удалось проанализировать HR-скрининг", "Could not analyze the HR screening"])
+          : (succeeded ? ["Расшифровка записи готова", "Recording transcription ready"]
+            : ["Не удалось расшифровать запись", "Could not transcribe the recording"]);
+        notifyCollection({title, detail: [vacancyTitle, company].filter(Boolean).join(" · "), open() {
+          if (page === "interview" && activeId === id) focusTaskSection("interview-screening-title");
+          else navigate("interview", id);
+        }});
+      },
       onSaved: refreshReminders,
       openApplication: () => openApplication(id),
     }).catch(showError);
   }
-  else if (page === "report") showReport(context, id, current);
+  else if (page === "report") showReport(context, id).catch(showError);
   else if (page === "documents") {
+    documentsView = new AbortController();
     renderDocuments(id, {...context, openVersionId: versionId, createKind: inboxLetter ? "letter" : null,
+      workspace: documentWorkspace, signal: documentsView.signal, notice,
       back: id == null ? () => navigate("profile") : originBack})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
     withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, onTrackerChange: refreshReminders,
-      openVacancy: id => navigate("vacancy", id), openDocuments: (id, version) => navigate("documents", id, version),
+      openVacancy: id => navigate("vacancy", id), openDocuments: (id, versionId) => navigate("documents", id, {versionId}),
       openInterview: id => navigate("interview", id),
       loadReplies: () => invoke("application_replies"),
       setReply: (id, replied) => invoke("set_application_reply", {id, replied})}))
@@ -343,10 +509,15 @@ function navigate(next, id = null, versionId = null) {
   } else showCollection({...context, returnFocusId}).catch(showError);
 }
 async function importCollection(kind) {
+  const notifyCollection = collectionNotifier();
   try {
-    await openImport({kind, lang, invoke, notice, afterImport: async () => {
-      await refresh();
-      navigate(page, activeId, activeVersion);
+    await openImport({kind, lang, invoke, notice, afterImport: async result => {
+      const jobs = kind === "vacancy";
+      notifyCollection({title: jobs ? ["Импорт вакансий из файла завершён", "Vacancy file import complete"]
+        : ["Импорт опыта из файла завершён", "Experience file import complete"], detail: importDetails(result),
+      open: () => openTaskPage(jobs ? "vacancies" : "experience")});
+      await (kind === "vacancy" ? refreshImportedVacancies() : refresh());
+      navigate(page, activeId, {versionId: activeVersion});
     }});
   } catch (error) { message("error", String(error)); }
 }
@@ -395,6 +566,7 @@ function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
   closeVacancyAddMenu = menu.close;
   toolbar.append(node("h1", t("vacancies")), menu.element);
   const collection = createVacancyCollection({lang, layout: settings.vacancyLayout, filters: vacancyFilters,
+    viewState: vacancyCollectionView,
     open: id => navigate("vacancy", id), onLayoutChange: layout => settings.setVacancyLayout(layout)});
   content.append(collection.element);
   let request = 0;
@@ -420,13 +592,25 @@ async function refreshScheduledVacancies() {
   await refresh();
   if (page === "vacancies") await reloadVacancyCollection?.();
 }
+async function refreshImportedVacancies() {
+  vacancyCollectionView.start = 0;
+  await refresh();
+  if (page === "onboarding") navigate("onboarding");
+}
 async function syncScheduledSources() {
+  const notifyCollection = collectionNotifier();
   const options = vacancyAnalysisOptions(settings.aiPreferences);
   const language = lang;
   const telegramAnalysisChannels = settings.telegramAnalysisChannels;
   await Promise.all([true, false].map(async linkedinOnly => {
     try {
-      const imported = await invoke("sync_scheduled_sources", {options, language, linkedinOnly, telegramAnalysisChannels});
+      const {imported, linkedinReady} = await invoke("sync_scheduled_sources", {options, language, linkedinOnly, telegramAnalysisChannels});
+      if (imported) notifyCollection({title: ["Автопоиск добавил вакансии", "Scheduled search added vacancies"],
+        detail: [`Добавлено — ${imported}`, `Added — ${imported}`], open: () => navigate("vacancy-inbox")});
+      for (const {id, name, count} of linkedinReady) {
+        notifyCollection({title: ["Новые вакансии LinkedIn на проверку", "New LinkedIn vacancies ready for review"],
+          detail: [`${name} · Новых — ${count}`, `${name} · New — ${count}`], open: () => navigate("linkedin-inbox", id)});
+      }
       if (imported) await refreshScheduledVacancies();
     } catch (error) {
       console.error(error);
@@ -444,6 +628,7 @@ async function showVacancy(context, id) {
   if (!isCurrent()) return;
   if (!item) throw new Error(t("vacancyNotFound"));
   const removal = createVacancyRemoval({item, lang, invoke, onDeleted() {
+    documentWorkspace.remove(id);
     library = {...library, vacancies: library.vacancies.filter(vacancy => vacancy.id !== id)};
     updateCounts();
     refresh().catch(console.error);
@@ -469,41 +654,82 @@ async function showVacancy(context, id) {
   content.append(vacancyDetail(item, sources, lang, analysisPanel), removal.dialog);
   if (!byId("section-navigation").contains(document.activeElement)) heading.querySelector("h1").focus();
 }
-async function showReport({toolbar, back, backLabel}, id, current) {
+async function loadReport(id, lang) {
+  const html = await invoke("report", {id, lang});
+  return new DOMParser().parseFromString(html, "text/html");
+}
+async function showOnboardingSample({content, toolbar, isCurrent, lang}) {
   const heading = node("div");
-  heading.append(node("h1", t("vacancyReport")));
+  const title = node("h1", t("onboardingSample"));
+  title.tabIndex = -1;
+  heading.append(title, node("p", t("onboardingSampleNote"), "page-context"));
+  toolbar.append(button(t("backToOnboarding"), () => navigate("onboarding"), "section-back"), heading);
+  title.focus({preventScroll: true});
+
+  const html = await invoke("onboarding_sample_report", {lang});
+  if (!isCurrent()) return;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const main = doc.querySelector("main");
+  const identity = [main.querySelector("h1"), main.querySelector(".company")];
+  heading.append(node("p", identity.map(el => el.textContent).join(" · "), "page-context"));
+  identity.forEach(el => el.remove());
+
+  const evidence = main.querySelector("#interview-examples");
+  evidence.className = "card report-section onboarding-sample-evidence";
+  const skillSection = node("section", null, "card report-section");
+  content.className = "report onboarding-sample";
+  content.append(main.querySelector(".summary"));
+  skillSection.append(main.querySelector("h2"), main.querySelector(".requirements"));
+  content.append(skillSection, evidence);
+  for (const link of skillSection.querySelectorAll("a[data-example-key]")) {
+    link.onclick = event => {
+      const example = byId(link.hash.slice(1));
+      if (!example || !evidence.contains(example)) return;
+      event.preventDefault();
+      example.tabIndex = -1;
+      example.focus({preventScroll: true});
+      example.scrollIntoView({block: "nearest"});
+    };
+  }
+}
+async function showReport({content, toolbar, back, backLabel, isCurrent, lang}, id) {
+  const heading = node("div");
+  const title = node("h1", t("vacancyReport"));
+  heading.append(title);
   const actions = node("div", null, "actions page-actions");
   actions.append(button(t("addCase"), () => edit("cases")));
   toolbar.append(button(backLabel, back, "section-back"), heading, actions);
-  try {
-    const html = await invoke("report", {id, lang});
-    if (generation !== current) return;
-    const doc = new DOMParser().parseFromString(html, "text/html");
-    const main = doc.querySelector("main");
-    const identity = [main.querySelector("h1"), main.querySelector(".company")].filter(Boolean);
-    heading.append(node("p", identity.map(el => el.textContent).join(" · "), "page-context"));
-    identity.forEach(el => el.remove());
-    const content = byId("content");
-    content.className = "report";
-    const sections = node("div", null, "report-sections");
-    let section;
-    for (const child of Array.from(main.children)) {
-      if (child.tagName === "H2") {
-        section = node("section", null, "card report-section");
-        sections.append(section);
-      }
-      (section ?? content).append(child);
-    }
-    content.append(sections);
-    const sources = await invoke("vacancy_sources",{id});
-    if (generation !== current) return;
-    for (const source of sources.filter(s => s.description || s.url)) {
-      const original=node("details", null, "card report-source");
-      original.append(node("summary",t("vacancyOriginal")),node("p",source.description),node("small",source.url || source.site));
-      content.append(original);
-    }
-    await renderFit({content, invoke, lang, id, isCurrent: () => generation === current});
-  } catch (error) { if (generation === current) message("error", String(error)); }
+  if (vacancyOrigin === "onboarding" && !byId("section-navigation").contains(document.activeElement)) {
+    title.tabIndex = -1;
+    title.focus({preventScroll: true});
+  }
+  const doc = await loadReport(id, lang);
+  if (!isCurrent()) return;
+  const main = doc.querySelector("main");
+  const identity = [main.querySelector("h1"), main.querySelector(".company")].filter(Boolean);
+  heading.append(node("p", identity.map(el => el.textContent).join(" · "), "page-context"));
+  identity.forEach(el => el.remove());
+  doc.getElementById("interview-examples").remove();
+  content.className = "report";
+  content.append(main.querySelector(".summary"));
+  const skills = node("section", null, "card report-section");
+  skills.append(...main.children);
+  for (const link of skills.querySelectorAll(".requirements a[data-example-key]")) {
+    link.onclick = event => {
+      event.preventDefault();
+      navigate("interview", id, {exampleKey: link.dataset.exampleKey});
+    };
+  }
+  content.append(skills);
+  if (skills.querySelector(".requirements li")) onboarding.viewReport(library.cases.length > 0);
+  const sources = await invoke("vacancy_sources", {id});
+  if (!isCurrent()) return;
+  for (const source of sources.filter(s => s.description || s.url)) {
+    const original = node("details", null, "card report-source");
+    original.append(node("summary", t("vacancyOriginal")), node("p", source.description), node("small", source.url || source.site));
+    content.append(original);
+  }
+  await renderFit({content, invoke, lang, id, isCurrent});
 }
 async function edit(kind, item = {}, snapshot) {
   if (kind === "cases" && !snapshot) {
@@ -553,10 +779,11 @@ form.onsubmit = async e => {
   submit.disabled = true;
   try {
     const savedId = await invoke(job ? "save_vacancy" : "save_case", {item, details: readDetails?.()});
+    if (job && item.id == null) vacancyCollectionView.start = 0;
     if (!job && page === "experience") experienceCaseView.id = experienceCaseView.reveal = savedId;
     editor.close();
     await refresh();
-    navigate(page, activeId, activeVersion);
+    navigate(page, activeId, {versionId: activeVersion});
     notice(t(job ? "jobSaved" : "caseSaved"));
   } catch (error) { message(editor.open ? "form-error" : "error", String(error)); }
   finally { saving = false; submit.disabled = false; }
@@ -566,20 +793,39 @@ for (const [tab, target] of Object.entries(pages)) {
     if (!generation || target !== page || activeId !== null || !byId("error").hidden) navigate(target);
   };
 }
-const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang});
+const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang,
+  onAvailable({version, open}) {
+    taskNotifications.push({title: ["Доступно обновление CareerAssist", "CareerAssist update available"], detail: version, collection: false,
+      open() {
+        if (callRecordingPending) { notice(t("finishScreeningRecording")); return; }
+        if (screeningWritePending) { notice(t("waitScreeningWrite")); return; }
+        if (!open()) notice(lang === "en" ? "This release is no longer offered." : "Эта версия больше не предлагается к установке.");
+      }});
+  },
+});
 localizePage(lang);
+void invoke("set_tray_language", {language: lang}).catch(console.error);
 function changeLanguage(value) {
   lang = value;
   localStorage.setItem("careerassist.language", lang);
   localizePage(lang);
+  taskNotifications.refreshLanguage();
+  void invoke("set_tray_language", {language: lang}).catch(console.error);
   updates.render();
   showReminders();
-  navigate(page, activeId, activeVersion);
+  navigate(page, activeId, {versionId: activeVersion});
   byId("settings-language")?.focus();
 }
 const initialLibrary = refresh();
-initialLibrary.then(() => {
-  if (page === "vacancies") navigate("vacancies");
+initialLibrary.then(async () => {
+  if (!generation) {
+    const guide = await onboarding.shouldOpen(library, () => invoke("onboarding_has_saved_workspace"))
+      .catch(error => { console.error(error); return false; });
+    if (!generation) {
+      if (guide) onboarding.start();
+      navigate(guide ? "onboarding" : "vacancies");
+    }
+  }
   return refreshReminders();
 }).catch(e => message("error", String(e)));
 updates.checkInBackground();
@@ -589,15 +835,25 @@ setInterval(syncScheduledSources, 30_000);
 
 bindBackupDialog({
   byId, invoke, notice, t,
+  beforeRestore: documentWorkspace.settleWrites,
+  afterExport() {
+    taskNotifications.push({title: [text("ru", "backupSaved"), text("en", "backupSaved")], collection: false});
+  },
   async afterRestore() {
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
     library = {vacancies: [], cases: [], skills: []};
     experienceCaseView.id = experienceCaseView.reveal = applicationView.id = null;
     gapSelection.ids = null;
     experienceChat = undefined;
+    interviewGeneration.clear();
+    documentWorkspace.clear();
+    collectionRevision++;
+    taskNotifications.clear({keepGlobal: true});
+    taskNotifications.push({title: [text("ru", "restored"), text("en", "restored")], open: () => openTaskPage("vacancies")});
     interviewDraftPending = false;
+    vacancyCollectionView.start = 0;
     updateCounts();
-    navigate("vacancies");
+    navigate("vacancies", null, {restoreVacancyFocus: false});
     try {
       await refresh();
       navigate("vacancies");

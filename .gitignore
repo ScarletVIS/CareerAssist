@@ -4,4 +4,8 @@
 /src-tauri/gen/
 /.aws/
 /.codex/
+/.playwright-mcp/
 __pycache__/
+careerassist.sqlite3
+careerassist.sqlite3-*
+careerassist-backup.json

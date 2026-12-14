@@ -253,6 +253,8 @@ button.vacancy-skill-chip[data-matched]:hover,
 .vacancy-list .vacancy-identity h2 { font-size: 1rem; }
 .vacancy-list .vacancy-identity p { font-size: .78rem; }
 .vacancy-list .vacancy-preview-skills { margin-top: .35rem; }
+/* Keep the amount and period together so WebKit paints the full table cell on hover. */
+.vacancy-list .vacancy-preview-pay { display: block; }
 .vacancy-list .vacancy-preview-pay small { display: block; }
 .vacancy-list-terms { display: grid; }
 .vacancy-list-mobile-label { display: none; }

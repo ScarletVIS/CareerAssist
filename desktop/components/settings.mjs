@@ -111,7 +111,7 @@ function selectField(id, title, options, value, onChange) {
   return label;
 }
 
-function transcriptionSettings({lang, invoke, isCurrent, focusTranscription}) {
+function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}) {
   const t = key => text(lang, key);
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -156,6 +156,7 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription}) {
   controls.append(help, command.field, model.field, saveActions);
   const card = section(t("transcriptionSettings"), ready, installActions, progress, status, error, retry, manual);
   const title = card.querySelector("h2");
+  title.id = "settings-whisper-title";
   title.tabIndex = -1;
   const inputs = [command.input, command.choose, model.input, model.choose, save, retry, install];
   let busy = false;
@@ -240,21 +241,24 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription}) {
       installFailed = false;
       status.textContent = t("installingWhisper");
       sync();
+      let next;
       try {
-        const next = await invoke("interview_whisper_install");
-        if (!isCurrent()) return;
-        loadFailed = false;
-        retry.hidden = true;
-        show(next);
-        manual.open = false;
-        title.focus();
+        next = await invoke("interview_whisper_install");
       } catch (cause) {
         installFailed = true;
+        onWhisperInstallComplete?.(false);
         throw cause;
       } finally {
         installing = false;
         status.textContent = "";
       }
+      onWhisperInstallComplete?.(true);
+      if (!isCurrent()) return;
+      loadFailed = false;
+      retry.hidden = true;
+      show(next);
+      manual.open = false;
+      title.focus();
     });
   }
 
@@ -305,7 +309,8 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription}) {
   return card;
 }
 
-export function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, focusTranscription}) {
+export function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange,
+  focusTranscription, onWhisperInstallComplete}) {
   const t = key => text(lang, key);
   const heading = document.createElement("h1");
   heading.textContent = t("settings");
@@ -364,6 +369,6 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
   const actions = document.createElement("div");
   actions.className = "actions";
   actions.append(request);
-  content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription}),
+  content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}),
     section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status));
 }

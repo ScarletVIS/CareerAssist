@@ -16,11 +16,13 @@ mod interview;
 mod job_boards;
 mod linkedin;
 mod linkedin_searches;
+mod onboarding;
 mod scheduled_sources;
 mod source_requests;
 mod store;
 mod telegram;
 mod telegram_channels;
+mod tray;
 mod updates;
 mod vacancy_chat;
 mod vacancy_inbox;
@@ -163,6 +165,11 @@ fn save_document(
 }
 
 #[tauri::command]
+fn delete_document(db: Db<'_>, vacancy_id: Option<i64>, id: i64) -> Result<(), String> {
+    with_db(db, |conn| store::documents::delete(conn, vacancy_id, id))
+}
+
+#[tauri::command]
 fn mark_document_sent(
     db: Db<'_>,
     vacancy_id: i64,
@@ -215,12 +222,11 @@ fn main() {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
-                && (!window.state::<updates::Updates>().allow_window_close()
-                    || !window
-                        .state::<interview::recording::Recordings>()
-                        .try_close())
             {
                 api.prevent_close();
+                if !tray::hide_window(window) {
+                    window.app_handle().exit(0);
+                }
             }
         })
         .setup(|app| {
@@ -229,9 +235,13 @@ fn main() {
             let conn = store::open(&path.join("careerassist.sqlite3"))?;
             source_requests::restore(&conn)?;
             app.manage(Mutex::new(conn));
+            if let Err(error) = tray::setup(app.handle()) {
+                eprintln!("Не удалось создать значок CareerAssist в трее: {error}");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            tray::set_tray_language,
             ai_preferences::load_ai_preferences,
             ai_preferences::save_ai_preferences,
             ai::ai_rewrite,
@@ -323,6 +333,8 @@ fn main() {
             delete_vacancy,
             save_case,
             report,
+            onboarding::onboarding_sample_report,
+            onboarding::onboarding_has_saved_workspace,
             experience_commands::list_experience,
             experience_commands::save_experience,
             experience_commands::delete_experience,
@@ -339,6 +351,7 @@ fn main() {
             sent_versions,
             list_documents,
             save_document,
+            delete_document,
             mark_document_sent,
             get_fit,
             save_fit,
@@ -353,11 +366,23 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("Не удалось запустить CareerAssist")
         .run(|app, event| match event {
-            tauri::RunEvent::ExitRequested { api, .. }
-                if !app.state::<interview::recording::Recordings>().can_close() =>
+            tauri::RunEvent::ExitRequested { code, api, .. }
+                if code != Some(tauri::RESTART_EXIT_CODE) =>
             {
-                api.prevent_exit()
+                let recordings = app.state::<interview::recording::Recordings>();
+                if !app
+                    .state::<updates::Updates>()
+                    .allow_exit(|| recordings.try_close())
+                {
+                    api.prevent_exit();
+                    tray::show_window(app);
+                }
             }
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => tray::show_window(app),
             tauri::RunEvent::Exit => app.state::<interview::recording::Recordings>().close(),
             _ => {}
         });

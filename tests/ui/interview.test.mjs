@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {renderInterview} from "../../desktop/components/interview.mjs";
+import {createInterviewGeneration, renderInterview} from "../../desktop/components/interview.mjs";
 
 class Element {
   children = [];
@@ -14,7 +14,10 @@ class Element {
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
   setAttribute(key, value) { this.attributes[key] = value; }
+  querySelectorAll(tag) { return tree(this).slice(1).filter(node => node.tag === tag); }
+  querySelector(tag) { return this.querySelectorAll(tag)[0]; }
   focus() { document.activeElement = this; }
+  scrollIntoView() { this.scrolledIntoView = true; }
   showModal() { this.open = true; }
   close() { this.open = false; }
 }
@@ -45,7 +48,15 @@ const analysis = {
   nextSteps: ["Prepare a release example."],
 };
 
-async function screen(t, respond, preferences = ai, recording) {
+const tree = node => [node, ...node.children.flatMap(tree)];
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((accept, deny) => { resolve = accept; reject = deny; });
+  return {promise, resolve, reject};
+}
+
+async function screen(t, respond, preferences = ai, recording, viewOptions = {}) {
   if (!globalThis.document) {
     globalThis.document = {createElement: tag => new Element(tag)};
     t.after(() => { delete globalThis.document; });
@@ -59,18 +70,25 @@ async function screen(t, respond, preferences = ai, recording) {
   let recordingPending = false;
   let active = true;
   let refreshes = 0;
+  const examples = new Element("section");
+  const title = new Element("h2");
+  title.textContent = "Examples for your interview";
+  examples.append(title);
+  async function invoke(command, args) {
+    if (command.startsWith("interview_recording_") && !recording) return {supported: false, phase: "idle"};
+    const {onProgress, ...payload} = args ?? {};
+    calls.push([command, args && structuredClone(payload)]);
+    return (command.startsWith("interview_recording_") ? recording : respond)(command, args);
+  }
+  const interviewGeneration = createInterviewGeneration({invoke, makeChannel: () => ({})});
   await renderInterview({content, toolbar, lang: "en", id: 3, isCurrent: () => active,
+    loadExamples: async () => examples, interviewGeneration, ...viewOptions,
     back() {}, getAiPreferences: () => preferences, openSettings: () => opened.push("settings"),
     onSaved: () => { refreshes++; }, openApplication: id => opened.push(id),
     setDraftPending: value => { pending = value; },
     setScreeningWritePending: value => { writingScreening = value; },
     setRecordingPending: value => { recordingPending = value; },
-    async invoke(command, args) {
-      if (command.startsWith("interview_recording_") && !recording) return {supported: false, phase: "idle"};
-      calls.push([command, structuredClone(args)]);
-      return (command.startsWith("interview_recording_") ? recording : respond)(command, args);
-    }});
-  const tree = node => [node, ...node.children.flatMap(tree)];
+    invoke});
   const find = predicate => [...tree(content), ...tree(toolbar)].find(predicate);
   const button = title => find(node => node.tag === "button" && node.textContent === title);
   const label = title => find(node => node.tag === "label" && node.textContent === title)?.children[0];
@@ -91,11 +109,35 @@ async function screen(t, respond, preferences = ai, recording) {
     screeningResult: () => find(node => node.attributes["aria-labelledby"] === "interview-screening-analysis")};
 }
 
+test("opens the linked report example and can jump to the start of the examples", async t => {
+  const examples = new Element("section");
+  const title = new Element("h2");
+  title.textContent = "Examples for your interview";
+  const project = new Element("article");
+  project.dataset = {exampleKey: "Проект-17"};
+  const workplace = new Element("article");
+  workplace.dataset = {exampleKey: "Место работы-17"};
+  examples.append(title, project, workplace);
+
+  const ui = await screen(t, () => job, ai, undefined, {
+    exampleKey: "Место работы-17", loadExamples: async () => examples,
+  });
+  assert.equal(ui.find(node => node.className === "card interview-examples"), examples);
+  assert.equal(document.activeElement, workplace);
+  assert.equal(workplace.scrolledIntoView, true);
+  ui.button("Go to examples").onclick();
+  assert.equal(document.activeElement, title);
+  assert.equal(title.scrolledIntoView, true);
+});
+
 test("opens locally, prepares questions from the vacancy and saves answers to the same application", async t => {
   let saved;
   const respond = (command, args) => {
     if (command === "interview_get") return saved ?? job;
-    if (command === "interview_generate") return plan;
+    if (command === "interview_generate") {
+      args.onProgress.onmessage("generating");
+      return plan;
+    }
     assert.equal(command, "interview_save");
     assert.equal(args.revision, null);
     saved = {...plan, questions: args.questions, hasApplication: true, revision: "revision-1"};
@@ -204,15 +246,95 @@ test("saves manual edits locally without an AI provider and retains any unsubmit
   assert.equal(ui.value(pipeline.followUp), "More context that I want to keep.");
 });
 
-test("does not replace a later page with a pending model response", async t => {
-  let complete;
-  const ui = await screen(t, command => command === "interview_get" ? job : new Promise(resolve => { complete = resolve; }));
+test("updates queued progress and opens questions completed on another page", async t => {
+  const result = deferred();
+  const completions = [];
+  let sendProgress;
+  let requests = 0;
+  const interviewGeneration = createInterviewGeneration({
+    makeChannel: () => ({}),
+    onComplete: completion => completions.push(completion),
+    invoke(command, {onProgress}) {
+      assert.equal(command, "interview_generate");
+      requests++;
+      sendProgress = onProgress.onmessage;
+      return result.promise;
+    },
+  });
+  const open = () => screen(t, () => job, ai, undefined, {interviewGeneration});
+  const first = await open();
+  const waiting = first.button("Generate questions with AI").onclick();
+  sendProgress("waiting");
+  assert.match(first.status(), /will start automatically/);
+  assert.equal(first.error(), "");
+  assert.ok(first.button("Generate questions with AI").disabled);
+  first.leave();
+
+  const reopened = await open();
+  assert.match(reopened.status(), /will start automatically/);
+  await reopened.button("Generate questions with AI").onclick();
+  assert.equal(requests, 1);
+  sendProgress("generating");
+  assert.match(reopened.status(), /Finding questions/);
+  assert.equal(completions.length, 0);
+  reopened.leave();
+
+  result.resolve(plan);
+  await waiting;
+  assert.equal(reopened.button(pipeline.question), undefined);
+  assert.equal(reopened.pending(), false);
+  assert.deepEqual(completions, [{id: 3, failed: false, vacancyTitle: job.vacancyTitle, company: job.company}]);
+
+  const ready = await open();
+  assert.equal(ready.value("Interview answer"), pipeline.answer);
+  assert.match(ready.status(), /Review your draft answers/);
+  assert.equal(ready.pending(), true);
+});
+
+test("clearing an interview generation suppresses late progress, drafts and completion notices", async t => {
+  const result = deferred();
+  const completions = [];
+  let sendProgress;
+  const interviewGeneration = createInterviewGeneration({
+    makeChannel: () => ({}),
+    onComplete: completion => completions.push(completion),
+    invoke(_command, {onProgress}) {
+      sendProgress = onProgress.onmessage;
+      return result.promise;
+    },
+  });
+  const ui = await screen(t, () => job, ai, undefined, {interviewGeneration});
   const waiting = ui.button("Generate questions with AI").onclick();
-  ui.leave();
-  complete(plan);
+  sendProgress("waiting");
+  interviewGeneration.clear();
+  sendProgress("generating");
+  assert.match(ui.status(), /will start automatically/);
+  result.resolve(plan);
   await waiting;
   assert.equal(ui.button(pipeline.question), undefined);
-  assert.equal(ui.pending(), false);
+  assert.equal(ui.status(), "");
+  assert.deepEqual(completions, []);
+});
+
+test("reports a failed queued generation once and enables retry", async t => {
+  const result = deferred();
+  const completions = [];
+  const interviewGeneration = createInterviewGeneration({
+    makeChannel: () => ({}),
+    onComplete: completion => completions.push(completion),
+    invoke(_command, {onProgress}) {
+      onProgress.onmessage("waiting");
+      return result.promise;
+    },
+  });
+  const ui = await screen(t, () => job, ai, undefined, {interviewGeneration});
+  const waiting = ui.button("Generate questions with AI").onclick();
+  result.reject(Error("Нет подключения. / Provider unavailable."));
+  await waiting;
+  assert.equal(ui.status(), "");
+  assert.equal(ui.error(), "Provider unavailable.");
+  assert.equal(ui.button("Generate questions with AI").disabled, false);
+  assert.deepEqual(completions, [{id: 3, failed: true, vacancyTitle: job.vacancyTitle, company: job.company}]);
 });
 
 test("saves a transcript locally without AI and restores it on reopening the interview", async t => {
@@ -248,6 +370,7 @@ test("saves a transcript locally without AI and restores it on reopening the int
 
 test("keeps edits when either screening command fails and reopens a successful analysis", async t => {
   let failed = true, saved;
+  const outcomes = [];
   const respond = (command, args) => {
     if (command === "interview_get") return {...job, hasApplication: Boolean(saved), screening: saved ?? null};
     if (command === "interview_screening_save") throw Error("SQLite busy");
@@ -256,11 +379,12 @@ test("keeps edits when either screening command fails and reopens a successful a
     if (failed) throw Error("Нет подключения. / Provider unavailable.");
     return saved = {revision: "screening-2", transcript, analysis};
   };
-  const ui = await screen(t, respond);
+  const ui = await screen(t, respond, ai, undefined, {onScreeningTaskComplete: outcome => outcomes.push(outcome)});
   assert.match(ui.find(node => node.id === "interview-screening-disclosure").textContent, /Ollama receives the transcript, job title, and company/);
   ui.edit("HR screening transcript", transcript);
   await ui.button("Save transcript").onclick();
   assert.equal(ui.screeningError(), "SQLite busy");
+  assert.deepEqual(outcomes, []);
   await ui.button("Analyze with AI").onclick();
   assert.equal(ui.screeningError(), "Provider unavailable.");
   assert.equal(ui.value("HR screening transcript"), transcript);
@@ -270,6 +394,8 @@ test("keeps edits when either screening command fails and reopens a successful a
   failed = false;
   await ui.button("Analyze with AI").onclick();
   assert.equal(ui.screeningStatus(), "Transcript and analysis saved.");
+  assert.deepEqual(outcomes, [false, true].map(succeeded => ({kind: "analysis", succeeded,
+    vacancyTitle: job.vacancyTitle, company: job.company})));
   assert.equal(ui.screeningError(), "");
   assert.ok(!ui.pending());
   assert.ok(!ui.screeningResult().hidden);
@@ -376,18 +502,21 @@ test("records without Whisper, saves to the application and transcribes after re
   assert.ok(ui.calls.every(([name]) => name !== "interview_recording_transcribe"));
 
   transcriberReady = true;
-  const reopened = await screen(t, loadInterview, ai, respond);
+  const outcomes = [];
+  const reopened = await screen(t, loadInterview, ai, respond, {onScreeningTaskComplete: outcome => outcomes.push(outcome)});
   assert.ok(reopened.find(node => node.tag === "time" && node.dateTime === new Date(firstRecording.createdAt * 1000).toISOString()));
   assert.ok(!reopened.recordingPending());
   assert.ok(!reopened.button("Transcribe").disabled);
   const notes = "My notes from the call.";
   reopened.edit("HR screening transcript", notes);
   const waiting = reopened.button("Transcribe").onclick();
+  assert.deepEqual(outcomes, []);
   assert.equal(recordingStatus(reopened), "Transcribing the recording…");
   assert.ok(reopened.recordingPending());
   assert.ok(reopened.button("Analyze with AI").disabled);
   finishTranscription();
   await waiting;
+  assert.deepEqual(outcomes, [{kind: "transcription", succeeded: true, vacancyTitle: job.vacancyTitle, company: job.company}]);
   assert.equal(reopened.value("HR screening transcript"), `${notes}
 
 ${transcript}`);

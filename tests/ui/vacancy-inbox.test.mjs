@@ -74,6 +74,16 @@ test("triages vacancies persistently and shows which required skills are backed 
   assert.ok(view.button("Backend engineer"));
 });
 
+test("shows the company job board that supplied each scheduled vacancy", async t => {
+  const vacancies = ["greenhouse", "lever", "ashby"].map((provider, index) => ({
+    ...materialized, provider, card: {...materialized.card, id: index + 1},
+  }));
+  const view = await setup(t, () => ({linkedin: [], vacancies}));
+  for (const brand of ["Greenhouse", "Lever", "Ashby"]) {
+    assert.ok(view.find(node => node.textContent === `Studio · ${brand}`));
+  }
+});
+
 test("keeps failed LinkedIn input and waits for local app refresh before exposing the saved card", async t => {
   const refreshed = deferred();
   const startedRefresh = deferred();

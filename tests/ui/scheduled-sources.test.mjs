@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {renderScheduledSources} from "../../desktop/components/scheduled-sources.mjs";
+
+class Element {
+  children = [];
+  dataset = {};
+
+  constructor(tag) { this.tag = tag; }
+  setAttribute() {}
+  focus() { document.activeElement = this; }
+  contains(element) { return tree(this).includes(element); }
+  closest(selector) {
+    assert.equal(selector, "[data-source-key]");
+    return this.dataset.sourceKey ? this : this.parentElement?.closest(selector);
+  }
+  append(...children) {
+    for (const child of children) child.parentElement = this;
+    this.children.push(...children);
+  }
+  prepend(...children) {
+    for (const child of children) child.parentElement = this;
+    this.children.unshift(...children);
+  }
+  replaceChildren(...children) {
+    if (this.children.some(child => child.contains(document.activeElement))) document.body.focus();
+    for (const child of this.children) child.parentElement = undefined;
+    this.children = [];
+    this.append(...children);
+  }
+  querySelectorAll(selector) {
+    const buttons = tree(this).filter(element => element.tag === "button");
+    if (selector === "button.primary") return buttons.filter(button => button.className === "primary");
+    assert.equal(selector, "button:not(:disabled)");
+    return buttons.filter(button => !button.disabled);
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
+}
+
+const tree = element => [element, ...element.children.flatMap(tree)];
+const waitForRender = () => new Promise(resolve => setImmediate(resolve));
+
+test("company boards require a board URL and preserve the filter and schedule when reopened", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const sources = [];
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return [...sources];
+      assert.equal(command, "save_scheduled_source");
+      const saved = {...args.source, id: sources.length + 1, mode: "active"};
+      sources.push(saved);
+      return saved;
+    }});
+  t.after(() => { close(); delete globalThis.document; });
+  await waitForRender();
+  const find = predicate => tree(body).find(predicate);
+  const click = label => find(el => el.tag === "button" && el.textContent === label).onclick();
+  const inputWithLabel = label => find(el => el.tag === "label" && el.textContent === label).children[0];
+  const filterInput = () => find(el => el.textContent === "Text in title, description or location (optional)")
+    .parentElement.children.find(el => el.tag === "input");
+  for (const [provider, brand, host] of [
+    ["greenhouse", "Greenhouse", "job-boards.greenhouse.io"],
+    ["lever", "Lever", "jobs.eu.lever.co"],
+    ["ashby", "Ashby", "jobs.ashbyhq.com"],
+  ]) {
+    click("Add source");
+    const select = inputWithLabel("Source");
+    assert.ok(select.children.some(option => option.value === provider && option.textContent === brand));
+    select.value = provider;
+    select.onchange();
+    const url = find(el => el.type === "url");
+    assert.equal(url.required, true);
+    assert.ok(url.parentElement.children.some(el => el.textContent === "Company job board URL"));
+    const form = find(el => el.tag === "form");
+    let invalid = false;
+    url.reportValidity = () => { invalid = true; };
+    await form.onsubmit({preventDefault() {}});
+    assert.equal(invalid, true);
+    url.value = `https://${host}/example`;
+    filterInput().value = "  PHP  ";
+    inputWithLabel("Interval in minutes").value = "90";
+    inputWithLabel("Maximum jobs per check").value = "10";
+    assert.ok(find(el => el.textContent?.includes("Matching jobs will appear in New vacancies")));
+    await form.onsubmit({preventDefault() {}});
+    await waitForRender();
+    const {id, ...source} = sources.at(-1);
+    assert.deepEqual(source, {provider, name: "", query: url.value, filter: "PHP", interval: 90, limit: 10, mode: "active"});
+    const card = find(el => el.dataset.sourceKey === `${provider}-${id}`);
+    tree(card).find(el => el.dataset.action === "settings").onclick();
+    assert.equal(find(el => el.type === "url").value, url.value);
+    assert.equal(filterInput().value, "PHP");
+    assert.equal(inputWithLabel("Maximum jobs per check").value, 10);
+    click("Back to sources");
+    await waitForRender();
+  }
+});
+
+test("scheduled sources preserve the current page, reveal a returning source and clamp after removal", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  let close;
+  t.after(() => { close?.(); delete globalThis.document; });
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  let sources = Array.from({length: 21}, (_, index) => ({id: index + 1, provider: "linkedin", mode: "active",
+    name: `Example source ${index + 1}`, query: "Rust", interval: 60, pending: 1}));
+  let listResponse;
+  function mount(returnFocusKey) {
+    close?.();
+    close = renderScheduledSources({content, toolbar, returnFocusKey, lang: "en", isCurrent: () => true,
+      settings: {}, openLinkedInInbox() {}, async invoke(command, args) {
+        if (command === "scheduled_sources") return listResponse ?? sources;
+        if (command === "save_scheduled_source") {
+          const source = {...args.source, id: 1, mode: "paused"};
+          sources = [source, ...sources];
+          return source;
+        }
+        assert.equal(args.id, 21);
+        assert.equal(args.provider, "linkedin");
+        if (command === "set_scheduled_source_mode") {
+          const source = {...sources.at(-1), mode: args.mode};
+          sources = [...sources.slice(0, -1), source];
+          return source;
+        }
+        assert.equal(command, "remove_scheduled_source");
+        sources = sources.slice(0, -1);
+      }});
+  }
+  const find = predicate => tree(body).find(predicate);
+  const button = label => find(element => element.tag === "button" && element.textContent === label);
+  const keys = () => tree(content).filter(element => element.dataset.sourceKey).map(element => element.dataset.sourceKey);
+  const pager = () => find(element => element.tag === "nav");
+  async function click(label) {
+    const control = button(label);
+    assert.ok(control, `Expected ${label} button`);
+    assert.ok(!control.disabled, `Expected ${label} button to be enabled`);
+    control.focus();
+    await control.onclick();
+  }
+
+  mount();
+  await waitForRender();
+  assert.equal(keys().length, 20);
+  assert.equal(keys().at(-1), "linkedin-20");
+  assert.equal(button("Previous").disabled, true);
+  const pages = tree(pager()).find(element => element.tag === "select");
+  pages.focus();
+  pages.value = "2";
+  pages.onchange();
+  assert.equal(document.activeElement.textContent, "Sources");
+  assert.deepEqual(keys(), ["linkedin-21"]);
+  assert.equal(button("Next").disabled, true);
+
+  await click("Pause");
+  assert.deepEqual(keys(), ["linkedin-21"]);
+  assert.ok(button("Resume"));
+  await click("Settings");
+  await click("Back to sources");
+  await waitForRender();
+  assert.deepEqual(keys(), ["linkedin-21"]);
+  assert.equal(document.activeElement, button("Settings"));
+
+  mount("linkedin-21");
+  await waitForRender();
+  assert.deepEqual(keys(), ["linkedin-21"]);
+  assert.equal(document.activeElement, button("Review vacancies"));
+  await click("Remove source");
+  await click("Remove");
+  await waitForRender();
+  assert.equal(keys().length, 20);
+  assert.equal(keys().at(-1), "linkedin-20");
+  assert.equal(pager().hidden, true);
+
+  await click("Add source");
+  find(element => element.tag === "select").value = "geekjob";
+  find(element => element.tag === "select").onchange();
+  let finishReload;
+  listResponse = new Promise(resolve => { finishReload = resolve; });
+  await find(element => element.tag === "form").onsubmit({preventDefault() {}});
+  assert.equal(keys()[0], "geekjob-1");
+  assert.equal(keys().at(-1), "linkedin-19");
+  assert.equal(document.activeElement, button("Settings"));
+  finishReload(sources);
+  await waitForRender();
+  assert.equal(keys()[0], "geekjob-1");
+});
+
+test("manual searches report results after navigation, report errors, and ignore cancelled checks", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  let close;
+  t.after(() => { close?.(); delete globalThis.document; });
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const source = {id: 7, provider: "linkedin", mode: "active", name: "Backend", query: "Rust", interval: 30};
+  const completions = [];
+  let check;
+  function mount() {
+    close?.();
+    close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+      onScanComplete: result => completions.push(result),
+      async invoke(command) {
+        if (command === "scheduled_sources") return [source];
+        if (command === "set_scheduled_source_mode") return {...source, mode: "stopped"};
+        assert.equal(command, "scan_scheduled_source");
+        return check();
+      }});
+    return waitForRender();
+  }
+  const click = label => {
+    const action = tree(content).find(element => element.tag === "button" && element.textContent === label);
+    assert.ok(action && !action.disabled, `Expected enabled ${label} button`);
+    return action.onclick();
+  };
+
+  await mount();
+  let finish;
+  check = () => new Promise(resolve => { finish = resolve; });
+  const pending = click("Run now");
+  close();
+  const partial = {source, found: 3, imported: 1, linkedinReady: 2, error: "Partial result"};
+  finish({...partial, cancelled: false});
+  await pending;
+  assert.deepEqual(completions, [partial]);
+
+  await mount();
+  check = () => { throw new Error("Connection failed"); };
+  await click("Run now");
+  assert.deepEqual(completions.at(-1), {source, error: "Connection failed"});
+
+  const empty = {source, found: 0, imported: 0, linkedinReady: 0, error: null};
+  check = () => ({...empty, cancelled: false});
+  await click("Run now");
+  assert.deepEqual(completions.at(-1), empty);
+
+  check = () => new Promise(resolve => { finish = resolve; });
+  const cancelled = click("Run now");
+  await click("Stop");
+  // Cancellation is identified by the backend even if the source view was replaced meanwhile.
+  finish({...empty, cancelled: true});
+  await cancelled;
+  assert.equal(completions.length, 3);
+});

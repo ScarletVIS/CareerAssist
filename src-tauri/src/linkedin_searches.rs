@@ -14,7 +14,6 @@ use tauri::{AppHandle, Manager};
 
 const BUSY: &str = "Загрузка LinkedIn уже выполняется. / LinkedIn is already loading.";
 const MISSING: &str = "Сохранённый поиск LinkedIn не найден или был изменён. / The saved LinkedIn search was removed or changed.";
-const RATE_LIMITED: &str = "Во время последней проверки LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429 during the last check.";
 
 #[derive(Default)]
 pub(crate) struct Runs(tokio::sync::Mutex<()>);
@@ -26,19 +25,14 @@ pub(crate) fn now() -> i64 {
         .as_secs() as i64
 }
 
-fn cooldown_message(until: i64, has_rows: bool) -> String {
-    let minutes = (until.saturating_sub(now()).max(1) as u64).div_ceil(60);
-    let (ru, en) = if has_rows {
-        (
-            "Показаны полученные вакансии. ",
-            "Showing the vacancies received so far. ",
-        )
+fn record_rate_limit(app: &AppHandle, until: i64, has_rows: bool) -> Result<String, String> {
+    with_db(app.state(), |conn| searches::block_until(conn, until))?;
+    let message = if has_rows {
+        "LinkedIn ответил HTTP 429. Показаны полученные вакансии. / LinkedIn returned HTTP 429. Showing the vacancies received so far."
     } else {
-        ("", "")
+        "LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429."
     };
-    format!(
-        "{ru}LinkedIn ответил HTTP 429. Повтор возможен через {minutes} мин. / {en}LinkedIn returned HTTP 429. Retry in {minutes} min."
-    )
+    Ok(message.into())
 }
 
 async fn fetch(
@@ -51,8 +45,7 @@ async fn fetch(
     match linkedin::search(url, limit, checkpoint, staged).await {
         Ok(mut result) => {
             if let Some(until) = result.retry_at {
-                let until = with_db(app.state(), |conn| searches::block_until(conn, until))?;
-                result.message = Some(cooldown_message(until, !result.rows.is_empty()));
+                result.message = Some(record_rate_limit(app, until, !result.rows.is_empty())?);
             }
             with_db(app.state(), |conn| {
                 searches::reuse_descriptions(conn, &mut result.rows)
@@ -60,8 +53,7 @@ async fn fetch(
             Ok(result)
         }
         Err(linkedin::SearchError::RateLimited(until)) => {
-            let until = with_db(app.state(), |conn| searches::block_until(conn, until))?;
-            Err(cooldown_message(until, false))
+            Err(record_rate_limit(app, until, false)?)
         }
         Err(linkedin::SearchError::Failure(message)) => Err(message.into()),
     }
@@ -76,10 +68,6 @@ pub(crate) async fn linkedin_vacancies(
     let url = linkedin::import_url(&input, limit)?;
     let runs = app.state::<Runs>();
     let _run = runs.0.try_lock().map_err(|_| BUSY)?;
-    let blocked = with_db(app.state(), |conn| searches::blocked_until(conn))?;
-    if blocked > now() {
-        return Err(cooldown_message(blocked, false));
-    }
     let empty = HashSet::new();
     fetch(&app, url, limit, &empty, &empty).await
 }
@@ -97,24 +85,22 @@ fn newest_first(mut url: Url) -> Url {
     url
 }
 
+pub(crate) struct SavedCheck {
+    search: Search,
+    pub(crate) found: Option<usize>,
+    pub(crate) new_urls: Vec<String>,
+}
+
 pub(crate) async fn run_saved(
     app: &AppHandle,
     id: i64,
     manual: bool,
     stop: Option<&Cancellation>,
-) -> Result<Option<(Search, Option<usize>)>, String> {
+) -> Result<Option<SavedCheck>, String> {
     let state = app.state::<Runs>();
     let Ok(_run) = state.0.try_lock() else {
         return if manual { Err(BUSY.into()) } else { Ok(None) };
     };
-    let blocked = with_db(app.state(), |conn| searches::blocked_until(conn))?;
-    if blocked > now() {
-        return if manual {
-            Err(cooldown_message(blocked, false))
-        } else {
-            Ok(None)
-        };
-    }
     let Some(claim) = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
@@ -143,8 +129,7 @@ pub(crate) async fn run_saved(
             let (attempts, blocked_until) = linkedin::enrich_scheduled(&mut [], first, early).await;
             detail_attempts.extend(attempts);
             if let Some(until) = blocked_until {
-                let until = with_db(app.state(), |conn| searches::block_until(conn, until))?;
-                return Err(cooldown_message(until, false));
+                return Err(record_rate_limit(app, until, false)?);
             }
         }
         if stop.is_some_and(Cancellation::requested) {
@@ -163,7 +148,7 @@ pub(crate) async fn run_saved(
             .await;
             detail_attempts.extend(attempts);
             if let Some(until) = blocked_until {
-                with_db(app.state(), |conn| searches::block_until(conn, until))?;
+                result.message = Some(record_rate_limit(app, until, !result.rows.is_empty())?);
             }
         }
         Ok(Some(result))
@@ -177,7 +162,6 @@ pub(crate) async fn run_saved(
             return Ok(None);
         }
         let checked = now();
-        let limited = (searches::blocked_until(conn)? > checked).then_some(RATE_LIMITED);
         let found = fetched.as_ref().ok().map(|result| result.rows.len());
         let (rows, complete, error) = match &fetched {
             Ok(result) => (&result.rows[..], result.complete, result.message.as_deref()),
@@ -191,10 +175,14 @@ pub(crate) async fn run_saved(
                 rows,
                 detail_attempts: &detail_attempts,
                 complete,
-                error: limited.or(error),
+                error,
             },
         )?;
-        Ok(saved.map(|search| (search, found)))
+        Ok(saved.map(|saved| SavedCheck {
+            search: saved.search,
+            found,
+            new_urls: saved.new_urls,
+        }))
     })
 }
 
@@ -235,7 +223,7 @@ pub(crate) fn remove_linkedin_search(db: Db<'_>, id: i64) -> Result<(), String> 
 pub(crate) async fn scan_linkedin_search(app: AppHandle, id: i64) -> Result<Search, String> {
     run_saved(&app, id, true, None)
         .await?
-        .map(|(search, _)| search)
+        .map(|checked| checked.search)
         .ok_or_else(|| MISSING.into())
 }
 

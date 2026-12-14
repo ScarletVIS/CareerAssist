@@ -3,11 +3,15 @@ use std::path::Path;
 
 fn setup(path: &Path) -> Connection {
     let db = super::super::open(path).unwrap();
+    seed_cases_and_vacancies(&db);
+    db
+}
+
+fn seed_cases_and_vacancies(db: &Connection) {
     db.execute_batch(
         "INSERT INTO vacancy(id,title,company) VALUES(41,'Engineer','Fixture'),(42,'Other','');
          INSERT INTO story(id,title,action,result) VALUES(15,'Launch','Built it','Shipped'),(16,'Test','Verified','Passed');",
     ).unwrap();
-    db
 }
 
 fn draft() -> Draft {
@@ -86,6 +90,110 @@ fn marking_a_version_preserves_next_step_and_later_status() {
         workspace::list_applications(&db).unwrap()[0].status,
         workspace::Status::Interview
     );
+}
+
+#[test]
+fn deletes_only_the_owned_version_and_retains_application_history() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("documents.db");
+    let mut db = setup(&path);
+    let sent = save(&mut db, draft()).unwrap();
+    mark_sent(&mut db, 41, sent.id).unwrap();
+    workspace::save_tracked_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id: 41,
+            status: workspace::Status::Interview,
+            next_action: "Confirm interview".into(),
+        },
+        Some("2030-12-01".into()),
+    )
+    .unwrap();
+    let saved = save(&mut db, draft()).unwrap();
+    let retained = save(&mut db, draft()).unwrap();
+    let other = save(
+        &mut db,
+        Draft {
+            vacancy_id: Some(42),
+            ..draft()
+        },
+    )
+    .unwrap();
+    let other = mark_sent(&mut db, 42, other.id).unwrap();
+    let general = save(
+        &mut db,
+        Draft {
+            vacancy_id: None,
+            ..draft()
+        },
+    )
+    .unwrap();
+    let applications = workspace::list_applications(&db).unwrap();
+    let tracker = serde_json::to_value(workspace::tracker_details(&db).unwrap()).unwrap();
+    let all_versions = all(&db).unwrap();
+    assert!(delete(&db, Some(42), sent.id).is_err());
+    assert!(delete(&db, None, saved.id).is_err());
+    assert!(delete(&db, Some(41), general.id).is_err());
+    assert_eq!(all(&db).unwrap(), all_versions);
+
+    delete(&db, Some(41), sent.id).unwrap();
+    delete(&db, Some(41), saved.id).unwrap();
+    delete(&db, None, general.id).unwrap();
+    assert!(delete(&db, Some(41), sent.id).is_err());
+    drop(db);
+
+    let db = super::super::open(&path).unwrap();
+    let timeline = sent_versions(&db).unwrap();
+    assert_eq!(timeline.len(), 1);
+    assert_eq!(timeline[0].id, other.id);
+    assert_eq!(list(&db, Some(41)).unwrap(), [retained]);
+    assert_eq!(list(&db, Some(42)).unwrap(), [other]);
+    assert!(list(&db, None).unwrap().is_empty());
+    assert_eq!(workspace::list_applications(&db).unwrap(), applications);
+    assert_eq!(
+        serde_json::to_value(workspace::tracker_details(&db).unwrap()).unwrap(),
+        tracker
+    );
+    let counts: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM document_source), (SELECT COUNT(*) FROM story)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (4, 2));
+}
+
+#[test]
+fn migrating_v20_preserves_version_ids_and_prevents_reuse_after_delete() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("documents.db");
+    let old = super::super::open_v20_fixture(&path);
+    seed_cases_and_vacancies(&old);
+    old.execute_batch(
+        "INSERT INTO document_version(id,vacancy_id,kind,body,sent_at) VALUES
+          (5,NULL,'resume','General resume',NULL), (60,41,'letter','Sent letter',42);
+         INSERT INTO document_source VALUES(60,0,16,'Frozen title'), (60,1,15,'Frozen second title');",
+    )
+    .unwrap();
+    let expected = all(&old).unwrap();
+    drop(old);
+
+    let db = super::super::open(&path).unwrap();
+    assert_eq!(all(&db).unwrap(), expected);
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        super::super::SCHEMA_VERSION
+    );
+    delete(&db, Some(41), 60).unwrap();
+    drop(db);
+
+    let mut db = super::super::open(&path).unwrap();
+    let newer = save(&mut db, draft()).unwrap();
+    assert!(newer.id > 60);
+    assert!(delete(&db, Some(41), 60).is_err());
+    assert_eq!(list(&db, Some(41)).unwrap(), [newer]);
 }
 
 #[test]
@@ -180,7 +288,12 @@ fn general_resumes_survive_without_a_case_and_stay_separate_from_vacancies() {
         .unwrap();
     db.execute_batch("INSERT INTO vacancy_skill SELECT id,1 FROM vacancy; INSERT INTO story_skill SELECT id,1 FROM story").unwrap();
     let snapshot = crate::store::backup::export(&mut db).unwrap();
+    let newer = save(&mut db, draft()).unwrap();
+    delete(&db, Some(41), newer.id).unwrap();
     crate::store::backup::restore(&mut db, &snapshot).unwrap();
     assert_eq!(crate::store::backup::export(&mut db).unwrap(), snapshot);
     assert_eq!(list(&db, None).unwrap().len(), 2);
+    let next = save(&mut db, draft()).unwrap();
+    assert!(next.id > newer.id);
+    assert!(delete(&db, Some(41), newer.id).is_err());
 }

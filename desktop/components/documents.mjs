@@ -1,4 +1,4 @@
-import {createAiDraft} from "./ai-draft.mjs";
+import {createAiDraft, createRewriteState} from "./ai-draft.mjs";
 
 const copy = {
   ru: {
@@ -13,7 +13,14 @@ const copy = {
     sources: "Источники", version: "Версия", saved: "Сохранена", sent: "Отправлена",
     mark: "Отметить как отправленную", copyVersion: "Создать копию для правок",
     evidence: "Примеры из опыта", hello: "Здравствуйте!",
-    interest: role => `Меня заинтересовала вакансия «${role}».`,
+    interest: role => `Откликаюсь на вакансию "${role}".`,
+    draft: "Черновик", resumeDraft: "Продолжить черновик", deleteDraft: "Удалить черновик",
+    deleteDraftQuestion: "Удалить черновик?", deleteDraftHelp: "Текст черновика и предложение ИИ будут удалены.",
+    deleteVersion: "Удалить версию", deleteVersionQuestion: "Удалить сохранённую версию?",
+    deleteSentHelp: "Текст и отметка об отправке этой версии будут удалены. Отклик останется в трекере.",
+    deleteVersionHelp: "Текст этой версии будет удалён.",
+    copyText: "Копировать текст", copied: "Текст скопирован.", copyError: "Не удалось скопировать текст.",
+    storageError: "Не удалось сохранить состояние на диск. Оно доступно до закрытия приложения.",
   },
   en: {
     documents: "Documents", back: "Back to vacancies", backProfile: "Back to profile",
@@ -26,7 +33,14 @@ const copy = {
     history: "Saved versions", empty: "No saved versions yet.",
     sources: "Source cases", version: "Version", saved: "Saved", sent: "Sent",
     mark: "Mark as sent", copyVersion: "Edit a copy", evidence: "Selected experience",
-    hello: "Hello,", interest: role => `I am interested in the ${role} position.`,
+    hello: "Hello,", interest: role => `I'm applying for the ${role} position.`,
+    draft: "Draft", resumeDraft: "Resume draft", deleteDraft: "Delete draft",
+    deleteDraftQuestion: "Delete this draft?", deleteDraftHelp: "The draft text and AI suggestion will be deleted.",
+    deleteVersion: "Delete version", deleteVersionQuestion: "Delete this saved version?",
+    deleteSentHelp: "This version and its sent marker will be deleted. The application will stay in the tracker.",
+    deleteVersionHelp: "The text of this version will be deleted.",
+    copyText: "Copy text", copied: "Text copied.", copyError: "Could not copy the text.",
+    storageError: "The workspace could not be saved to disk. It is available until you quit the application.",
   },
 };
 
@@ -99,44 +113,132 @@ export async function renderDocuments(vacancyId, ctx) {
   const general = vacancyId === null;
   const vacancy = ctx.library.vacancies.find(item => item.id === vacancyId);
   if ((!general && !vacancy) || !ctx.isCurrent()) return;
+
+  const state = ctx.workspace.open(vacancyId);
+  await state.write?.catch(() => {});
+  if (!ctx.isCurrent()) return;
   const [versions, profile, sources] = await Promise.all([
     ctx.invoke("list_documents", {vacancyId}), ctx.invoke("get_profile"),
     general ? [] : ctx.invoke("vacancy_sources", {id: vacancyId}),
   ]);
   if (!ctx.isCurrent()) return;
+
   const job = general ? null : {...vacancy, description: [vacancy.description, ...sources.map(source => source.description)].filter(Boolean).join("\n")};
-  const choices = el("div", null, "actions page-actions");
-  choices.append(button(general ? t.generalAction : t.tailoredAction, () => start("resume"), "primary"));
-  if (!general) choices.append(button(t.letterAction, () => start("letter")));
+  const hasProfile = [profile.name, profile.details?.familyName, profile.role, profile.summary, profile.workFormat, profile.location, ...(profile.skills ?? [])]
+    .some(value => value?.trim());
+  const canCreate = ctx.library.cases.length > 0 || (general && hasProfile);
   const header = el("div");
   header.append(el("h1", general ? t.general : t.documents));
   if (job) header.append(el("p", [job.title, job.company].filter(Boolean).join(" · "), "page-context"));
   const back = button(ctx.backLabel ?? (general ? t.backProfile : t.back), ctx.back, "section-back");
-  ctx.toolbar.replaceChildren(back, header);
+  const choices = el("div", null, "actions page-actions");
+  choices.append(button(general ? t.generalAction : t.tailoredAction, () => start("resume"), "primary"));
+  if (!general) choices.append(button(t.letterAction, () => start("letter")));
+  const resume = button(t.resumeDraft, () => showEditor(true), "primary");
+  ctx.toolbar.replaceChildren(back, header, choices, resume);
+
   const editor = el("section", null, "document-editor");
   const history = el("section", null, "card document-history");
+  const storageNotice = el("p", t.storageError, "workspace-error");
+  storageNotice.hidden = true;
+  storageNotice.setAttribute("role", "status");
   ctx.content.className = "document-workspace";
-  ctx.content.replaceChildren(editor, history);
-  const hasProfile = [profile.name, profile.details?.familyName, profile.role, profile.summary, profile.workFormat, profile.location, ...(profile.skills ?? [])]
-    .some(value => value?.trim());
-  const canCreate = ctx.library.cases.length > 0 || (general && hasProfile);
-  if (canCreate) ctx.toolbar.append(choices);
+  ctx.content.replaceChildren(storageNotice, editor, history);
+  let editorView;
+  ctx.signal?.addEventListener("abort", () => editorView?.abort(), {once: true});
 
-  function closeEditor() {
-    editor.replaceChildren();
-    history.hidden = false;
-    choices.hidden = false;
+  function persist() {
+    const saved = state.persist();
+    if (ctx.isCurrent()) storageNotice.hidden = saved;
+  }
+
+  async function write(operation) {
+    const pending = Promise.resolve().then(operation);
+    state.write = pending;
+    try { return await pending; }
+    finally { if (state.write === pending) state.write = null; }
+  }
+
+  function sourceDetails(items) {
+    const details = el("details", null, "document-sources");
+    details.append(el("summary", t.sources));
+    const list = el("ul");
+    for (const item of items) list.append(el("li", item.title));
+    details.append(list);
+    return details;
+  }
+
+  function confirm(trigger, title, help, actionText, action) {
+    const dialog = el("dialog", null, "document-delete-confirmation");
+    const heading = el("h2", title);
+    heading.id = "document-delete-heading";
+    const explanation = el("p", help);
+    explanation.id = "document-delete-explanation";
+    dialog.setAttribute("aria-labelledby", heading.id);
+    dialog.setAttribute("aria-describedby", explanation.id);
+    const error = el("p", null, "workspace-error");
+    error.setAttribute("role", "alert");
+    const cancel = button(t.cancel, () => dialog.close());
+    const remove = button(actionText, async () => {
+      if (remove.disabled || state.write || !ctx.isCurrent()) return;
+      remove.disabled = cancel.disabled = true;
+      error.textContent = "";
+      try {
+        const next = await action();
+        if (!ctx.isCurrent()) return;
+        dialog.close();
+        next?.();
+      } catch (cause) {
+        if (ctx.isCurrent()) error.textContent = String(cause);
+      } finally { remove.disabled = cancel.disabled = false; }
+    }, "document-delete");
+    dialog.oncancel = event => { if (remove.disabled) event.preventDefault(); };
+    dialog.onclose = () => {
+      dialog.remove();
+      if (trigger.isConnected) trigger.focus({preventScroll: true});
+    };
+    const actions = el("footer");
+    actions.append(cancel, remove);
+    dialog.append(heading, explanation, error, actions);
+    ctx.content.append(dialog);
+    dialog.showModal();
+    cancel.focus();
   }
 
   function start(kind) {
-    choices.hidden = true;
-    history.hidden = true;
+    const ranked = suggestedCases(job, ctx.library.cases);
+    state.editor = {step: "cases", kind, caseIds: ranked.filter(row => row.score > 0).map(row => row.story.id)};
+    showEditor(true);
+  }
+
+  function showEditor(focus) {
+    editorView?.abort();
+    editorView = new AbortController();
+    state.showDraft = true;
+    persist();
+    choices.hidden = resume.hidden = history.hidden = true;
+    const record = state.editor;
+    if (record.step === "cases") chooseCases(record, focus);
+    else editText(record, focus);
+  }
+
+  function discardEditor() {
+    state.editor = null;
+    showHistory(true);
+  }
+
+  function chooseCases(record, focus) {
+    const {kind} = record;
     const form = el("form", null, "card workspace-form");
     const ranked = suggestedCases(job, ctx.library.cases);
-    const chosen = new Set(ranked.filter(row => row.score > 0).map(row => row.story.id));
+    const existing = new Set(ranked.map(({story}) => story.id));
+    const chosen = new Set(record.caseIds.filter(id => existing.has(id)));
     const compose = button(t.compose, () => {
       const selected = ranked.filter(row => chosen.has(row.story.id)).map(row => row.story);
-      editText(kind, selected, composeDocument(kind, job, profile, selected, ctx.lang));
+      const body = composeDocument(kind, job, profile, selected, ctx.lang);
+      state.editor = {step: "text", kind, sources: selected.map(({id, title}) => ({id, title})), body,
+        rewrite: createRewriteState(body)};
+      showEditor(true);
     }, "primary");
     const needsCase = !general || !hasProfile;
     compose.disabled = needsCase && !chosen.size;
@@ -153,6 +255,8 @@ export async function renderDocuments(vacancyId, ctx) {
         pick.onchange = () => {
           if (pick.checked) chosen.add(story.id);
           else chosen.delete(story.id);
+          record.caseIds = [...chosen];
+          persist();
           compose.disabled = needsCase && !chosen.size;
         };
         const choice = el("label");
@@ -162,98 +266,175 @@ export async function renderDocuments(vacancyId, ctx) {
       form.append(group);
     }
     form.append(el("h2", general ? t.general : kind === "resume" ? t.tailoredAction : t.letterAction));
-    const recommended = ranked.filter(item => item.score > 0);
-    caseGroup(recommended, t.suggested);
-    caseGroup(ranked.filter(item => item.score === 0), recommended.length ? t.remaining : t.cases);
+    caseGroup(ranked.filter(row => row.score > 0), t.suggested);
+    caseGroup(ranked.filter(row => row.score === 0), ranked.some(row => row.score > 0) ? t.remaining : t.cases);
     const actions = el("div", null, "actions");
-    actions.append(compose, button(t.cancel, closeEditor));
+    actions.append(compose, button(t.cancel, discardEditor));
     form.append(actions);
     editor.replaceChildren(form);
-    form.querySelector("input, button").focus();
+    if (focus) form.querySelector("input, button")?.focus();
   }
 
-  function editText(kind, sources, initialText) {
-    choices.hidden = true;
-    history.hidden = true;
-    const form = el("form", null, "card workspace-form");
+  function editText(record, focus) {
+    const {kind, sources} = record;
+    const form = el("form", null, "card workspace-form document-edit");
     const text = el("textarea");
-    text.rows = 12;
+    text.rows = 16;
     text.required = true;
-    text.value = initialText;
+    text.value = record.body;
+    const bodyField = field(t.body, text);
+    bodyField.className = "document-draft-field";
+    const panels = el("div", null, "document-edit-panels");
+    const {signal} = editorView;
+    const rewrite = createAiDraft(text, {...ctx, signal, isCurrent: () => ctx.isCurrent() && !signal.aborted,
+      onInput(value) { if (state.editor === record) record.body = value; },
+      onChange() { if (state.editor === record) persist(); },
+      onPreview(visible) { panels.classList.toggle("has-proposal", visible); },
+    }, record.rewrite);
+    panels.append(bodyField, rewrite.actions, rewrite.result);
+
     const save = el("button", t.save, "primary");
     save.type = "submit";
-    const error = el("p", null, "workspace-error");
+    const error = el("p", record.error, "workspace-error");
     error.setAttribute("role", "alert");
     const actions = el("div", null, "actions");
-    actions.append(save, button(t.cancel, closeEditor));
-    form.append(el("h2", general ? t.general : t[kind]), field(t.body, text), createAiDraft(text, ctx));
-    if (sources.length) form.append(el("p", t.sources + " — " + sources.map(s => s.title).join(", ")));
+    const remove = button(t.deleteDraft, () => confirm(remove, t.deleteDraftQuestion, t.deleteDraftHelp, t.deleteDraft,
+      () => discardEditor), "document-delete");
+    actions.append(save, button(t.history, () => showHistory(true)), remove);
+    form.append(el("h2", `${t.draft} · ${t[kind]}`), panels);
+    if (sources.length) form.append(sourceDetails(sources));
     form.append(error, actions);
     form.onsubmit = async event => {
       event.preventDefault();
-      if (save.disabled) return;
+      if (state.write || save.disabled) return;
       if (!text.value.trim()) { text.focus(); return; }
       save.disabled = true;
       form.inert = true;
       try {
-        const item = {vacancyId, kind, body: text.value, caseIds: sources.map(s => s.id)};
-        const version = await ctx.invoke("save_document", {item});
+        const version = await write(async () => {
+          try {
+            const item = {vacancyId, kind, body: text.value, caseIds: sources.map(source => source.id)};
+            const saved = await ctx.invoke("save_document", {item});
+            state.editor = null;
+            state.versionId = saved.id;
+            state.showDraft = false;
+            persist();
+            return saved;
+          } catch (cause) {
+            record.error = String(cause);
+            throw cause;
+          }
+        });
         if (!ctx.isCurrent()) return;
         versions.unshift(version);
-        closeEditor();
-        showHistory(version.id);
-      } catch (cause) { error.textContent = String(cause); }
+        showHistory(true);
+      } catch { if (ctx.isCurrent()) error.textContent = record.error; }
       finally { save.disabled = false; form.inert = false; }
     };
     editor.replaceChildren(form);
-    text.focus();
+    if (focus) text.focus();
   }
 
-  function showHistory(openId) {
-    history.replaceChildren(el("h2", t.history));
-    if (!versions.length) history.append(el("p", t.empty, "company"));
-    if (!canCreate) history.append(el("p", general ? t.profileHelp : t.noCases, "document-guidance"));
-    for (const version of versions) {
-      const detail = el("details", null, "document-version");
-      const title = t[version.kind] + " · " + t.version + " #" + version.id;
-      const status = version.sentAt == null ? t.saved
-        : t.sent + " " + new Date(version.sentAt * 1000).toLocaleString(ctx.lang);
-      detail.open = version.id === openId;
-      const summary = el("summary");
-      summary.append(el("strong", title), el("small", status));
-      detail.append(summary);
-      const body = el("textarea");
-      body.setAttribute("aria-label", title);
-      body.readOnly = true;
-      body.value = version.body;
-      body.rows = 10;
-      detail.append(body);
-      if (version.sources.length) detail.append(el("p", t.sources + " — " + version.sources.map(s => s.title).join(", ")));
-      const actions = el("div", null, "actions");
-      actions.append(button(t.copyVersion, () => {
-        const currentCases = new Map(ctx.library.cases.map(story => [story.id, story]));
-        editText(version.kind, version.sources.map(source => currentCases.get(source.id) ?? source), version.body);
-      }));
-      if (!general && version.sentAt == null) {
-        const error = el("p", null, "workspace-error");
-        error.setAttribute("role", "alert");
-        const mark = button(t.mark, async () => {
-          if (mark.disabled) return;
-          mark.disabled = true;
-          try {
-            const marked = await ctx.invoke("mark_document_sent", {vacancyId, id: version.id});
-            if (!ctx.isCurrent()) return;
-            Object.assign(version, marked);
-            showHistory(version.id);
-          } catch (cause) { mark.disabled = false; error.textContent = String(cause); }
-        });
-        actions.append(mark);
-        detail.append(error);
-      }
-      detail.append(actions);
-      history.append(detail);
+  function showHistory(focus) {
+    editorView?.abort();
+    editor.replaceChildren();
+    state.showDraft = false;
+    choices.hidden = !canCreate || !!state.editor;
+    resume.hidden = !state.editor;
+    history.hidden = false;
+    const heading = el("h2", t.history);
+    heading.tabIndex = -1;
+    history.replaceChildren(heading);
+    const selected = versions.find(version => version.id === state.versionId) ?? versions[0];
+    state.versionId = selected?.id ?? null;
+    persist();
+
+    if (!selected) {
+      history.append(el("p", t.empty, "company"));
+      if (!canCreate) history.append(el("p", general ? t.profileHelp : t.noCases, "document-guidance"));
+      if (focus) heading.focus({preventScroll: true});
+      return;
     }
+    const layout = el("div", null, "document-history-layout");
+    const list = el("nav", null, "document-version-list");
+    list.setAttribute("aria-label", t.history);
+    let selectedButton;
+    const status = version => version.sentAt == null ? t.saved
+      : `${t.sent} ${new Date(version.sentAt * 1000).toLocaleString(ctx.lang)}`;
+    for (const version of versions) {
+      const option = button("", () => {
+        if (version === selected) return;
+        state.versionId = version.id;
+        showHistory(true);
+      }, "document-version-option");
+      option.append(el("strong", `${t[version.kind]} · #${version.id}`), el("small", status(version)));
+      if (version === selected) {
+        option.setAttribute("aria-current", "true");
+        selectedButton = option;
+      }
+      list.append(option);
+    }
+    const reader = el("article", null, "document-reader");
+    const readerHeading = el("header", null, "document-reader-header");
+    readerHeading.append(el("h3", t[selected.kind]), el("small", `${t.version} #${selected.id} · ${status(selected)}`));
+    reader.append(readerHeading, el("div", selected.body, "document-prose"));
+    if (selected.sources.length) reader.append(sourceDetails(selected.sources));
+    const error = el("p", null, "workspace-error");
+    error.setAttribute("role", "alert");
+    const actions = el("div", null, "actions");
+    actions.append(button(t.copyText, async () => {
+      error.textContent = "";
+      try {
+        await navigator.clipboard.writeText(selected.body);
+        if (ctx.isCurrent()) ctx.notice(t.copied);
+      } catch { if (ctx.isCurrent() && reader.isConnected) error.textContent = t.copyError; }
+    }));
+    if (!state.editor) actions.append(button(t.copyVersion, () => {
+      state.editor = {step: "text", kind: selected.kind, sources: selected.sources, body: selected.body,
+        rewrite: createRewriteState(selected.body)};
+      showEditor(true);
+    }));
+    if (!general && selected.sentAt == null) {
+      const mark = button(t.mark, async () => {
+        if (state.write) return;
+        mark.disabled = true;
+        error.textContent = "";
+        try {
+          const marked = await write(() => ctx.invoke("mark_document_sent", {vacancyId, id: selected.id}));
+          if (!ctx.isCurrent()) return;
+          Object.assign(selected, marked);
+          if (!history.hidden && state.versionId === selected.id) showHistory(true);
+        } catch (cause) { if (ctx.isCurrent() && reader.isConnected) error.textContent = String(cause); }
+        finally { mark.disabled = false; }
+      });
+      actions.append(mark);
+    }
+    const remove = button(t.deleteVersion, () => confirm(remove, t.deleteVersionQuestion,
+      selected.sentAt == null ? t.deleteVersionHelp : t.deleteSentHelp, t.deleteVersion, async () => {
+        await write(async () => {
+          await ctx.invoke("delete_document", {vacancyId, id: selected.id});
+          if (state.versionId === selected.id) {
+            const index = versions.indexOf(selected);
+            state.versionId = (versions[index + 1] ?? versions[index - 1])?.id ?? null;
+            persist();
+          }
+        });
+        return () => {
+          versions.splice(versions.indexOf(selected), 1);
+          showHistory(true);
+        };
+      }), "document-delete");
+    actions.append(remove);
+    reader.append(error, actions);
+    layout.append(list, reader);
+    history.append(layout);
+    if (focus) selectedButton.focus({preventScroll: true});
   }
-  showHistory(ctx.openVersionId);
-  if (canCreate && (ctx.createKind === "resume" || (!general && ctx.createKind === "letter"))) start(ctx.createKind);
+
+  if (versions.some(version => version.id === ctx.openVersionId)) {
+    state.versionId = ctx.openVersionId;
+    showHistory(false);
+  } else if (state.editor && state.showDraft) showEditor(false);
+  else if (!state.editor && canCreate && (ctx.createKind === "resume" || (!general && ctx.createKind === "letter"))) start(ctx.createKind);
+  else showHistory(false);
 }

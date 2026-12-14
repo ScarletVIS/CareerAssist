@@ -83,16 +83,18 @@ fn installation_requires_a_current_offer_and_single_exclusive_operation() {
 }
 
 #[test]
-fn native_close_and_native_install_cannot_start_over_each_other() {
+fn native_exit_and_native_install_cannot_start_over_each_other() {
     let updates = Updates::default();
     let applying = updates.protect_install().unwrap();
-    assert!(!updates.allow_window_close());
+    assert!(!updates.allow_exit(|| true));
     drop(applying);
-    // A failed install releases the guard, so closing the window works again.
-    assert!(updates.allow_window_close());
-    // A close accepted during download prevents a late installer from starting.
+    // Saving a recording can reject the exit while leaving the updater usable.
+    assert!(!updates.allow_exit(|| false));
+    assert!(updates.protect_install().is_ok());
+    // An exit accepted during download prevents a late installer from starting.
+    assert!(updates.allow_exit(|| true));
     assert!(updates.protect_install().is_err());
-    assert!(updates.allow_window_close());
+    assert!(updates.allow_exit(|| unreachable!()));
 }
 
 #[test]

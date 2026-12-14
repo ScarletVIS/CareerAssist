@@ -40,6 +40,12 @@ pub(crate) struct Claim {
     staged_order: Vec<String>,
 }
 
+pub(super) fn last_check_error(error: Option<String>) -> Option<String> {
+    // Older builds saved this countdown after blocking a manual check before it made a request.
+    error
+        .filter(|message| !message.starts_with("LinkedIn ответил HTTP 429. Повтор возможен через "))
+}
+
 fn read_search(row: &rusqlite::Row<'_>) -> rusqlite::Result<Search> {
     Ok(Search {
         id: row.get(0)?,
@@ -48,7 +54,7 @@ fn read_search(row: &rusqlite::Row<'_>) -> rusqlite::Result<Search> {
         limit: row.get(3)?,
         enabled: row.get(4)?,
         next_at: row.get(5)?,
-        last_error: row.get(6)?,
+        last_error: last_check_error(row.get(6)?),
         pending: row.get(7)?,
     })
 }
@@ -137,7 +143,7 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
         .query_row(
             "SELECT s.input,s.result_limit,s.revision,s.checkpoint,s.staged
              FROM linkedin_search s CROSS JOIN linkedin_cooldown c
-             WHERE s.id=?1 AND c.blocked_until<=?2 AND (?3 OR (s.enabled=1 AND s.next_at<=?2))",
+             WHERE s.id=?1 AND (?3 OR (s.enabled=1 AND s.next_at<=?2 AND c.blocked_until<=?2))",
             params![id, now, manual],
             |row| {
                 Ok((
@@ -168,6 +174,7 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
         .transpose()
 }
 
+#[cfg(test)]
 pub(crate) fn blocked_until(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row(
         "SELECT blocked_until FROM linkedin_cooldown WHERE id=1",
@@ -250,6 +257,11 @@ pub(crate) struct Scan<'a> {
     pub(crate) error: Option<&'a str>,
 }
 
+pub(crate) struct ScanResult {
+    pub(crate) search: Search,
+    pub(crate) new_urls: Vec<String>,
+}
+
 #[cfg(test)]
 pub(crate) fn finish(
     conn: &mut Connection,
@@ -270,6 +282,7 @@ pub(crate) fn finish(
             error,
         },
     )
+    .map(|result| result.map(|result| result.search))
 }
 
 pub(crate) fn finish_scan(
@@ -282,7 +295,7 @@ pub(crate) fn finish_scan(
         complete,
         error,
     }: Scan<'_>,
-) -> Result<Option<Search>> {
+) -> Result<Option<ScanResult>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
         "UPDATE linkedin_search SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1
@@ -292,6 +305,7 @@ pub(crate) fn finish_scan(
     {
         return Ok(None);
     }
+    let mut new_urls = Vec::new();
     for draft in rows.iter().rev() {
         let canonical = draft
             .url
@@ -302,12 +316,22 @@ pub(crate) fn finish_scan(
         if !canonical || draft.title.trim().is_empty() {
             return Err("Некорректная карточка LinkedIn. / Invalid LinkedIn posting.".into());
         }
-        tx.execute(
+        let description = !draft.description.trim().is_empty();
+        let encoded = serde_json::to_string(draft)?;
+        let inserted = tx.execute(
             "INSERT INTO linkedin_search_post(search_id,url,has_description,draft) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(search_id,url) DO UPDATE SET draft=excluded.draft,has_description=1
-             WHERE excluded.has_description=1 AND linkedin_search_post.has_description=0",
-            params![claim.id, draft.url, !draft.description.trim().is_empty(), serde_json::to_string(draft)?],
+             ON CONFLICT(search_id,url) DO NOTHING",
+            params![claim.id, draft.url, description, encoded],
         )?;
+        if inserted != 0 {
+            new_urls.push(draft.url.clone());
+        } else if description {
+            tx.execute(
+                "UPDATE linkedin_search_post SET draft=?3,has_description=1
+                 WHERE search_id=?1 AND url=?2 AND has_description=0",
+                params![claim.id, draft.url, encoded],
+            )?;
+        }
     }
     for draft in detail_attempts {
         let updated = (!draft.description.trim().is_empty())
@@ -347,9 +371,21 @@ pub(crate) fn finish_scan(
             )?;
         }
     }
-    let saved = search(&tx, claim.id)?;
+    let search = search(&tx, claim.id)?;
     tx.commit()?;
-    Ok(Some(saved))
+    Ok(Some(ScanResult { search, new_urls }))
+}
+
+pub(crate) fn count_reviewable(conn: &Connection, id: i64, urls: &[String]) -> Result<usize> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT EXISTS(SELECT 1 FROM linkedin_search_post p
+         WHERE p.search_id=?1 AND p.url=?2 AND p.dismissed=0 AND {NOT_IMPORTED})"
+    ))?;
+    let mut count = 0;
+    for url in urls {
+        count += statement.query_row(params![id, url], |row| row.get::<_, usize>(0))?;
+    }
+    Ok(count)
 }
 
 pub(crate) fn inbox(conn: &Connection, id: i64) -> Result<Vec<Draft>> {

@@ -45,6 +45,10 @@ fn public_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) async fn get(input: &str) -> Result<Vec<u8>, String> {
+    checked_bytes(request(input).await?).await
+}
+
+pub(super) async fn request(input: &str) -> Result<reqwest::Response, String> {
     let url = public_url(input)?;
     let host = url.domain().ok_or(ADDRESS)?;
     let timeout = Duration::from_secs(8);
@@ -66,7 +70,10 @@ pub(crate) async fn get(input: &str) -> Result<Vec<u8>, String> {
         .timeout(Duration::from_secs(35))
         .build()
         .map_err(|_| CONNECT)?;
-    let response = client.get(url).send().await.map_err(|_| CONNECT)?;
+    client.get(url).send().await.map_err(|_| CONNECT.into())
+}
+
+pub(super) async fn checked_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!(

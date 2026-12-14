@@ -243,7 +243,7 @@ struct Employment {
 enum WorkFormat {
     Single(String),
     Group {
-        #[serde(rename = "workFormatsElement")]
+        #[serde(default, rename = "workFormatsElement")]
         formats: Vec<String>,
     },
 }

@@ -1,8 +1,9 @@
 const deferredKey = "careerassist.deferredUpdate";
 
-export function bindUpdateDialog({byId, invoke, storage, t, language}) {
+export function bindUpdateDialog({byId, invoke, storage, t, language, onAvailable}) {
   const dialog = byId("update-dialog");
   const close = byId("close-update");
+  const announcedVersions = new Set();
   let phase = "idle", installed = "", update = null, error = "", deferred = "";
   try { deferred = storage.getItem(deferredKey) || ""; } catch { /* Storage may be unavailable. */ }
 
@@ -48,17 +49,25 @@ export function bindUpdateDialog({byId, invoke, storage, t, language}) {
       phase = "checkFailed";
     }
     render();
+    const version = update?.version;
+    if (version && version !== deferred && !announcedVersions.has(version)) {
+      announcedVersions.add(version);
+      onAvailable?.({version, open: () => version !== deferred && showAvailable(version)});
+    }
+  }
+
+  function showAvailable(version) {
+    if (!update || version !== update.version || dialog.open) return false;
+    dialog.showModal();
+    render();
+    return true;
   }
 
   byId("check-updates").onclick = () => {
     if (!dialog.open) dialog.showModal();
     return check();
   };
-  byId("view-update").onclick = () => {
-    if (!update || dialog.open) return;
-    dialog.showModal();
-    render();
-  };
+  byId("view-update").onclick = () => showAvailable(update?.version);
   byId("retry-update").onclick = check;
   byId("defer-update").onclick = () => {
     if (phase !== "available") return;

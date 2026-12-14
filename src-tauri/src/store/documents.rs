@@ -1,4 +1,4 @@
-use super::{Result, workspace};
+use super::{MAX_SAFE_ID, Result, workspace};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -128,6 +128,12 @@ fn insert(tx: &Transaction, doc: &Document, id: Option<i64>) -> Result<i64> {
         params![id, doc.vacancy_id, doc.kind.value(), doc.body, doc.sent_at],
     )?;
     let id = tx.last_insert_rowid();
+    if id > MAX_SAFE_ID {
+        return Err(
+            "Не удалось присвоить номер версии документа. / No document version IDs are available."
+                .into(),
+        );
+    }
     for (position, source) in doc.sources.iter().enumerate() {
         tx.execute(
             "INSERT INTO document_source(document_id,position,story_id,title) VALUES(?1,?2,?3,?4)",
@@ -166,6 +172,17 @@ pub(crate) fn save(conn: &mut Connection, draft: Draft) -> Result<Document> {
     doc.id = insert(&tx, &doc, None)?;
     tx.commit()?;
     Ok(doc)
+}
+
+pub(crate) fn delete(conn: &Connection, vacancy_id: Option<i64>, id: i64) -> Result<()> {
+    if conn.execute(
+        "DELETE FROM document_version WHERE id=?1 AND vacancy_id IS ?2",
+        params![id, vacancy_id],
+    )? == 0
+    {
+        return Err("Версия документа не найдена. / Document version not found.".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn mark_sent(conn: &mut Connection, vacancy_id: i64, id: i64) -> Result<Document> {
@@ -213,7 +230,7 @@ pub(crate) fn validate(
 ) -> Result<()> {
     let mut ids = HashSet::new();
     for doc in docs {
-        if !(1..=(1i64 << 53) - 1).contains(&doc.id)
+        if !(1..=MAX_SAFE_ID).contains(&doc.id)
             || !ids.insert(doc.id)
             || doc.vacancy_id.is_some_and(|id| !vacancies.contains(&id))
             || (doc.vacancy_id.is_none() && doc.kind != Kind::Resume)

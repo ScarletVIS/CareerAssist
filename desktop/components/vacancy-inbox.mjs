@@ -1,8 +1,8 @@
 import {providerError} from "./ai-draft.mjs";
 import {formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
 import {vacancySkillKey} from "./vacancy-cards.mjs";
+import {scheduledProviderNames} from "./vacancy-providers.mjs";
 
-const providers = {linkedin: "LinkedIn", hh: "hh.ru", geekjob: "GeekJob", getmatch: "getmatch", telegram: "Telegram"};
 const maxDescription = 32_000;
 
 function element(tag, copy, className) {
@@ -158,7 +158,7 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
     const identity = element("div");
     const title = element("h2", saved ? null : item.title);
     if (saved) title.append(action(item.title, () => openVacancy(saved.id), "vacancy-open"));
-    const source = providers[row.provider ?? "linkedin"];
+    const source = scheduledProviderNames[row.provider ?? "linkedin"];
     identity.append(title, element("p", [item.company, source].filter(Boolean).join(" · "), "vacancy-muted"));
     header.append(identity);
     if (linkedinUrl && !item.description?.trim()) {

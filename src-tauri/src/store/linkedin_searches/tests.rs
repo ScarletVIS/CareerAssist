@@ -57,13 +57,29 @@ fn migrates_version_ten_and_keeps_the_report_and_cooldown_after_restart() {
     assert_eq!(due(&conn, 1810).unwrap(), [saved.id]);
     assert_eq!(block_until(&conn, 2700).unwrap(), 2700);
     assert_eq!(block_until(&conn, 2000).unwrap(), 2700);
+    conn.execute(
+        "UPDATE linkedin_search SET last_error=?2 WHERE id=?1",
+        params![saved.id, "LinkedIn ответил HTTP 429. Повтор возможен через 24 мин. / LinkedIn returned HTTP 429. Retry in 24 min."],
+    )
+    .unwrap();
     drop(conn);
 
     let conn = store::open(&path).unwrap();
     assert_eq!(blocked_until(&conn).unwrap(), 2700);
-    assert_eq!(list(&conn).unwrap()[0].next_at, 2700);
+    let searches = list(&conn).unwrap();
+    assert_eq!(searches[0].next_at, 2700);
+    assert!(searches[0].last_error.is_none());
+    let source = store::scheduled_sources::get(
+        &conn,
+        store::scheduled_sources::Provider::Linkedin,
+        saved.id,
+    )
+    .unwrap();
+    assert!(source.last_error.is_none());
     assert!(due(&conn, 2699).unwrap().is_empty());
-    assert!(claim(&conn, saved.id, 2699, true).unwrap().is_none());
+    assert!(claim(&conn, saved.id, 2699, false).unwrap().is_none());
+    assert!(claim(&conn, saved.id, 2699, true).unwrap().is_some());
+    assert_eq!(blocked_until(&conn).unwrap(), 2700);
     assert_eq!(due(&conn, 2700).unwrap(), [saved.id]);
 }
 
@@ -341,7 +357,7 @@ fn scheduled_checks_retry_missing_descriptions_after_the_discovery_checkpoint() 
         None,
     )
     .unwrap();
-    assert!(queued(&conn).unwrap().is_empty());
+    assert!(queued(&conn, false).unwrap().is_empty());
     assert!(
         pending_board(&conn, Provider::Linkedin, id, 20)
             .unwrap()
@@ -382,7 +398,7 @@ fn scheduled_checks_retry_missing_descriptions_after_the_discovery_checkpoint() 
         pending_descriptions(&conn, id, 2).unwrap(),
         [newest, oldest]
     );
-    assert_eq!(queued(&conn).unwrap(), [(Provider::Linkedin, id)]);
+    assert_eq!(queued(&conn, false).unwrap(), [(Provider::Linkedin, id)]);
     assert_eq!(
         pending_board(&conn, Provider::Linkedin, id, 20).unwrap(),
         [described]
@@ -433,4 +449,46 @@ fn a_detail_response_does_not_restore_a_dismissed_or_imported_card() {
     assert_eq!(updated, 0);
     assert!(inbox(&conn, id).unwrap().is_empty());
     assert!(pending_descriptions(&conn, id, 4).unwrap().is_empty());
+}
+
+#[test]
+fn scan_reports_only_new_posts_still_available_for_review() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = save(&conn, None, "Rust", 30, 20, true, 1).unwrap().id;
+    let first = claim(&conn, id, 1, true).unwrap().unwrap();
+    let mut repeat = post(1);
+    let dismissed = post(2);
+    finish(
+        &mut conn,
+        &first,
+        2,
+        &[repeat.clone(), dismissed.clone()],
+        true,
+        None,
+    )
+    .unwrap();
+    dismiss(&mut conn, id, std::slice::from_ref(&dismissed.url)).unwrap();
+    let imported = post(3);
+    store::intake::save(&mut conn, &imported).unwrap();
+    let fresh = post(4);
+    repeat.description = "Updated description of a known post.".into();
+    let second = claim(&conn, id, 3, true).unwrap().unwrap();
+    let result = finish_scan(
+        &mut conn,
+        &second,
+        4,
+        Scan {
+            rows: &[repeat, dismissed, imported, fresh.clone()],
+            detail_attempts: &[],
+            complete: true,
+            error: None,
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(result.new_urls.len(), 2);
+    assert_eq!(count_reviewable(&conn, id, &result.new_urls).unwrap(), 1);
+    store::intake::save(&mut conn, &fresh).unwrap();
+    assert_eq!(count_reviewable(&conn, id, &result.new_urls).unwrap(), 0);
 }

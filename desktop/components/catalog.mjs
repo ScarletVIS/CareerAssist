@@ -49,7 +49,7 @@ function errorText(cause, lang) {
   return text;
 }
 
-export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, back, afterImport, afterBatchImport}) {
+export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, back, afterImport, afterBatchImport, onBatchComplete}) {
   const t = labels[lang] ?? labels.ru;
   const tr = (ru, en) => lang === "en" ? en : ru;
   const panel = el("section", null, "catalog-panel");
@@ -271,6 +271,8 @@ export async function renderCatalog({invoke, lang, content, toolbar, isCurrent, 
         if (result.existing) existing++; else added++;
       } catch (cause) { failures.push([row.title, errorText(cause, lang)]); }
     }
+    const failed = failures.length;
+    onBatchComplete?.({added, existing, failed, remaining: rows.length - added - existing - failed});
     if (added || existing) await afterBatchImport?.();
     if (!isCurrent()) return;
     const result = el("section", null, "card workspace-form import-result");

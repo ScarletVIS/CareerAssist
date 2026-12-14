@@ -315,11 +315,12 @@ dependencies = [
 
 [[package]]
 name = "careerassist-desktop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "careerassist",
  "dom_query",
  "flate2",
+ "gio",
  "httpdate",
  "libc",
  "lopdf",

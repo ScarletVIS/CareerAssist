@@ -64,7 +64,7 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
     return {id, revision:stored.get(id).revision, chats:list()};
   }
   function open() {
-    const calls = [], opened = [];
+    const calls = [], opened = [], replies = [];
     const chat = createExperienceChat({
       getAiPreferences: () => ({provider:"ollama", models:{ollama:"test-model"}}),
       async invoke(command, args) {
@@ -77,7 +77,7 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
           return chat ? {...persist(args.id, chat, args.revision), chat} : null;
         }
         if (command === "experience_chat_save") {
-          beforeChatSave?.();
+          await beforeChatSave?.();
           return persist(args.id ?? nextId++, args.chat, args.revision);
         }
         if (command === "experience_chat_apply") {
@@ -88,6 +88,7 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
         return respond(command, args);
       },
       openExperience: tab => opened.push(tab),
+      onReply: reply => replies.push(reply),
     });
     const ready = chat.activate("en");
     const {element} = chat;
@@ -98,8 +99,8 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
     const edit = value => { input.value = value; input.oninput(); };
     const submit = () => form.onsubmit({preventDefault() {}});
     const choose = value => { history.value = String(value); return history.onchange(); };
-    return {element, activate:chat.activate, startWith:chat.startWith, find, input, edit,
-      submit, history, choose, calls, opened, ready, reopen:open};
+    return {element, activate:chat.activate, startWith:chat.startWith, openChat:chat.openChat, find, input, edit,
+      submit, history, choose, calls, opened, replies, ready, reopen:open};
   }
   return open();
 }
@@ -117,6 +118,29 @@ test("prefills a new experience chat and only replaces an existing draft after c
   await view.find("Continue").onclick();
   assert.equal(view.input.value, "I want to record a SQL example.\n");
   assert.deepEqual(view.calls, [["experience_chat_list", undefined]]);
+});
+
+test("experience chat reports a saved reply and protects unsent text when opening it", async t => {
+  let release, writing;
+  const saving = new Promise(resolve => { writing = resolve; });
+  const view = experienceScreen(t, () => ({draft:{cases:[{key:"case-a", title:"An experience draft"}]}, questions:[]}),
+    () => new Promise(resolve => { release = resolve; writing(); }));
+  await view.ready;
+  view.edit("My original experience");
+  const pending = view.submit();
+  await saving;
+  assert.deepEqual(view.replies, []);
+  release();
+  await pending;
+  assert.deepEqual(view.replies, [{id:1, failed:false, hasDraft:true}]);
+  await view.find("New chat").onclick();
+  view.edit("Another unsent experience description");
+  assert.equal(view.openChat(1), true);
+  assert.equal(view.input.value, "Another unsent experience description");
+  assert.ok(!view.find("Continue").parent.hidden);
+  await view.find("Continue").onclick();
+  assert.ok(view.find("My original experience"));
+  assert.equal(view.input.value, "");
 });
 
 test("loads a file locally and imports only explicitly reviewed data with usable links", async t => {

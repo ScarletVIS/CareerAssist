@@ -28,12 +28,12 @@ function settingsScreen(t) {
     constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
-  return (invoke, settings, {transcription = false, focusTranscription = false} = {}) => {
+  return (invoke, settings, {transcription = false, focusTranscription = false, onWhisperInstallComplete} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => !transcription && command === "interview_whisper_get"
       ? Promise.resolve({supported: false}) : invoke(command, args);
     renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
-      isCurrent: () => true, settings, focusTranscription});
+      isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete});
     const label = [...content.walk()].find(node => node.textContent === "Codex model");
     return {codex: label.querySelector("select"), label, content};
   };
@@ -87,6 +87,7 @@ test("Whisper is downloaded only after a click and becomes available without man
   const screen = settingsScreen(t);
   let pendingInstall;
   let installs = 0;
+  const outcomes = [];
   const invoke = async command => {
     if (command === "load_ai_preferences") return null;
     if (command === "interview_whisper_get") return {supported: true, installSupported: true, configured: false};
@@ -95,7 +96,8 @@ test("Whisper is downloaded only after a click and becomes available without man
     return new Promise(resolve => { pendingInstall = resolve; });
   };
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
-  const view = screen(invoke, settings, {transcription: true, focusTranscription: true});
+  const view = screen(invoke, settings, {transcription: true, focusTranscription: true,
+    onWhisperInstallComplete: succeeded => outcomes.push(succeeded)});
   await new Promise(setImmediate);
   const nodes = [...view.content.walk()];
   const title = nodes.find(node => node.textContent === "Interview transcription");
@@ -113,9 +115,11 @@ test("Whisper is downloaded only after a click and becomes available without man
   assert.equal(progress.hidden, false);
   await install.onclick();
   assert.equal(installs, 1);
+  assert.deepEqual(outcomes, []);
   pendingInstall({supported: true, installSupported: true, configured: true, managedInstalled: true,
     executablePath: "/managed/whisper-cli", modelPath: "/managed/ggml-base.bin"});
   await operation;
+  assert.deepEqual(outcomes, [true]);
   assert.equal(progress.hidden, true);
   assert.equal(installActions.hidden, true);
   assert.equal(nodes.find(node => node.textContent === "Whisper is ready to transcribe").hidden, false);

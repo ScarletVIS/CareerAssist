@@ -2,15 +2,19 @@ mod feed;
 mod network;
 
 pub(crate) use crate::store::intake::Draft as Listing;
+use crate::store::vacancy_searches::{Claim, Provider as SearchProvider};
 pub(crate) use feed::job_postings;
 pub(crate) use network::{get, response_bytes};
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashSet;
+use tauri::AppHandle;
 
 const INVALID: &str =
     "Проверьте ссылку выбранного источника. / Check the URL for the selected source.";
 const FORMAT: &str = "Не удалось прочитать вакансии из ответа источника. / Could not read vacancies from the source response.";
+const LIMIT: &str = "Выберите от 1 до 100 вакансий. / Select 1 to 100 vacancies.";
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -83,12 +87,54 @@ fn board(provider: Provider, input: &str) -> Result<Board, String> {
     })
 }
 
+struct ScheduledSelection<'a> {
+    provider: SearchProvider,
+    known: &'a HashSet<String>,
+}
+
+fn posting_locations(provider: Provider, row: &Value) -> String {
+    let (primary, others) = match provider {
+        Provider::Greenhouse => return field(&row["location"], "name").trim().into(),
+        Provider::Lever => (
+            field(&row["categories"], "location"),
+            &row["categories"]["allLocations"],
+        ),
+        Provider::Ashby => (field(row, "location"), &row["secondaryLocations"]),
+        Provider::Custom => return String::new(),
+    };
+    let secondary = others
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().or_else(|| value["location"].as_str()));
+    let mut seen = HashSet::new();
+    std::iter::once(primary)
+        .chain(secondary)
+        .map(str::trim)
+        .filter(|location| !location.is_empty() && seen.insert(*location))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+pub(crate) fn matches_scheduled_filter(
+    title: &str,
+    description: &str,
+    location: &str,
+    lowercase_filter: &str,
+) -> bool {
+    lowercase_filter.is_empty()
+        || [title, location, description]
+            .iter()
+            .any(|value| value.to_lowercase().contains(lowercase_filter))
+}
+
 fn listings(
     provider: Provider,
     board: &Board,
     bytes: &[u8],
     filter: &str,
     limit: usize,
+    scheduled: Option<ScheduledSelection<'_>>,
 ) -> Result<Vec<Listing>, String> {
     let body: Value = serde_json::from_slice(bytes).map_err(|_| FORMAT)?;
     let rows = match provider {
@@ -97,6 +143,7 @@ fn listings(
     }
     .ok_or(FORMAT)?;
     let mut result = Vec::new();
+    let mut selected_urls = HashSet::new();
     for row in rows {
         let (title, link) = match provider {
             Provider::Ashby if row["isListed"] == true => {
@@ -106,7 +153,16 @@ fn listings(
             Provider::Lever => (field(row, "text"), field(row, "hostedUrl")),
             _ => continue,
         };
-        if !title.to_lowercase().contains(filter) || title.is_empty() || link.is_empty() {
+        if title.trim().is_empty() || link.is_empty() {
+            continue;
+        }
+        if let Some(selection) = &scheduled {
+            if selection.known.contains(link)
+                || !Url::parse(link).is_ok_and(|url| selection.provider.accepts_url(&url))
+            {
+                continue;
+            }
+        } else if !filter.is_empty() && !title.to_lowercase().contains(filter) {
             continue;
         }
         if let Some(id) = &board.job {
@@ -145,19 +201,79 @@ fn listings(
             }
             _ => field(row, "descriptionPlain").to_owned(),
         };
+        let mut metadata = None;
+        if scheduled.is_some() {
+            let location = posting_locations(provider, row);
+            if !matches_scheduled_filter(title, &description, &location, filter) {
+                continue;
+            }
+            if !selected_urls.insert(link) {
+                continue;
+            }
+            if !location.is_empty() {
+                metadata = Some(crate::store::intake::Metadata {
+                    location,
+                    ..Default::default()
+                });
+            }
+        }
         result.push(Listing {
             title: title.into(),
             url: link.into(),
             company: board.company.clone(),
             description,
             skills: vec![],
-            metadata: None,
+            metadata,
         });
         if result.len() == limit {
             break;
         }
     }
     Ok(result)
+}
+
+fn scheduled_board(provider: Provider, input: &str, limit: u32) -> Result<Board, String> {
+    if !(1..=100).contains(&limit) {
+        return Err(LIMIT.into());
+    }
+    let source = board(provider, input)?;
+    if source.job.is_some() {
+        return Err("Для расписания укажите ссылку на список вакансий компании. / Enter the company job board URL for a scheduled search.".into());
+    }
+    Ok(source)
+}
+
+pub(crate) fn validate_search(provider: Provider, input: &str, limit: u32) -> Result<(), String> {
+    scheduled_board(provider, input, limit).map(|_| ())
+}
+
+pub(crate) async fn scheduled_vacancies(
+    app: &AppHandle,
+    provider: Provider,
+    claim: &Claim,
+) -> Result<Vec<Listing>, String> {
+    let source = scheduled_board(provider, &claim.input, claim.limit)?;
+    let rate = match provider {
+        Provider::Greenhouse => &crate::source_requests::GREENHOUSE,
+        Provider::Lever => &crate::source_requests::LEVER,
+        Provider::Ashby => &crate::source_requests::ASHBY,
+        Provider::Custom => return Err(INVALID.into()),
+    };
+    let permit = rate.acquire().await?;
+    let response = network::request(&source.endpoint).await?;
+    permit.check(&response, app)?;
+    let bytes = network::checked_bytes(response).await?;
+    listings(
+        provider,
+        &source,
+        &bytes,
+        &claim.filter.trim().to_lowercase(),
+        claim.limit as usize,
+        Some(ScheduledSelection {
+            provider: claim.provider,
+            known: &claim.known,
+        }),
+    )
 }
 
 #[tauri::command]
@@ -168,7 +284,7 @@ pub(crate) async fn board_vacancies(
     limit: u32,
 ) -> Result<Vec<Listing>, String> {
     if !(1..=100).contains(&limit) {
-        return Err("Выберите от 1 до 100 вакансий. / Select 1 to 100 vacancies.".into());
+        return Err(LIMIT.into());
     }
     let filter = filter.trim().to_lowercase();
     if matches!(provider, Provider::Custom) {
@@ -178,7 +294,7 @@ pub(crate) async fn board_vacancies(
     }
     let board = board(provider, &input)?;
     let bytes = get(&board.endpoint).await?;
-    listings(provider, &board, &bytes, &filter, limit as usize)
+    listings(provider, &board, &bytes, &filter, limit as usize, None)
 }
 
 #[cfg(test)]
@@ -206,18 +322,98 @@ mod tests {
         ];
         for (provider, input, response) in cases {
             let source = board(provider, input).unwrap();
-            let jobs = listings(provider, &source, response.as_bytes(), "rust", 1).unwrap();
+            assert!(validate_search(provider, input, 1).is_err());
+            let jobs = listings(provider, &source, response.as_bytes(), "rust", 1, None).unwrap();
             assert_eq!(jobs.len(), 1);
             assert!(jobs[0].description.contains("Work here"));
             assert!(!jobs[0].description.contains('<'));
             assert_eq!(jobs[0].title, "Rust");
             assert!(
-                listings(provider, &source, response.as_bytes(), "other", 1)
+                listings(provider, &source, response.as_bytes(), "other", 1, None)
                     .unwrap()
                     .is_empty()
             );
         }
         assert!(board(Provider::Lever, "https://jobs.lever.co.example.test/acme").is_err());
+    }
+
+    #[test]
+    fn validates_company_boards_before_scheduling() {
+        for (provider, input) in [
+            (
+                Provider::Greenhouse,
+                "https://job-boards.greenhouse.io/example",
+            ),
+            (Provider::Lever, "https://jobs.eu.lever.co/example/"),
+            (Provider::Ashby, "https://jobs.ashbyhq.com/example"),
+        ] {
+            assert!(validate_search(provider, input, 100).is_ok());
+            assert!(validate_search(provider, input, 0).is_err());
+            assert!(validate_search(provider, input, 101).is_err());
+            assert!(validate_search(provider, "", 1).is_err());
+            assert!(validate_search(provider, "https://example.org/jobs", 1).is_err());
+        }
+    }
+
+    #[test]
+    fn company_board_filters_include_secondary_locations() {
+        let rows = [
+            (
+                Provider::Lever,
+                serde_json::json!({"categories":{"location":"Paris","allLocations":["Paris","Belgrade, Serbia"]}}),
+            ),
+            (
+                Provider::Ashby,
+                serde_json::json!({"location":"Paris","secondaryLocations":[{"location":"Belgrade, Serbia"}]}),
+            ),
+        ];
+        for (provider, row) in rows {
+            let location = posting_locations(provider, &row);
+            assert_eq!(location, "Paris; Belgrade, Serbia");
+            assert!(matches_scheduled_filter(
+                "Engineer", "", &location, "serbia"
+            ));
+        }
+    }
+
+    #[test]
+    fn scheduled_selection_fills_limit_with_new_matching_posts_in_board_order() {
+        let source = scheduled_board(
+            Provider::Greenhouse,
+            "https://boards.greenhouse.io/example",
+            2,
+        )
+        .unwrap();
+        let bytes = br#"{"jobs":[
+            {"title":"Developer in Berlin","absolute_url":"https://careers.example/seen"},
+            {"title":"Designer","absolute_url":"https://careers.example/design"},
+            {"title":"Developer in Berlin","absolute_url":"http://careers.example/insecure"},
+            {"title":"Backend developer","absolute_url":"https://careers.example/one","content":"&lt;p&gt;Build services in Berlin&lt;/p&gt;"},
+            {"title":"Developer in Berlin","absolute_url":"https://careers.example/one"},
+            {"title":"Engineer","absolute_url":"https://careers.example/two","location":{"name":"Berlin, Germany"}},
+            {"title":"Developer in Berlin","absolute_url":"https://careers.example/three"}
+        ]}"#;
+        let known = HashSet::from(["https://careers.example/seen".to_owned()]);
+        let jobs = listings(
+            Provider::Greenhouse,
+            &source,
+            bytes,
+            "berlin",
+            2,
+            Some(ScheduledSelection {
+                provider: SearchProvider::Greenhouse,
+                known: &known,
+            }),
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].url, "https://careers.example/one");
+        assert_eq!(jobs[0].description, "Build services in Berlin");
+        assert_eq!(jobs[1].url, "https://careers.example/two");
+        assert_eq!(
+            jobs[1].metadata.as_ref().unwrap().location,
+            "Berlin, Germany"
+        );
     }
 
     #[test]

@@ -7,6 +7,45 @@ const transcriptLimit = 100_000;
 const length = value => [...value].length;
 const providerNames = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"};
 
+export function createInterviewGeneration({invoke, makeChannel, onComplete}) {
+  const tasks = new Map();
+
+  function start(args, {vacancyTitle, company}) {
+    const {id} = args;
+    const existing = tasks.get(id);
+    if (existing) return existing;
+
+    const task = {phase: "starting", onProgress: null};
+    tasks.set(id, task);
+    async function generate() {
+      const onProgress = makeChannel();
+      onProgress.onmessage = phase => {
+        if (tasks.get(id) !== task || !task.phase) return;
+        task.phase = phase;
+        task.onProgress?.(phase);
+      };
+      return invoke("interview_generate", {...args, onProgress});
+    }
+    function finish(failed, value) {
+      task.phase = null;
+      if (tasks.get(id) === task) onComplete?.({id, failed, vacancyTitle, company});
+      return {failed, value};
+    }
+    task.promise = generate().then(value => finish(false, value), error => finish(true, error));
+    return task;
+  }
+
+  return {
+    start,
+    get: id => tasks.get(id),
+    consume(id, task) {
+      if (tasks.get(id) !== task) return false;
+      return tasks.delete(id);
+    },
+    clear() { tasks.clear(); },
+  };
+}
+
 function element(tag, value, className) {
   const node = document.createElement(tag);
   if (value != null) node.textContent = value;
@@ -30,7 +69,7 @@ function textField(labelText, rows) {
 }
 
 function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy, openSettings,
-  onPending, onTranscript, onRecordingSaved}) {
+  onPending, onTranscript, onRecordingSaved, onTranscriptionComplete}) {
   const section = element("section", null, "interview-recording");
   const heading = element("h4", tr("Запись звонка", "Record the call"));
   heading.id = "interview-recording-heading";
@@ -262,7 +301,14 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
 
   function transcribeRecording(recordingId) {
     return run("transcribe", async () => {
-      const result = await invoke("interview_recording_transcribe", {id, recordingId});
+      let result;
+      try {
+        result = await invoke("interview_recording_transcribe", {id, recordingId});
+      } catch (cause) {
+        onTranscriptionComplete(false);
+        throw cause;
+      }
+      onTranscriptionComplete(true);
       if (!isCurrent()) return;
       onTranscript(result);
       message = tr("Расшифровка добавлена в поле текста.", "The transcription was added to the text field.");
@@ -306,9 +352,9 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
   return {section, load, sync};
 }
 
-export async function renderInterview({content, toolbar, lang, invoke, isCurrent, id, back, backLabel,
+export async function renderInterview({content, toolbar, lang, invoke, isCurrent, id, exampleKey, back, backLabel,
   getAiPreferences, openSettings, openTranscriptionSettings, onSaved, openApplication, setDraftPending,
-  setScreeningWritePending, setRecordingPending}) {
+  setScreeningWritePending, setRecordingPending, loadExamples, interviewGeneration, onScreeningTaskComplete}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const heading = element("h1", tr("Собеседование", "Interview"));
   if (!isCurrent()) return;
@@ -322,6 +368,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     preparationTitle.focus();
     preparationTitle.scrollIntoView?.({block: "start"});
   });
+  jumpToPreparation.id = "interview-jump-to-preparation";
   interviewActions.append(jumpToPreparation, application);
   const header = element("div");
   header.append(heading, vacancy);
@@ -339,6 +386,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
   const screening = element("section", null, "card interview-screening");
   const screeningTitle = element("h3", tr("HR-скрининг", "HR screening"));
   screeningTitle.id = "interview-screening-title";
+  screeningTitle.tabIndex = -1;
   screening.setAttribute("aria-labelledby", screeningTitle.id);
   const transcript = textField(tr("Текст HR-скрининга", "HR screening transcript"), 6);
   transcript.input.placeholder = tr("Запишите беседу текстом или вставьте расшифровку.", "Type your notes or paste a transcript.");
@@ -389,6 +437,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       current = {...current, hasApplication: true};
       void onSaved?.();
     },
+    onTranscriptionComplete: succeeded => screeningTaskComplete("transcription", succeeded),
   });
   screening.append(screeningTitle, recorder.section, transcript.label, transcriptLimitHint, screeningActions, screeningDisclosure,
     screeningApplicationHint, screeningStatus, screeningError, staleResult, screeningResult);
@@ -634,7 +683,18 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       display(next, true);
       status.textContent = "";
     });
-    if (completed) await recorder.load();
+    if (!completed) return;
+    const task = interviewGeneration.get(id);
+    if (task) {
+      if (items.length) interviewGeneration.consume(id, task);
+      else void showGeneration(task);
+    }
+    await recorder.load();
+  }
+
+  function screeningTaskComplete(kind, succeeded) {
+    const {vacancyTitle, company} = current;
+    onScreeningTaskComplete?.({kind, succeeded, vacancyTitle, company});
   }
 
   function submitScreening(withAi) {
@@ -649,9 +709,13 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       let next;
       try {
         next = await invoke(command, args);
+      } catch (cause) {
+        if (withAi) screeningTaskComplete("analysis", false);
+        throw cause;
       } finally {
         setScreeningWritePending?.(false);
       }
+      if (withAi) screeningTaskComplete("analysis", true);
       if (!isCurrent()) return;
       showScreening(next);
       current = {...current, hasApplication: true};
@@ -662,16 +726,38 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     }, screeningStatus, screeningError);
   }
 
-  async function generateQuestions() {
-    const configured = options();
-    if (!configured) return;
-    const completed = await run("generate", tr("Подбираем вопросы и кейсы…", "Finding questions and relevant cases…"), async () => {
-      const next = await invoke("interview_generate", {id, ...configured, language: lang});
-      if (!isCurrent()) return;
-      display(next, false);
-      status.textContent = tr("Проверьте черновики ответов перед сохранением.", "Review your draft answers before saving.");
+  function generateQuestions() {
+    if (generate.disabled || !isCurrent()) return;
+    const task = interviewGeneration.start({id, ...options(), language: lang}, current);
+    return showGeneration(task, {focus: true});
+  }
+
+  async function showGeneration(task, {focus = false} = {}) {
+    const progress = {
+      starting: tr("Подготавливаем запрос…", "Preparing the request…"),
+      waiting: tr("ИИ занят. Подбор начнётся автоматически.", "AI is busy. Question generation will start automatically."),
+      generating: tr("Подбираем вопросы и кейсы…", "Finding questions and relevant cases…"),
+    };
+    const updateProgress = phase => {
+      if (isCurrent()) status.textContent = progress[phase];
+    };
+    const completed = await run("generate", progress[task.phase] ?? "", async () => {
+      task.onProgress = updateProgress;
+      try {
+        const {failed, value} = await task.promise;
+        if (!isCurrent()) return;
+        if (!interviewGeneration.consume(id, task)) {
+          status.textContent = "";
+          return;
+        }
+        if (failed) throw value;
+        display(value, false);
+        status.textContent = tr("Проверьте черновики ответов перед сохранением.", "Review your draft answers before saving.");
+      } finally {
+        if (task.onProgress === updateProgress) task.onProgress = null;
+      }
     });
-    if (completed) questionHeading?.focus();
+    if (completed && focus) questionHeading?.focus();
   }
 
   async function refineAnswer() {
@@ -718,5 +804,19 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     });
   }
 
-  await load();
+  const [, examples] = await Promise.all([load(), loadExamples()]);
+  if (!isCurrent()) return;
+  examples.className = "card interview-examples";
+  const examplesTitle = examples.querySelector("h2");
+  function reveal(target) {
+    target.tabIndex = -1;
+    target.focus({preventScroll: true});
+    target.scrollIntoView({block: "start"});
+  }
+  page.append(examples);
+  interviewActions.append(action(tr("К примерам", "Go to examples"), () => reveal(examplesTitle)));
+  if (exampleKey) {
+    const target = [...examples.querySelectorAll("article")].find(article => article.dataset.exampleKey === exampleKey);
+    reveal(target ?? examplesTitle);
+  }
 }

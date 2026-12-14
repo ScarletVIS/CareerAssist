@@ -314,7 +314,7 @@ fn active_queues_are_ready_before_next_fetch_and_during_source_cooldown() {
 
     assert!(due(&db, 100).unwrap().is_empty());
     assert_eq!(
-        queued(&db).unwrap(),
+        queued(&db, false).unwrap(),
         [
             (Provider::Linkedin, linkedin.id),
             (Provider::Telegram, telegram.id)
@@ -345,7 +345,7 @@ fn active_queues_are_ready_before_next_fetch_and_during_source_cooldown() {
     );
     set_mode(&db, Provider::Linkedin, linkedin.id, Mode::Paused, 100).unwrap();
     set_mode(&db, Provider::Telegram, telegram.id, Mode::Stopped, 100).unwrap();
-    assert!(queued(&db).unwrap().is_empty());
+    assert!(queued(&db, false).unwrap().is_empty());
 }
 
 #[test]
@@ -470,4 +470,161 @@ fn pending_board_gives_unattempted_postings_a_turn_with_limit_one() {
         [newest, oldest]
     );
     assert_eq!(get(&db, Provider::Hh, source.id).unwrap().pending, 2);
+}
+
+#[test]
+fn upgrades_v21_scheduled_queue_cooldown_and_inbox_without_reusing_deleted_ids() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("profile.sqlite");
+    let db = store::open_v20_fixture(&path);
+    db.execute_batch(include_str!("../../schema-v21.sql"))
+        .unwrap();
+    let post = posting("https://hh.ru/vacancy/42");
+    db.execute_batch(
+        "INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at,last_found)
+         VALUES(1,'hh','Rust','',30,20,0,3000,1),(2,'geekjob','backend',NULL,30,20,1,3000,NULL);
+         DELETE FROM vacancy_search WHERE id=2;
+         UPDATE vacancy_source_cooldown SET blocked_until=100 WHERE provider='hh';
+         INSERT INTO vacancy(id,title,company) VALUES(1,'Engineer','Test');
+         INSERT INTO vacancy_inbox(vacancy_id,provider,status) VALUES(1,'linkedin','favorite');"
+    ).unwrap();
+    db.execute(
+        "INSERT INTO vacancy_search_post(search_id,url,draft,attempted_at) VALUES(1,?1,?2,3)",
+        params![post.url, serde_json::to_string(&post).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut db = store::open(&path).unwrap();
+    let saved = get(&db, Provider::Hh, 1).unwrap();
+    assert_eq!(
+        (saved.mode, saved.last_found, saved.pending),
+        (Mode::Paused, Some(1), 1)
+    );
+    assert!(saved.filter.is_empty());
+    assert_eq!(pending_board(&db, Provider::Hh, 1, 1).unwrap(), [post]);
+    assert_eq!(
+        db.query_row("SELECT attempted_at FROM vacancy_search_post", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        vacancy_searches::blocked_until(&db, vacancy_searches::Provider::Hh).unwrap(),
+        100
+    );
+    assert_eq!(vacancy_inbox::favorite_ids(&db).unwrap(), [1]);
+    let new_source = save(
+        &mut db,
+        &settings(Provider::Lever, "https://jobs.lever.co/acme"),
+        100,
+    )
+    .unwrap();
+    assert!(new_source.id > 2);
+    remove(&db, Provider::Hh, 1).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM vacancy_search_post", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get::<_, usize>(0)
+        })
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn company_schedules_reopen_and_import_filtered_postings_without_ai_or_duplicates() {
+    for (provider, board, job) in [
+        (
+            Provider::Ashby,
+            "https://jobs.ashbyhq.com/acme",
+            "https://jobs.ashbyhq.com/acme/one",
+        ),
+        (
+            Provider::Greenhouse,
+            "https://job-boards.greenhouse.io/acme",
+            "https://career.example/jobs/one",
+        ),
+        (
+            Provider::Lever,
+            "https://jobs.eu.lever.co/acme",
+            "https://jobs.eu.lever.co/acme/one",
+        ),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("profile.sqlite");
+        let mut db = store::open(&path).unwrap();
+        let mut config = settings(provider, board);
+        config.filter = " PHP ".into();
+        let source = save(&mut db, &config, 1).unwrap();
+        let claim = vacancy_searches::claim(&db, source.id, 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.filter, "PHP");
+        let first = posting(job);
+        let second = posting(&format!("{job}-two"));
+        let mut still_matches = posting(&format!("{job}-three"));
+        still_matches.title = "PHP and Rust".into();
+        vacancy_searches::finish(
+            &mut db,
+            &claim,
+            2,
+            &[first.clone(), second.clone(), still_matches.clone()],
+            None,
+        )
+        .unwrap();
+        drop(db);
+
+        let mut db = store::open(&path).unwrap();
+        assert_eq!(queued(&db, true).unwrap(), [(provider, source.id)]);
+        assert!(
+            save_board_post(
+                &mut db,
+                provider,
+                source.id,
+                &first,
+                &first,
+                Review::default()
+            )
+            .unwrap()
+        );
+        let saved = store::library(&mut db).unwrap().vacancies.remove(0);
+        let source_data = intake::source(&db, saved.id.unwrap()).unwrap().unwrap();
+        assert_eq!(
+            (source_data.url, source_data.description),
+            (first.url.clone(), first.description)
+        );
+        assert!(source_data.analysis.is_none());
+        assert_eq!(
+            db.query_row("SELECT provider FROM vacancy_inbox", [], |row| row
+                .get::<_, Provider>(0))
+                .unwrap(),
+            provider
+        );
+        config.id = Some(source.id);
+        config.filter = "Rust".into();
+        let updated = save(&mut db, &config, 3).unwrap();
+        assert_eq!(
+            (updated.id, updated.next_run, updated.pending),
+            (source.id, Some(3), 1)
+        );
+        let next = vacancy_searches::claim(&db, updated.id, 3, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.filter, "Rust");
+        assert!(next.known.contains(&first.url));
+        assert!(!next.known.contains(&second.url));
+        assert!(next.known.contains(&still_matches.url));
+        assert_eq!(
+            pending_board(&db, provider, source.id, 100).unwrap(),
+            [still_matches]
+        );
+        set_mode(&db, provider, updated.id, Mode::Paused, 4).unwrap();
+        assert!(due(&db, 4).unwrap().is_empty());
+    }
 }

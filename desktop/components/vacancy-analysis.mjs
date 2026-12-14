@@ -1,17 +1,9 @@
 import {text} from "../i18n.mjs";
-import {providerError} from "./ai-draft.mjs";
+import {configuredProviderOptions, providerError} from "./ai-draft.mjs";
 import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
   formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
 
-export function vacancyAnalysisOptions(preferences) {
-  const provider = preferences?.provider;
-  const model = preferences?.models?.[provider]?.trim();
-  if (provider === "codex") return model ? {provider, model} : {provider};
-  if (provider === "ollama" && model) return {provider, model};
-  const apiKey = preferences?.apiKey?.trim();
-  if (provider === "claude" && model && apiKey) return {provider, model, apiKey};
-  return null;
-}
+export {configuredProviderOptions as vacancyAnalysisOptions};
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -82,7 +74,7 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
   const description = [...new Set([item.customDescription, ...sources.map(source => source.description)]
     .map(value => value?.trim()).filter(Boolean))].join("\n\n");
   const posting = {title:item.title, company:item.company ?? "", description, skills:item.skills};
-  const options = vacancyAnalysisOptions(aiPreferences);
+  const options = configuredProviderOptions(aiPreferences);
   const providerName = {codex:"OpenAI", claude:"Anthropic", ollama:"Ollama"};
   const hint = node("small", !description
     ? tr("Добавьте описание вакансии для анализа.", "Add a vacancy description to run the analysis.")

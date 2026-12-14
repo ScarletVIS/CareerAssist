@@ -15,7 +15,7 @@ use tokio::{
 };
 
 const SETUP: &str = "Установите Codex CLI 0.170.0 или новее. Для нестандартного пути задайте CAREERASSIST_CODEX_BIN. / Install Codex CLI 0.170.0 or later, or set CAREERASSIST_CODEX_BIN to its executable.";
-const LOGIN: &str = "Войдите в ChatGPT через кнопку подключения Codex. / Sign in to ChatGPT using the Codex connection button.";
+const LOGIN: &str = "Войдите в ChatGPT в разделе «Настройки» → «Подключение ИИ». / Sign in to ChatGPT under Settings → AI connection.";
 const START: &str = "Не удалось запустить Codex. / Could not start Codex.";
 const ISOLATION: &str = "Codex не подтвердил изоляцию текстового сеанса. Обновите CLI и проверьте его настройки. / Codex could not confirm a text-only session. Update the CLI and check its configuration.";
 const RESPONSE: &str = "Не удалось получить текст из Codex. Проверьте подключение и доступ к модели. / Could not obtain a response from Codex. Check your connection and model access.";

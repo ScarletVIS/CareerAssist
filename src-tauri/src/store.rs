@@ -39,7 +39,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 31;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -93,6 +93,12 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 29 {
         tx.execute_batch(include_str!("schema-v29.sql"))?;
         vacancy_cards::install_invalidation(&tx)?;
+    }
+    if version < 30 {
+        tx.execute_batch(include_str!("schema-v30.sql"))?;
+    }
+    if version < 31 {
+        tx.execute_batch(include_str!("schema-v31.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -193,7 +199,28 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v31_columns(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER enqueue_linkedin_detail;
+         DROP INDEX linkedin_detail_order;
+         ALTER TABLE linkedin_search_post DROP COLUMN detail_order;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v30_columns(conn: &Connection) {
+    drop_v31_columns(conn);
+    conn.execute(
+        "ALTER TABLE linkedin_cooldown DROP COLUMN rate_limit_streak",
+        [],
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v29_tables(conn: &Connection) {
+    drop_v30_columns(conn);
     conn.execute_batch(
         "DROP VIEW vacancy_origin; DROP VIEW archived_vacancy; DROP TRIGGER record_vacancy_age;
         DROP TABLE vacancy_age; DROP INDEX inbox_status; DROP INDEX linkedin_pending_url;

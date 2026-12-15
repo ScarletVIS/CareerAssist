@@ -4,7 +4,7 @@ description: Проверка пакетов CareerAssist для Linux, Windows 
 ---
 
 1. Из корня выполните `cargo fmt --all --check`, `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`. Для JS в Bash выполните `node --input-type=module --check < desktop/app.js` и `node --test tests/ui/*.test.mjs`.
-2. Для каждой проверяемой ОС скачайте соответствующий артефакт из Actions или соберите его на этой ОС. [Команды и каталоги пакетов](../../../README.md#сборка-из-исходников).
+2. Для каждой проверяемой ОС скачайте соответствующий артефакт из Actions или соберите его на этой ОС. [Команды и каталоги пакетов](../../guide.ru.md#сборка-из-исходников).
 3. Проверьте содержимое и запуск пакета по таблице. На Windows и macOS используйте тестовую учётную запись ОС. На Linux укажите отдельный временный `XDG_DATA_HOME` при обоих запусках.
 
 | Платформа | Что проверить |

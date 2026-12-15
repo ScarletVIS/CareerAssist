@@ -3,6 +3,7 @@ import {readingView, readingButton} from "./document-reading.mjs";
 
 const copy = {
   ru: {
+    improve: "Улучшить с помощью ИИ", review: "Посмотреть правку ИИ", waiting: "Готовится правка…",
     edit: "Править", read: "Читать", documents: "Документы", back: "К вакансиям", backProfile: "К профилю",
     general: "Общее резюме", generalAction: "Составить общее резюме", tailoredAction: "Резюме под вакансию",
     letterAction: "Текст отклика", suggested: "Предложены по навыкам", remaining: "Остальные кейсы",
@@ -24,6 +25,7 @@ const copy = {
     storageError: "Не удалось сохранить состояние на диск. Оно доступно до закрытия приложения.",
   },
   en: {
+    improve: "Improve with AI", review: "Review AI edit", waiting: "Preparing an edit…",
     edit: "Edit", read: "Read", documents: "Documents", back: "Back to vacancies", backProfile: "Back to profile",
     general: "General résumé", generalAction: "Compose general résumé", tailoredAction: "Tailor résumé",
     letterAction: "Write application message", suggested: "Suggested by matching skills", remaining: "Other cases",
@@ -112,7 +114,8 @@ function field(label, input) {
 export async function renderDocuments(vacancyId, ctx) {
   const t = copy[ctx.lang] ?? copy.ru;
   const general = vacancyId === null;
-  const vacancy = ctx.library.vacancies.find(item => item.id === vacancyId);
+  const vacancy = general ? null : ctx.library.vacancies.find(item => item.id === vacancyId)
+    ?? await ctx.invoke("vacancy_job", {id: vacancyId});
   if ((!general && !vacancy) || !ctx.isCurrent()) return;
 
   const state = ctx.workspace.open(vacancyId);
@@ -307,10 +310,18 @@ export async function renderDocuments(vacancyId, ctx) {
     const header = el("div", null, "document-edit-header");
     const preview = el("div", null, "document-preview");
     const edit = button(t.edit, () => setEditing(true, true));
+    const improve = button(t.improve, () => {
+      if (record.rewrite.pending) return;
+      setEditing(true, false);
+      if (record.rewrite.proposal) return rewrite.proposal.focus();
+      rewrite.status.focus();
+      return rewrite.requestEdit();
+    });
     const read = button(t.read, () => setEditing(false, true));
     function syncDraftControls() {
       read.disabled = !text.value.trim();
-      edit.textContent = record.rewrite.proposal ? (ctx.lang === "en" ? "Review AI edit" : "Посмотреть правку ИИ") : t.edit;
+      improve.disabled = record.rewrite.pending;
+      improve.textContent = record.rewrite.pending ? t.waiting : record.rewrite.proposal ? t.review : t.improve;
     }
     record.rewrite.events.addEventListener("change", syncDraftControls, {signal});
     syncDraftControls();
@@ -325,7 +336,7 @@ export async function renderDocuments(vacancyId, ctx) {
         preview.replaceChildren();
         if (focusControl) text.focus();
       } else {
-        preview.replaceChildren(readingView(text.value, options, [edit]));
+        preview.replaceChildren(readingView(text.value, options, [improve, edit]));
         if (focusControl) edit.focus({preventScroll: true});
       }
     }

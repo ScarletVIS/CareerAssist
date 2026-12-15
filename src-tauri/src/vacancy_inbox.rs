@@ -1,8 +1,12 @@
 use crate::{Db, store::vacancy_inbox as inbox, with_db};
 
 #[tauri::command]
-pub(crate) fn vacancy_inbox_list(db: Db<'_>) -> Result<inbox::Inbox, String> {
-    with_db(db, inbox::list)
+pub(crate) fn vacancy_inbox_list(
+    db: Db<'_>,
+    status: inbox::Status,
+    offset: usize,
+) -> Result<inbox::Inbox, String> {
+    with_db(db, |conn| inbox::list(conn, status, offset))
 }
 
 #[tauri::command]

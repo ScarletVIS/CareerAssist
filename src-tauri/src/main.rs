@@ -56,7 +56,26 @@ fn with_db<T>(
 }
 #[tauri::command]
 fn library(db: Db<'_>) -> Result<Library, String> {
-    with_db(db, store::library)
+    with_db(db, store::window_library)
+}
+#[tauri::command]
+fn vacancy_choices(db: Db<'_>) -> Result<Vec<Job>, String> {
+    with_db(db, |conn| store::vacancy_choices(conn))
+}
+#[tauri::command]
+fn vacancy_job(db: Db<'_>, id: i64) -> Result<Job, String> {
+    with_db(db, |conn| store::job(conn, id))
+}
+#[tauri::command]
+fn application_vacancies(db: Db<'_>) -> Result<Vec<store::vacancy_cards::ApplicationJob>, String> {
+    with_db(db, |conn| store::vacancy_cards::application_jobs(conn))
+}
+#[tauri::command]
+async fn vacancy_page(
+    db: Db<'_>,
+    request: store::vacancy_cards::PageRequest,
+) -> Result<store::vacancy_cards::Page, String> {
+    with_db(db, |conn| store::vacancy_cards::page(conn, request))
 }
 #[tauri::command]
 fn vacancy_cards(db: Db<'_>, id: Option<i64>) -> Result<Vec<store::vacancy_cards::Card>, String> {
@@ -358,6 +377,10 @@ fn main() {
             updates::install_update,
             library,
             vacancy_cards,
+            vacancy_choices,
+            vacancy_job,
+            application_vacancies,
+            vacancy_page,
             save_vacancy,
             delete_vacancy,
             save_case,

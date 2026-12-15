@@ -18,6 +18,7 @@ const events = [
   {vacancyId: 6, status: "applied", occurredAt: time(2)},
   {vacancyId: 8, status: "applied", occurredAt: time(3)},
 ];
+const library = {vacancies: [], cases: [], skills: []};
 const fixture = {
   applications: [
     {vacancyId: 1, status: "interview", nextAction: "Confirm interviewer"},
@@ -92,14 +93,13 @@ function summaryDom(t) {
   const tree = node => [node, ...node.children.flatMap(tree)];
   const content = new Element("section");
   const toolbar = new Element("div");
-  return {content, toolbar, find: check => tree(content).find(check)};
+  return {content, toolbar, library: {...library, vacancyCount: 0}, find: check => tree(content).find(check), all: check => tree(content).filter(check)};
 }
 
-test("the empty weekly summary still provides the return path and does no mutation", async t => {
+test("Home shows an empty collection and weekly summary without writing data", async t => {
   const ui = summaryDom(t);
   const calls = [];
-  let returned = false;
-  await renderApplicationSummary({...ui, lang: "en", back() { returned = true; },
+  await renderApplicationSummary({...ui, lang: "en", back: null,
     isCurrent: () => true,
     invoke: async command => {
       calls.push(command);
@@ -107,10 +107,12 @@ test("the empty weekly summary still provides the return path and does no mutati
     },
   });
   assert.deepEqual(calls, ["list_applications", "tracker_details", "sent_versions",
-    "application_replies", "vacancy_cards"]);
+    "application_replies", "application_vacancies", "scheduled_sources"]);
   assert.ok(ui.find(node => node.textContent === "No applications were sent in this period."));
-  ui.toolbar.children.find(node => node.textContent === "Back to applications").onclick();
-  assert.equal(returned, true);
+  assert.deepEqual(ui.toolbar.children.map(item => item.textContent), ["Home"]);
+  assert.ok(ui.find(node => node.tag === "h2" && node.textContent === "Weekly summary"));
+  assert.ok(ui.find(node => node.textContent === "No sources configured yet."));
+  assert.ok(ui.all(node => node.tag === "progress").every(bar => bar.value === 0 && bar.max > 0));
 });
 
 test("recovers a failed load and opens an application directly from the weekly list", async t => {
@@ -127,7 +129,7 @@ test("recovers a failed load and opens an application directly from the weekly l
       if (failed && command === "tracker_details") throw new Error("Try again");
       return {
         list_applications: fixture.applications, tracker_details: fixture.tracker, sent_versions: fixture.sentVersions,
-        application_replies: fixture.replies, vacancy_cards: fixture.vacancies,
+        application_replies: fixture.replies, application_vacancies: fixture.vacancies, scheduled_sources: [],
       }[command];
     },
   });
@@ -137,4 +139,70 @@ test("recovers a failed load and opens an application directly from the weekly l
   assert.ok(ui.find(node => node.textContent === "1 of 1 responded"));
   ui.find(node => node.tag === "button" && node.textContent === "Role 3 · Studio").onclick();
   assert.deepEqual(opened, [3]);
+});
+
+test("Home compares current application statuses and links to collection and source sections", async t => {
+  const ui = summaryDom(t);
+  const opened = [];
+  const data = {
+    list_applications: fixture.applications, tracker_details: fixture.tracker, sent_versions: fixture.sentVersions,
+    application_replies: fixture.replies, application_vacancies: fixture.vacancies,
+    scheduled_sources: [{mode: "active", pending: 3}, {mode: "paused", pending: 2}, {mode: "stopped", pending: 0}],
+  };
+  await renderApplicationSummary({...ui, lang: "ru", isCurrent: () => true,
+    library: {vacancyCount: 50000, vacancies: [], cases: [{}, {}], skills: ["Rust", "SQL", "Go"]},
+    openSection: target => opened.push(target), invoke: async command => data[command],
+  });
+  assert.equal(ui.toolbar.children[0].textContent, "Главная");
+  assert.ok(ui.find(item => item.textContent === "Недельная сводка"));
+  assert.ok(ui.find(item => item.textContent === "Активных источников — 1 из 3 · В очереди — 5"));
+  const totals = ui.find(node => node.className === "home-totals");
+  assert.deepEqual(totals.children.map(row => row.children[1].textContent), [new Intl.NumberFormat("ru").format(50000), "2", "3"]);
+  assert.deepEqual(ui.all(node => node.tag === "progress").map(bar => [bar.value, bar.max]),
+    [[1, 8], [3, 8], [1, 8], [1, 8], [2, 8]]);
+  for (const label of ["Вакансии", "Кейсы", "К откликам", "Поиск по расписанию", "Новые вакансии"]) {
+    ui.find(node => node.tag === "button" && node.textContent === label).onclick();
+  }
+  assert.deepEqual(opened, ["vacancies", "experience", "applications", "scheduled-search", "vacancy-inbox"]);
+});
+
+test("a source error does not hide weekly statistics and can be retried", async t => {
+  const ui = summaryDom(t);
+  let failed = true;
+  await renderApplicationSummary({...ui, lang: "en", isCurrent: () => true,
+    invoke: async command => {
+      if (command === "scheduled_sources") {
+        if (failed) throw new Error("Source data unavailable");
+        return [{mode: "active", pending: 2}];
+      }
+      return command === "tracker_details" ? {events: [], deadlines: []} : [];
+    },
+  });
+  assert.match(ui.find(node => node.attributes.role === "alert").textContent, /Source data unavailable/);
+  assert.ok(ui.find(node => node.textContent === "No applications were sent in this period."));
+  failed = false;
+  await ui.find(node => node.textContent === "Retry loading sources").onclick();
+  assert.ok(ui.find(node => node.textContent === "Active sources — 1 of 1 · Queued — 2"));
+  assert.equal(ui.find(node => node.attributes.role === "alert"), undefined);
+});
+
+test("Home updates queued jobs without reloading the weekly summary or overwriting newer results", async t => {
+  const ui = summaryDom(t);
+  let refresh, pending = 0;
+  const calls = [];
+  await renderApplicationSummary({...ui, lang: "en", isCurrent: () => true,
+    onSourcesReady: update => { refresh = update; },
+    invoke: async command => {
+      calls.push(command);
+      if (command === "scheduled_sources") return [{mode: "active", pending}];
+      return command === "tracker_details" ? {events: [], deadlines: []} : [];
+    },
+  });
+  const weekly = ui.find(node => node.textContent === "Weekly summary");
+  pending = 4;
+  await refresh();
+  assert.equal(calls.length, 7);
+  assert.equal(calls.at(-1), "scheduled_sources");
+  assert.ok(ui.find(node => node.textContent === "Active sources — 1 of 1 · Queued — 4"));
+  assert.equal(ui.find(node => node.textContent === "Weekly summary"), weekly);
 });

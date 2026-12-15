@@ -80,11 +80,7 @@ pub(crate) async fn chat_send(
         );
     }
     let (job, description, history) = with_db(db.clone(), |conn| {
-        let job = store::library(conn)?
-            .vacancies
-            .into_iter()
-            .find(|j| j.id == Some(id))
-            .ok_or("Vacancy not found")?;
+        let job = store::job(conn, id)?;
         let description = crate::intake::sources(conn, id)?
             .into_iter()
             .find(|s| !s.description.trim().is_empty())

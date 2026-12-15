@@ -3,8 +3,15 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 #[tauri::command]
-pub(crate) fn prepared_candidates(db: Db<'_>) -> Result<store::Shortlist, String> {
-    with_db(db, store::candidates)
+pub(crate) async fn prepared_candidates(
+    db: Db<'_>,
+    offset: usize,
+    focus_id: Option<i64>,
+    initial_id: Option<i64>,
+) -> Result<store::Shortlist, String> {
+    with_db(db, |conn| {
+        store::candidate_page(conn, offset, focus_id, initial_id)
+    })
 }
 
 #[tauri::command]

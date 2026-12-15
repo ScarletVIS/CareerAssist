@@ -92,7 +92,7 @@
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form>button{justify-self:start}
 .settings-section .workspace-form [role=status]:empty{display:none}
-.settings-section .workspace-form .codex-account{overflow-wrap:anywhere}
+.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
 .settings-appearance>.workspace-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}
 @container (min-width: 54rem) {
   .settings-section:not(.settings-appearance) { grid-column: auto; }
@@ -103,11 +103,9 @@
     align-items: start;
   }
   .settings-appearance h2 { margin: .2rem 0 0; }
-  .settings-page:has(> .settings-section[hidden]) > .settings-appearance {
-    display: block;
-    grid-column: auto;
+  .settings-page:not(:has(> .settings-section[hidden])) > .settings-gmail {
+    grid-column: 1 / -1;
   }
-  .settings-page:has(> .settings-section[hidden]) > .settings-appearance h2 { margin-bottom: 1rem; }
 }
 .settings-section .settings-whisper-install{gap:.5rem .8rem}
 .settings-section .settings-whisper-ready{color:var(--ink);font-weight:600}
@@ -123,6 +121,7 @@
 
 /* Google Identity light button. Official icon from developers.google.com/static/identity/images/g-logo.png. */
 .workspace-form button.gmail-google-sign-in {
+  white-space: nowrap;
   display: inline-flex;
   align-items: center;
   justify-content: center;

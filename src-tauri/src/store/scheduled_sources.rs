@@ -17,6 +17,7 @@ pub(crate) enum Provider {
     Hh,
     Geekjob,
     Getmatch,
+    Talanto,
     Greenhouse,
     Lever,
     Ashby,
@@ -30,6 +31,7 @@ impl Provider {
             Self::Hh => "hh",
             Self::Geekjob => "geekjob",
             Self::Getmatch => "getmatch",
+            Self::Talanto => "talanto",
             Self::Greenhouse => "greenhouse",
             Self::Lever => "lever",
             Self::Ashby => "ashby",
@@ -39,6 +41,10 @@ impl Provider {
 
     pub(crate) fn is_company_board(self) -> bool {
         matches!(self, Self::Greenhouse | Self::Lever | Self::Ashby)
+    }
+
+    pub(crate) fn can_import_without_ai(self) -> bool {
+        self == Self::Talanto || self.is_company_board()
     }
 
     fn table(self) -> &'static str {
@@ -54,6 +60,7 @@ impl Provider {
             Self::Hh => Some(vacancy_searches::Provider::Hh),
             Self::Geekjob => Some(vacancy_searches::Provider::Geekjob),
             Self::Getmatch => Some(vacancy_searches::Provider::Getmatch),
+            Self::Talanto => Some(vacancy_searches::Provider::Talanto),
             Self::Greenhouse => Some(vacancy_searches::Provider::Greenhouse),
             Self::Lever => Some(vacancy_searches::Provider::Lever),
             Self::Ashby => Some(vacancy_searches::Provider::Ashby),
@@ -77,6 +84,7 @@ impl rusqlite::types::FromSql for Provider {
             "hh" => Ok(Self::Hh),
             "geekjob" => Ok(Self::Geekjob),
             "getmatch" => Ok(Self::Getmatch),
+            "talanto" => Ok(Self::Talanto),
             "greenhouse" => Ok(Self::Greenhouse),
             "lever" => Ok(Self::Lever),
             "ashby" => Ok(Self::Ashby),
@@ -479,10 +487,10 @@ pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<(Provider, i64)>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn queued(conn: &Connection, company_boards_only: bool) -> Result<Vec<(Provider, i64)>> {
+pub(crate) fn queued(conn: &Connection, without_ai: bool) -> Result<Vec<(Provider, i64)>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT provider,id FROM ({}) AS source WHERE enabled=1 AND stopped=0 AND pending>0
-         AND (NOT ?1 OR provider IN ('greenhouse','lever','ashby'))
+         AND (NOT ?1 OR provider IN ('greenhouse','lever','ashby','talanto'))
          AND (provider<>'linkedin' OR EXISTS(
              SELECT 1 FROM linkedin_search_post p WHERE p.search_id=source.id
              AND p.dismissed=0 AND p.has_description=1 AND {NOT_IMPORTED}
@@ -491,7 +499,7 @@ pub(crate) fn queued(conn: &Connection, company_boards_only: bool) -> Result<Vec
         source_query()
     ))?;
     Ok(stmt
-        .query_map([company_boards_only], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([without_ai], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
 }
 

@@ -54,6 +54,7 @@ impl From<Provider> for Source {
             Provider::Hh => Self::Hh,
             Provider::Geekjob => Self::Catalog(job_boards::Provider::Geekjob),
             Provider::Getmatch => Self::Catalog(job_boards::Provider::Getmatch),
+            Provider::Talanto => Self::Catalog(job_boards::Provider::Talanto),
             Provider::Greenhouse => Self::Company(boards::Provider::Greenhouse),
             Provider::Lever => Self::Company(boards::Provider::Lever),
             Provider::Ashby => Self::Company(boards::Provider::Ashby),
@@ -61,7 +62,11 @@ impl From<Provider> for Source {
     }
 }
 
-async fn collect(app: &AppHandle, claim: &Claim) -> Result<(Vec<Listing>, Option<String>), String> {
+async fn collect(
+    app: &AppHandle,
+    claim: &mut Claim,
+    stop: Option<&Cancellation>,
+) -> Result<(Vec<Listing>, Option<String>), String> {
     match Source::from(claim.provider) {
         Source::Catalog(provider) => {
             let found = job_boards::scheduled_board_vacancies(
@@ -78,10 +83,7 @@ async fn collect(app: &AppHandle, claim: &Claim) -> Result<(Vec<Listing>, Option
             let rows = headhunter::scheduled_vacancies(app, &claim.input, claim.limit).await?;
             Ok((rows, None))
         }
-        Source::Company(provider) => {
-            let rows = boards::scheduled_vacancies(app, provider, claim).await?;
-            Ok((rows, None))
-        }
+        Source::Company(provider) => boards::scheduled_vacancies(app, provider, claim, stop).await,
     }
 }
 
@@ -92,7 +94,7 @@ pub(crate) async fn run(
     stop: Option<&Cancellation>,
 ) -> Result<Option<(Search, Option<usize>)>, String> {
     let state = app.state::<Runs>();
-    let claim = {
+    let mut claim = {
         let mut running = state.lock()?;
         if running.contains(&id) {
             return if manual { Err(BUSY.into()) } else { Ok(None) };
@@ -122,7 +124,8 @@ pub(crate) async fn run(
         claim
     };
     let _running = Running { state: &state, id };
-    let (rows, error, found) = match collect(app, &claim).await {
+    let previous_cursor = claim.catalog_cursor.clone();
+    let (rows, error, found) = match collect(app, &mut claim, stop).await {
         Ok((rows, message)) => {
             let found = Some(
                 rows.iter()
@@ -141,6 +144,7 @@ pub(crate) async fn run(
         let saved = match searches::finish(conn, &claim, checked, &rows, error.as_deref()) {
             // The rejected batch has rolled back. Record the failure without fetching again on the next poll.
             Err(error) if !rows.is_empty() => {
+                claim.catalog_cursor = previous_cursor;
                 searches::finish(conn, &claim, checked, &[], Some(&error.to_string()))
             }
             result => result,

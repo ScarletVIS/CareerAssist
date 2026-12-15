@@ -286,6 +286,7 @@ export function createAiDraft(draft, ctx, state) {
   request.type = "button";
   const status = el("p");
   status.setAttribute("role", "status");
+  status.tabIndex = -1;
   actions.append(request, status);
   const result = el("section");
   result.className = "document-ai-proposal";
@@ -337,7 +338,7 @@ export function createAiDraft(draft, ctx, state) {
     if (state.original !== undefined) clear(t.changed);
     publish();
   }, {signal});
-  request.onclick = async () => {
+  async function requestEdit() {
     if (state.pending || !isCurrent()) return;
     if (!draft.value.trim()) { showMessage(t.empty, true); return; }
     if (Array.from(draft.value).length > 32_000) { showMessage(t.tooLong, true); return; }
@@ -359,7 +360,8 @@ export function createAiDraft(draft, ctx, state) {
       state.pending = false;
       publish();
     }
-  };
+  }
+  request.onclick = requestEdit;
   apply.onclick = () => {
     if (!state.proposal || state.pending || !isCurrent()) return;
     if (draft.value !== state.original) { clear(t.changed); publish(); return; }
@@ -374,5 +376,5 @@ export function createAiDraft(draft, ctx, state) {
     publish();
     request.focus();
   };
-  return {actions, result};
+  return {actions, result, requestEdit, status, proposal};
 }

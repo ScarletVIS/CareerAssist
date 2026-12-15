@@ -7,7 +7,7 @@ use super::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const NO_POST: &str =
     "Вакансия уже разобрана или недоступна. / The vacancy was already reviewed or is unavailable.";
@@ -63,6 +63,8 @@ struct LinkedInVacancy {
 
 #[derive(Serialize)]
 pub(crate) struct Inbox {
+    counts: Counts,
+    offset: usize,
     vacancies: Vec<SavedVacancy>,
     linkedin: Vec<LinkedInVacancy>,
 }
@@ -158,83 +160,137 @@ pub(super) fn mark_scheduled(
     Ok(())
 }
 
-pub(crate) fn list(conn: &mut Connection) -> Result<Inbox> {
-    let mut saved: HashMap<_, _> = snapshot(conn)?
-        .0
-        .into_iter()
-        .map(|entry| (entry.vacancy_id, (entry.provider, entry.status)))
-        .collect();
-    let mut confirmed: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut linkedin_urls = HashMap::new();
-    if !saved.is_empty() {
-        let mut skills = conn.prepare(
-            "SELECT vs.vacancy_id,s.name
-             FROM vacancy_inbox v JOIN vacancy_skill vs USING(vacancy_id) JOIN skill s ON s.id=vs.skill_id
-             WHERE EXISTS (SELECT 1 FROM story_skill ss WHERE ss.skill_id=s.id)
-                OR EXISTS (SELECT 1 FROM experience_skill es JOIN experience_entry e ON e.id=es.entry_id
-                           WHERE es.skill_id=s.id AND e.kind IN ('workplace','project'))
-             ORDER BY vs.vacancy_id,s.normalized",
-        )?;
-        let mut rows = skills.query([])?;
-        while let Some(row) = rows.next()? {
-            confirmed.entry(row.get(0)?).or_default().push(row.get(1)?);
-        }
-        let mut missing = conn.prepare(
-            "SELECT i.vacancy_id,i.url FROM vacancy_inbox v JOIN vacancy_intake i USING(vacancy_id)
-             WHERE v.provider='linkedin' AND i.description='' AND COALESCE(i.reviewed_description,'')=''",
-        )?;
-        let mut rows = missing.query([])?;
-        while let Some(row) = rows.next()? {
-            let url: String = row.get(1)?;
-            if crate::linkedin::is_canonical_posting(&url) {
-                linkedin_urls.insert(row.get::<_, i64>(0)?, url);
-            }
+const PAGE_SIZE: usize = 20;
+
+#[derive(Default, Serialize)]
+struct Counts {
+    new: usize,
+    favorite: usize,
+    hidden: usize,
+}
+
+impl Counts {
+    fn get(&self, status: Status) -> usize {
+        match status {
+            Status::New => self.new,
+            Status::Favorite => self.favorite,
+            Status::Hidden => self.hidden,
         }
     }
-    let vacancies = if saved.is_empty() {
-        Vec::new()
-    } else {
-        vacancy_cards::list(conn, None)?
-            .into_iter()
-            .filter_map(|card| {
-                let (provider, status) = saved.remove(&card.id)?;
-                Some(SavedVacancy {
-                    linkedin_url: if card.has_description() {
-                        None
-                    } else {
-                        linkedin_urls.remove(&card.id)
-                    },
-                    confirmed_skills: confirmed.remove(&card.id).unwrap_or_default(),
-                    card,
-                    provider,
-                    status,
-                })
-            })
-            .collect()
-    };
-    let mut statement = conn.prepare(&format!(
-        "WITH recent AS (
-             SELECT p.id,p.url,p.draft,ROW_NUMBER() OVER (
-                 PARTITION BY p.url ORDER BY p.has_description DESC,p.id DESC) AS rank
-             FROM linkedin_search_post p WHERE p.dismissed=0 AND {NOT_IMPORTED}
-         )
-         SELECT p.draft,COALESCE(s.status,'new')
-         FROM recent p LEFT JOIN linkedin_inbox_state s USING(url)
-         WHERE p.rank=1 ORDER BY p.id DESC"
+}
+
+fn counts(conn: &Connection, selected: Status) -> Result<(Counts, usize)> {
+    // Group pending URLs before checking imports. Avoid reading or sorting draft
+    // JSON for the thousands of postings outside the requested page.
+    let mut stmt = conn.prepare(&format!(
+        "WITH pending AS (SELECT DISTINCT url FROM linkedin_search_post WHERE dismissed=0)
+         SELECT COALESCE(s.status,'new'),COUNT(*),1 FROM pending p
+         LEFT JOIN linkedin_inbox_state s USING(url)
+         WHERE {NOT_IMPORTED} GROUP BY COALESCE(s.status,'new')
+         UNION ALL
+         SELECT status,COUNT(*),0 FROM vacancy_inbox
+         WHERE status<>'new' OR vacancy_id NOT IN (SELECT vacancy_id FROM archived_vacancy)
+         GROUP BY status"
     ))?;
-    let linkedin = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Status>(1)?))
+    let mut rows = stmt.query([])?;
+    let mut counts = Counts::default();
+    let mut pending = 0;
+    while let Some(row) = rows.next()? {
+        let status: Status = row.get(0)?;
+        let count: usize = row.get(1)?;
+        if status == selected && row.get::<_, bool>(2)? {
+            pending = count;
+        }
+        match status {
+            Status::New => counts.new += count,
+            Status::Favorite => counts.favorite += count,
+            Status::Hidden => counts.hidden += count,
+        }
+    }
+    Ok((counts, pending))
+}
+
+pub(crate) fn list(conn: &mut Connection, status: Status, offset: usize) -> Result<Inbox> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (counts, pending) = counts(&tx, status)?;
+    let last = counts.get(status).saturating_sub(1) / PAGE_SIZE;
+    let offset = (offset / PAGE_SIZE).min(last) * PAGE_SIZE;
+    let linkedin = if offset < pending {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT p.draft FROM linkedin_search_post p
+             LEFT JOIN linkedin_inbox_state s USING(url)
+             WHERE p.dismissed=0 AND COALESCE(s.status,'new')=?1 AND {NOT_IMPORTED}
+             AND p.id=(SELECT id FROM linkedin_search_post WHERE dismissed=0 AND url=p.url
+                       ORDER BY has_description DESC,id DESC LIMIT 1)
+             ORDER BY p.id DESC LIMIT ?2 OFFSET ?3"
+        ))?;
+        stmt.query_map(params![status.key(), PAGE_SIZE, offset], |row| {
+            row.get::<_, String>(0)
         })?
-        .map(|row| {
-            let (draft, status) = row?;
+        .map(|draft| {
             Ok(LinkedInVacancy {
-                draft: serde_json::from_str(&draft)?,
+                draft: serde_json::from_str(&draft?)?,
                 status,
             })
         })
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+
+    let mut vacancies = Vec::new();
+    if linkedin.len() < PAGE_SIZE && counts.get(status) > offset + linkedin.len() {
+        let ids = tx
+            .prepare(
+                "SELECT vacancy_id FROM vacancy_inbox WHERE status=?1
+             AND (?1<>'new' OR vacancy_id NOT IN (SELECT vacancy_id FROM archived_vacancy))
+             ORDER BY vacancy_id DESC LIMIT ?2 OFFSET ?3",
+            )?
+            .query_map(
+                params![
+                    status.key(),
+                    PAGE_SIZE - linkedin.len(),
+                    offset.saturating_sub(pending)
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let cards = vacancy_cards::page_cards(&tx, &ids)?;
+        let mut skills = tx.prepare(
+            "SELECT s.name FROM vacancy_skill vs JOIN skill s ON s.id=vs.skill_id
+             WHERE vs.vacancy_id=?1 AND (EXISTS (SELECT 1 FROM story_skill ss WHERE ss.skill_id=s.id)
+                OR EXISTS (SELECT 1 FROM experience_skill es JOIN experience_entry e ON e.id=es.entry_id
+                           WHERE es.skill_id=s.id AND e.kind IN ('workplace','project')))
+             ORDER BY s.normalized",
+        )?;
+        let mut source = tx.prepare(
+            "SELECT v.provider,CASE WHEN v.provider='linkedin' AND i.description=''
+              AND COALESCE(i.reviewed_description,'')='' THEN i.url END
+             FROM vacancy_inbox v LEFT JOIN vacancy_intake i USING(vacancy_id)
+             WHERE v.vacancy_id=?1",
+        )?;
+        for card in cards {
+            let confirmed_skills = skills
+                .query_map([card.id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let (provider, url) = source.query_row([card.id], |r| {
+                Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            vacancies.push(SavedVacancy {
+                linkedin_url: url.filter(|url| {
+                    !card.has_description() && crate::linkedin::is_canonical_posting(url)
+                }),
+                card,
+                provider,
+                status,
+                confirmed_skills,
+            });
+        }
+    }
+    tx.commit()?;
     Ok(Inbox {
+        counts,
+        offset,
         vacancies,
         linkedin,
     })
@@ -247,6 +303,13 @@ fn set_saved_status(conn: &Connection, id: i64, status: Status) -> Result<()> {
     )? == 0
     {
         return Err(NO_POST.into());
+    }
+    if status == Status::New {
+        // An explicit "Show again" should also bring an old entry out of the archive.
+        conn.execute(
+            "UPDATE vacancy_age SET added_at=unixepoch() WHERE vacancy_id=?1",
+            [id],
+        )?;
     }
     Ok(())
 }
@@ -416,6 +479,61 @@ mod tests {
     }
 
     #[test]
+    fn mixed_pages_count_distinct_urls_skip_archived_and_clamp_after_triage() {
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<22)
+             INSERT INTO vacancy(id,title,company) SELECT n,'Engineer '||n,'Example' FROM seq;
+             INSERT INTO vacancy_inbox(vacancy_id,provider,status)
+             SELECT id,'hh',CASE id WHEN 1 THEN 'favorite' WHEN 2 THEN 'hidden' ELSE 'new' END FROM vacancy;
+             UPDATE vacancy_age SET added_at=unixepoch()-31*86400 WHERE vacancy_id<=3;",
+        ).unwrap();
+        queue(&db, 1, &draft(LINK, ""));
+        queue(&db, 2, &draft(LINK, DESCRIPTION));
+        queue(&db, 3, &draft("https://www.linkedin.com/jobs/view/101", ""));
+        let first = list(&mut db, Status::New, 0).unwrap();
+        assert_eq!(first.counts.new, 21);
+        assert_eq!(first.counts.hidden, 1);
+        assert_eq!(first.counts.favorite, 1);
+        assert_eq!(first.linkedin.len(), 2);
+        assert_eq!(first.linkedin[1].draft.description, DESCRIPTION);
+        assert_eq!(first.vacancies.len(), 18);
+        assert_eq!(first.vacancies[0].card.id, 22);
+        assert_eq!(first.vacancies[17].card.id, 5);
+
+        let last = list(&mut db, Status::New, usize::MAX).unwrap();
+        assert_eq!(last.offset, 20);
+        assert!(last.linkedin.is_empty());
+        assert_eq!(last.vacancies.len(), 1);
+        assert_eq!(last.vacancies[0].card.id, 4);
+        set_status(&mut db, Some(4), None, Status::Hidden).unwrap();
+        assert_eq!(list(&mut db, Status::New, 20).unwrap().offset, 0);
+        set_status(&mut db, Some(2), None, Status::New).unwrap();
+        let restored = list(&mut db, Status::New, 20).unwrap();
+        assert_eq!(restored.vacancies[0].card.id, 2);
+    }
+
+    #[test]
+    fn pending_page_only_decodes_selected_drafts() {
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        queue(&db, 1, &draft(LINK, ""));
+        for id in 2..=21 {
+            let url = format!("https://www.linkedin.com/jobs/view/{}", 100 + id);
+            queue(&db, id, &draft(&url, ""));
+        }
+        db.execute(
+            "UPDATE linkedin_search_post SET draft='{}' WHERE search_id=1",
+            [],
+        )
+        .unwrap();
+        let first = list(&mut db, Status::New, 0).unwrap();
+        assert_eq!(first.counts.new, 21);
+        assert_eq!(first.linkedin.len(), 20);
+        assert!(first.vacancies.is_empty());
+        assert!(list(&mut db, Status::New, 20).is_err());
+    }
+
+    #[test]
     fn catalog_import_hides_linkedin_stub_and_rejects_stale_actions() {
         let mut db = store::open(Path::new(":memory:")).unwrap();
         queue(&db, 1, &draft(LINK, ""));
@@ -434,7 +552,7 @@ mod tests {
             Some("https://de.linkedin.com/jobs/view/engineer-100?trk=jobs"),
         )
         .unwrap();
-        assert!(list(&mut db).unwrap().linkedin.is_empty());
+        assert!(list(&mut db, Status::New, 0).unwrap().linkedin.is_empty());
         assert!(
             store::linkedin_searches::pending_descriptions(&db, 1, 10)
                 .unwrap()
@@ -452,10 +570,10 @@ mod tests {
         let mut conn = store::open(&path).unwrap();
         queue(&conn, 1, &draft(LINK, ""));
         queue(&conn, 2, &draft(LINK, ""));
-        assert_eq!(list(&mut conn).unwrap().linkedin.len(), 1);
+        assert_eq!(list(&mut conn, Status::New, 0).unwrap().linkedin.len(), 1);
         set_status(&mut conn, None, Some(LINK), Status::Favorite).unwrap();
         assert_eq!(
-            list(&mut conn).unwrap().linkedin[0].status,
+            list(&mut conn, Status::Favorite, 0).unwrap().linkedin[0].status,
             Status::Favorite
         );
 
@@ -467,7 +585,7 @@ mod tests {
         assert!(paste_linkedin(&mut conn, LINK, DESCRIPTION).is_err());
         assert!(vacancy_cards::list(&mut conn, None).unwrap().is_empty());
         assert_eq!(
-            list(&mut conn).unwrap().linkedin[0].status,
+            list(&mut conn, Status::Favorite, 0).unwrap().linkedin[0].status,
             Status::Favorite
         );
         conn.execute_batch("DROP TRIGGER fail_inbox").unwrap();
@@ -475,7 +593,12 @@ mod tests {
         let imported = paste_linkedin(&mut conn, LINK, DESCRIPTION).unwrap();
         assert!(!imported.existing);
         assert_eq!(favorite_ids(&conn).unwrap(), [imported.id]);
-        assert!(list(&mut conn).unwrap().linkedin.is_empty());
+        assert!(
+            list(&mut conn, Status::Favorite, 0)
+                .unwrap()
+                .linkedin
+                .is_empty()
+        );
         assert_eq!(
             intake::source(&conn, imported.id)
                 .unwrap()
@@ -487,13 +610,19 @@ mod tests {
         drop(conn);
         let mut conn = store::open(&path).unwrap();
         assert_eq!(
-            list(&mut conn).unwrap().vacancies[0].status,
+            list(&mut conn, Status::Favorite, 0).unwrap().vacancies[0].status,
             Status::Favorite
         );
         set_status(&mut conn, Some(imported.id), None, Status::Hidden).unwrap();
-        assert_eq!(list(&mut conn).unwrap().vacancies[0].status, Status::Hidden);
+        assert_eq!(
+            list(&mut conn, Status::Hidden, 0).unwrap().vacancies[0].status,
+            Status::Hidden
+        );
         set_status(&mut conn, Some(imported.id), None, Status::New).unwrap();
-        assert_eq!(list(&mut conn).unwrap().vacancies[0].status, Status::New);
+        assert_eq!(
+            list(&mut conn, Status::New, 0).unwrap().vacancies[0].status,
+            Status::New
+        );
         assert!(paste_linkedin(&mut conn, LINK, "Different text").is_err());
     }
 
@@ -514,7 +643,7 @@ mod tests {
             )
             .unwrap()
         );
-        let inbox = list(&mut db).unwrap();
+        let inbox = list(&mut db, Status::Favorite, 0).unwrap();
         let id = inbox.vacancies[0].card.id;
         assert_eq!(inbox.vacancies[0].status, Status::Favorite);
         assert!(inbox.vacancies[0].confirmed_skills.is_empty());
@@ -534,11 +663,16 @@ mod tests {
             },
         )
         .unwrap();
-        let inbox = list(&mut db).unwrap();
+        let inbox = list(&mut db, Status::Favorite, 0).unwrap();
         assert_eq!(inbox.vacancies[0].confirmed_skills, ["CI/CD"]);
         assert!(inbox.linkedin.is_empty());
         store::delete_job(&mut db, id).unwrap();
-        assert!(list(&mut db).unwrap().vacancies.is_empty());
+        assert!(
+            list(&mut db, Status::Favorite, 0)
+                .unwrap()
+                .vacancies
+                .is_empty()
+        );
     }
 
     #[test]
@@ -547,13 +681,18 @@ mod tests {
         queue(&db, 1, &draft(LINK, ""));
         queue(&db, 2, &draft(LINK, DESCRIPTION));
         assert_eq!(
-            list(&mut db).unwrap().linkedin[0].draft.description,
+            list(&mut db, Status::New, 0).unwrap().linkedin[0]
+                .draft
+                .description,
             DESCRIPTION
         );
         set_status(&mut db, None, Some(LINK), Status::Hidden).unwrap();
 
         super::super::linkedin_searches::remove(&db, 2).unwrap();
-        assert_eq!(list(&mut db).unwrap().linkedin[0].status, Status::Hidden);
+        assert_eq!(
+            list(&mut db, Status::Hidden, 0).unwrap().linkedin[0].status,
+            Status::Hidden
+        );
         super::super::linkedin_searches::remove(&db, 1).unwrap();
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM linkedin_inbox_state", [], |row| row
@@ -578,7 +717,7 @@ mod tests {
         drop(db);
 
         let mut db = store::open(&path).unwrap();
-        let view = list(&mut db).unwrap();
+        let view = list(&mut db, Status::New, 0).unwrap();
         assert_eq!(view.vacancies[0].card.id, id);
         assert_eq!(view.vacancies[0].linkedin_url.as_deref(), Some(LINK));
         assert!(view.linkedin.is_empty());
@@ -586,7 +725,7 @@ mod tests {
         let filled = paste_linkedin(&mut db, LINK, DESCRIPTION).unwrap();
         assert!(filled.existing && filled.description_updated);
         assert_eq!(filled.id, id);
-        let view = list(&mut db).unwrap();
+        let view = list(&mut db, Status::Favorite, 0).unwrap();
         assert_eq!(view.vacancies[0].status, Status::Favorite);
         assert!(view.vacancies[0].linkedin_url.is_none());
         assert!(paste_linkedin(&mut db, LINK, "Unexpected replacement").is_err());

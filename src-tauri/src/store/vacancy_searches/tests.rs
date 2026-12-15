@@ -113,6 +113,46 @@ fn migrates_a_v11_profile_and_reopens_searches_queue_and_provider_cooldown() {
 }
 
 #[test]
+fn catalog_cursor_commits_with_posts_and_only_for_the_current_search() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("catalog.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let mut config = settings(Provider::Lever);
+    config.input = "catalog:ats-directory";
+    let id = save(&conn, None, &config, 1).unwrap().id;
+    let mut run = claim(&conn, id, 2, true).unwrap().unwrap();
+    assert!(run.catalog_cursor.is_empty());
+    run.catalog_cursor = "https://jobs.lever.co/first".into();
+    let first = post("https://jobs.lever.co/first/1");
+    finish(&mut conn, &run, 3, std::slice::from_ref(&first), None)
+        .unwrap()
+        .unwrap();
+    drop(conn);
+
+    let mut conn = store::open(&path).unwrap();
+    let mut next = claim(&conn, id, 4, true).unwrap().unwrap();
+    assert_eq!(next.catalog_cursor, run.catalog_cursor);
+    assert!(next.known.contains(&first.url));
+    next.catalog_cursor = "https://jobs.lever.co/second".into();
+    let second = post("https://jobs.lever.co/second/2");
+    let invalid = post("https://foreign.example/3");
+    assert!(finish(&mut conn, &next, 5, &[invalid, second], None).is_err());
+    let current = claim(&conn, id, 6, true).unwrap().unwrap();
+    assert_eq!(current.catalog_cursor, run.catalog_cursor);
+    assert_eq!(inbox(&conn, id).unwrap(), [first]);
+
+    config.interval_minutes = 45;
+    save(&conn, Some(id), &config, 7).unwrap();
+    assert!(finish(&mut conn, &next, 8, &[], None).unwrap().is_none());
+    let updated = claim(&conn, id, 9, true).unwrap().unwrap();
+    assert_eq!(updated.catalog_cursor, run.catalog_cursor);
+    config.input = "https://jobs.lever.co/manual";
+    save(&conn, Some(id), &config, 10).unwrap();
+    let manual = claim(&conn, id, 11, true).unwrap().unwrap();
+    assert!(manual.catalog_cursor.is_empty());
+}
+
+#[test]
 fn reopens_and_updates_legacy_hh_search_without_credentials() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("profile.sqlite");

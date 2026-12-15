@@ -98,7 +98,7 @@ pub(super) struct VacancyInput {
 }
 
 pub(super) fn vacancy_inputs(conn: &Connection, id: Option<i64>) -> Result<Vec<VacancyInput>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT v.id, f.conditions, COALESCE(f.description, ''), f.employment_type,
          json_group_array(skill.name ORDER BY skill.normalized) FILTER (WHERE
          EXISTS (SELECT 1 FROM profile_skill p WHERE p.skill_id=vs.skill_id)

@@ -3,7 +3,7 @@ import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {renderVacancySearches} from "./vacancy-searches.mjs";
-import {companyBoardExamples} from "./vacancy-providers.mjs";
+import {catalogExamples, companyBoardExamples} from "./vacancy-providers.mjs";
 import {setSelectOptions} from "./paged-select.mjs";
 
 const providers = {
@@ -13,6 +13,7 @@ const providers = {
   linkedin: ["LinkedIn", "LinkedIn"],
   geekjob: ["GeekJob", "GeekJob"],
   getmatch: ["getmatch", "getmatch"],
+  talanto: ["Talanto", "Talanto"],
   greenhouse: ["Greenhouse", "Greenhouse"],
   lever: ["Lever", "Lever"],
   ashby: ["Ashby", "Ashby"],
@@ -27,6 +28,7 @@ const postingPaths = {
   linkedin: /^\/jobs\/view\/(?:[^/]+-)?(\d{1,20})\/?$/,
   geekjob: /^\/vacancy\/[0-9a-f]{24}\/?$/i,
   getmatch: /^\/vacancies\/[1-9]\d*(?:-[\w-]+)?\/?$/,
+  talanto: /^\/jobs\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\/?$/i,
   greenhouse: /^\/[^/]+\/jobs\/[^/]+\/?$/,
   lever: /^\/[^/]+\/[^/]+\/?$/,
   ashby: /^\/[^/]+\/[^/]+\/?$/,
@@ -639,7 +641,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
         if (id === "telegram") return run("telegram_vacancies", {input: url.origin + url.pathname});
         if (id === "linkedin") return run("linkedin_vacancies", {input: address, limit: 1});
         if (id === "hh") return run("headhunter_vacancies", {input: address, limit: 1});
-        if (id === "geekjob" || id === "getmatch") {
+        if (catalogExamples[id]) {
           return run("job_board_vacancies", {provider: id, input: address, limit: 1});
         }
         return run("board_vacancies", {provider: id, input: address, filter: "", limit: 1});
@@ -650,8 +652,9 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       hh: ["Rust",tr("Ключевые слова или ссылка hh.ru на поиск или вакансию","Keywords or an hh.ru search or vacancy URL")],
       telegram: ["https://t.me/s/channel",tr("Публичный канал или ссылка на пост","Public channel or post URL")],
       linkedin: ["https://www.linkedin.com/jobs/view/…",tr("Запрос, ссылка на вакансию или поиск LinkedIn","Keywords or a LinkedIn posting or search URL")],
-      geekjob: ["https://geekjob.ru/vacancies",tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
-      getmatch: ["https://getmatch.ru/vacancies",tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
+      geekjob: [catalogExamples.geekjob,tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
+      getmatch: [catalogExamples.getmatch,tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
+      talanto: [catalogExamples.talanto,tr("Ключевые слова или ссылка Talanto","Keywords or Talanto URL")],
       greenhouse: [companyBoardExamples.greenhouse,tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
       lever: [companyBoardExamples.lever,tr("Страница компании или вакансии Lever","Lever board or posting URL")],
       ashby: [companyBoardExamples.ashby,tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
@@ -660,7 +663,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       custom: ["https://example.org/jobs.xml",tr("Публичная HTTPS-ссылка на RSS, Atom или страницу JobPosting","Public HTTPS URL of an RSS feed, Atom feed or JobPosting page")],
     };
     const input = field(config,hints[id][1],id === "custom" ? "textarea" : "input");
-    const catalog = id === "geekjob" || id === "getmatch";
+    const catalog = Boolean(catalogExamples[id]);
     input.placeholder = hints[id][0]; input.required = !catalog;
     const presetFeed = id === "wwr" || id === "himalayas";
     if (presetFeed) {

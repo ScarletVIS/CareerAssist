@@ -1,4 +1,5 @@
 import {bindProvider, createProviderFields, providerError} from "./ai-draft.mjs";
+import {renderGmailSettings} from "./gmail.mjs";
 import {text} from "../i18n.mjs";
 
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
@@ -309,8 +310,8 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
   return card;
 }
 
-export function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange,
-  focusTranscription, onWhisperInstallComplete}) {
+export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange,
+  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail}) {
   const t = key => text(lang, key);
   const heading = document.createElement("h1");
   heading.textContent = t("settings");
@@ -369,6 +370,18 @@ export function renderSettings({toolbar, content, lang, invoke, isCurrent, setti
   const actions = document.createElement("div");
   actions.className = "actions";
   actions.append(request);
+  const gmail = section("Gmail");
+  gmail.className += " settings-gmail";
+  const gmailTitle = gmail.querySelector("h2");
+  gmailTitle.id = "settings-gmail-title";
+  gmailTitle.tabIndex = -1;
   content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}),
-    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status));
+    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status), gmail);
+  const refreshGmail = await renderGmailSettings({content: gmail.querySelector("div"), lang, invoke, isCurrent,
+    sync: syncGmail, openReplies: openGmail});
+  if (focusGmail && isCurrent()) {
+    gmailTitle.focus();
+    gmailTitle.scrollIntoView({block: "start"});
+  }
+  return refreshGmail;
 }

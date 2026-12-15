@@ -28,16 +28,51 @@ function settingsScreen(t) {
     constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
-  return (invoke, settings, {transcription = false, focusTranscription = false, onWhisperInstallComplete} = {}) => {
+  return (invoke, settings, {transcription = false, focusTranscription = false, onWhisperInstallComplete,
+    focusGmail = false, syncGmail, openGmail} = {}) => {
     const content = new Element("main");
-    const settingsInvoke = (command, args) => !transcription && command === "interview_whisper_get"
-      ? Promise.resolve({supported: false}) : invoke(command, args);
-    renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
-      isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete});
+    const settingsInvoke = (command, args) => {
+      if (!transcription && command === "interview_whisper_get") return Promise.resolve({supported: false});
+      if (!syncGmail && command === "gmail_state") return Promise.resolve({connected: false, signInAvailable: false});
+      return invoke(command, args);
+    };
+    const ready = renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
+      isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail});
     const label = [...content.walk()].find(node => node.textContent === "Codex model");
-    return {codex: label.querySelector("select"), label, content};
+    return {codex: label.querySelector("select"), label, content, ready};
   };
 }
+
+test("Settings focuses Gmail, manages the session, and links back to replies", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  const connected = {connected: true, signInAvailable: true, email: "test@example.org"};
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    calls.push(command);
+    return command === "gmail_connect" ? connected : {connected: false, signInAvailable: true};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusGmail: true, syncGmail: async () => {
+    calls.push("gmail_sync");
+    return connected;
+  }, openGmail: () => calls.push("replies")});
+  const refresh = await view.ready;
+  const find = label => [...view.content.walk()].find(el => el.textContent === label);
+  assert.equal(find("Gmail").focused, true);
+  assert.deepEqual(find("Gmail").scrolled, {block: "start"});
+  assert.equal(find("Check now"), undefined);
+  assert.deepEqual(calls, ["gmail_state"]);
+  await find("Sign in with Google").onclick();
+  assert.ok(find(connected.email));
+  assert.equal(find("Reconnect").disabled, false);
+  find("Open replies").onclick();
+  await find("Disconnect Gmail").onclick();
+  assert.deepEqual(calls, ["gmail_state", "gmail_connect", "gmail_sync", "replies", "gmail_disconnect"]);
+  assert.ok(find("Mailbox disconnected"));
+  refresh(connected);
+  assert.ok(find(connected.email));
+});
 
 test("Whisper paths are chosen or entered, retained on failure, and loaded on reopening Settings", async t => {
   const screen = settingsScreen(t);

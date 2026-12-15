@@ -15,6 +15,7 @@ pub(crate) enum Provider {
     Hh,
     Geekjob,
     Getmatch,
+    Talanto,
     Greenhouse,
     Lever,
     Ashby,
@@ -26,6 +27,7 @@ impl Provider {
             Self::Hh => "hh",
             Self::Geekjob => "geekjob",
             Self::Getmatch => "getmatch",
+            Self::Talanto => "talanto",
             Self::Greenhouse => "greenhouse",
             Self::Lever => "lever",
             Self::Ashby => "ashby",
@@ -42,6 +44,7 @@ impl Provider {
             Self::Hh => Some("hh.ru") == host,
             Self::Geekjob => matches!(host, Some("geekjob.ru" | "www.geekjob.ru")),
             Self::Getmatch => matches!(host, Some("getmatch.ru" | "www.getmatch.ru")),
+            Self::Talanto => host == Some("talanto.work"),
         };
         expected_host
             && url.scheme() == "https"
@@ -57,6 +60,7 @@ impl rusqlite::types::FromSql for Provider {
             "hh" => Ok(Self::Hh),
             "geekjob" => Ok(Self::Geekjob),
             "getmatch" => Ok(Self::Getmatch),
+            "talanto" => Ok(Self::Talanto),
             "greenhouse" => Ok(Self::Greenhouse),
             "lever" => Ok(Self::Lever),
             "ashby" => Ok(Self::Ashby),
@@ -93,6 +97,7 @@ pub(crate) struct Claim {
     pub(crate) limit: u32,
     pub(crate) known: HashSet<String>,
     pub(crate) filter: String,
+    pub(crate) catalog_cursor: String,
     revision: i64,
 }
 
@@ -205,7 +210,8 @@ pub(crate) fn save(
     let id = if id.is_some() {
         conn.query_row(
             "UPDATE vacancy_search SET input=?2,contact=?3,interval_minutes=?4,result_limit=?5,
-                  enabled=?6,next_at=?7,last_error=NULL,revision=revision+1
+                  enabled=?6,next_at=?7,last_error=NULL,revision=revision+1,
+                  catalog_cursor=CASE WHEN input=?2 THEN catalog_cursor ELSE '' END
              WHERE id=?8 AND provider=?1 RETURNING id",
             fields,
             |row| row.get(0),
@@ -260,7 +266,7 @@ pub(crate) fn due(conn: &Connection, provider: Provider, now: i64) -> Result<Vec
 pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Result<Option<Claim>> {
     let mut saved = conn
         .query_row(
-            "SELECT s.provider,s.input,s.result_limit,s.revision,s.filter
+            "SELECT s.provider,s.input,s.result_limit,s.revision,s.filter,s.catalog_cursor
              FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
              WHERE s.id=?1 AND (?3 OR (s.enabled=1 AND s.next_at<=?2 AND c.blocked_until<=?2))",
             params![id, now, manual],
@@ -273,13 +279,14 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
                     known: HashSet::new(),
                     revision: row.get(3)?,
                     filter: row.get(4)?,
+                    catalog_cursor: row.get(5)?,
                 })
             },
         )
         .optional()?;
     if let Some(claim) = &mut saved {
         let history_limit = match claim.provider {
-            Provider::Geekjob => Some(KNOWN_LIMIT as i64),
+            Provider::Geekjob | Provider::Talanto => Some(KNOWN_LIMIT as i64),
             Provider::Greenhouse | Provider::Lever | Provider::Ashby => Some(-1),
             _ => None,
         };
@@ -305,9 +312,15 @@ pub(crate) fn finish(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
         "UPDATE vacancy_search
-         SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1
+         SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1,catalog_cursor=?5
          WHERE id=?3 AND revision=?4",
-        params![base_time, error, claim.id, claim.revision],
+        params![
+            base_time,
+            error,
+            claim.id,
+            claim.revision,
+            claim.catalog_cursor
+        ],
     )? == 0
     {
         return Ok(None);

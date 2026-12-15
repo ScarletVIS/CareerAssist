@@ -16,7 +16,7 @@ function button(text, handler, cls) {
 
 export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences, onReply}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
-  const job = library.vacancies.find(row => row.id === id);
+  const job = library.vacancies.find(row => row.id === id) ?? await invoke("vacancy_job", {id});
   if (!job || !isCurrent()) return;
   const heading = tr("Чат по вакансии", "Vacancy chat");
   const header = el("div");

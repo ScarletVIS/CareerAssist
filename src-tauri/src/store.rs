@@ -39,7 +39,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 29;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -83,6 +83,16 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 26 {
         tx.execute_batch(include_str!("schema-v26.sql"))?;
+    }
+    if version < 27 {
+        tx.execute_batch(include_str!("schema-v27.sql"))?;
+    }
+    if version < 28 {
+        tx.execute_batch(include_str!("schema-v28.sql"))?;
+    }
+    if version < 29 {
+        tx.execute_batch(include_str!("schema-v29.sql"))?;
+        vacancy_cards::install_invalidation(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -183,7 +193,31 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v29_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP VIEW vacancy_origin; DROP VIEW archived_vacancy; DROP TRIGGER record_vacancy_age;
+        DROP TABLE vacancy_age; DROP INDEX inbox_status; DROP INDEX linkedin_pending_url;
+        DROP INDEX catalog_apply_url; DROP INDEX story_by_skill; DROP INDEX vacancy_by_skill;",
+    )
+    .unwrap();
+    let triggers = conn.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'invalidate_listing_*'").unwrap()
+        .query_map([], |r| r.get::<_,String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    for trigger in triggers {
+        conn.execute_batch(&format!("DROP TRIGGER {trigger}"))
+            .unwrap();
+    }
+    conn.execute_batch("DROP TABLE vacancy_rating; DROP TABLE vacancy_listing;")
+        .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v20_tables(conn: &Connection) {
+    drop_v29_tables(conn);
+    conn.execute(
+        "DELETE FROM vacancy_source_cooldown WHERE provider='talanto'",
+        [],
+    )
+    .unwrap();
     conn.execute_batch("DROP TABLE vacancy_publication; ALTER TABLE telegram_channel_post DROP COLUMN published_at; DROP TABLE vacancy_exchange_key; DROP TRIGGER queue_telegram_apply; DROP TRIGGER invalidate_telegram_apply; DROP TABLE telegram_apply_job; DROP TABLE telegram_apply_rule; DROP TRIGGER queue_external_apply; DROP TRIGGER refresh_external_apply_query; DROP TABLE external_apply_job; DROP TABLE external_apply_rule; DROP TABLE interview_audio;").unwrap();
 }
 
@@ -281,6 +315,8 @@ pub struct Story {
 }
 #[derive(Serialize)]
 pub struct Library {
+    #[serde(rename = "vacancyCount")]
+    pub vacancy_count: usize,
     pub vacancies: Vec<Job>,
     pub cases: Vec<Story>,
     pub skills: Vec<String>,
@@ -434,7 +470,7 @@ pub fn library(conn: &mut Connection) -> Result<Library> {
 }
 
 fn read_jobs(tx: &rusqlite::Transaction, id: Option<i64>) -> rusqlite::Result<Vec<Job>> {
-    let mut stmt = tx.prepare(
+    let mut stmt = tx.prepare_cached(
         "SELECT v.id, v.title, v.company, s.name
          FROM vacancy v LEFT JOIN vacancy_skill vs ON vs.vacancy_id = v.id
          LEFT JOIN skill s ON s.id = vs.skill_id
@@ -459,8 +495,47 @@ fn read_jobs(tx: &rusqlite::Transaction, id: Option<i64>) -> rusqlite::Result<Ve
     Ok(jobs)
 }
 
+pub(crate) fn job(conn: &mut Connection, id: i64) -> Result<Job> {
+    let tx = conn.transaction()?;
+    let job = read_jobs(&tx, Some(id))?.pop().ok_or("Vacancy not found")?;
+    tx.commit()?;
+    Ok(job)
+}
+
+pub(crate) fn vacancy_choices(conn: &Connection) -> Result<Vec<Job>> {
+    Ok(conn
+        .prepare("SELECT id,title,company FROM vacancy ORDER BY id DESC")?
+        .query_map([], |row| {
+            Ok(Job {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                company: row.get(2)?,
+                skills: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// The guide needs just one example, preferably with skills. Keep imports and
+// backups independent of this bounded window snapshot.
+pub(crate) fn window_library(conn: &mut Connection) -> Result<Library> {
+    let tx = conn.transaction()?;
+    let example: Option<i64> = tx.query_row(
+        "SELECT coalesce((SELECT max(vacancy_id) FROM vacancy_skill),(SELECT max(id) FROM vacancy))", [], |row| row.get(0))?;
+    let vacancies = match example {
+        Some(id) => read_jobs(&tx, Some(id))?,
+        None => Vec::new(),
+    };
+    let library = library_with_jobs(&tx, vacancies)?;
+    tx.commit()?;
+    Ok(library)
+}
+
 fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
-    let vacancies = read_jobs(tx, None)?;
+    library_with_jobs(tx, read_jobs(tx, None)?)
+}
+
+fn library_with_jobs(tx: &rusqlite::Transaction, vacancies: Vec<Job>) -> Result<Library> {
     let cases = tx
         .prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
         .query_map([], |r| {
@@ -483,6 +558,7 @@ fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Library {
+        vacancy_count: tx.query_row("SELECT count(*) FROM vacancy", [], |row| row.get(0))?,
         vacancies,
         cases,
         skills,

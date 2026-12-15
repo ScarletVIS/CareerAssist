@@ -7,9 +7,15 @@ class Node {
   attributes = {};
   constructor(tag) { this.tag = tag; }
   setAttribute(key, value) { this.attributes[key] = value; }
-  append(...children) { this.children.push(...children); }
+  append(...children) {
+    for (const child of children) child.parent = this;
+    this.children.push(...children);
+  }
+  remove() {
+    this.parent.children = this.parent.children.filter(item => item !== this);
+  }
   prepend(...children) { this.children.unshift(...children); }
-  replaceChildren(...children) { this.children = children; }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
   focus() { document.activeElement = this; }
 }
 const link = "https://www.linkedin.com/jobs/view/12";
@@ -33,10 +39,18 @@ async function setup(t, invoke, onChanged) {
   const toolbar = new Node("header");
   const invoked = [];
   const opened = [];
-  await renderVacancyInbox({content, toolbar, lang: "en", isCurrent: () => true,
-    invoke(command, args) {
+  const refresh = await renderVacancyInbox({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
       invoked.push([command, args]);
-      return invoke(command, args);
+      const response = await invoke(command, args);
+      if (command !== "vacancy_inbox_list") return response;
+      const counts = {new: 0, favorite: 0, hidden: 0};
+      const rows = [...response.linkedin, ...response.vacancies];
+      for (const row of rows) counts[row.status]++;
+      const selected = rows.filter(row => row.status === args.status);
+      const offset = Math.min(args.offset, Math.max(0, Math.floor((selected.length - 1) / 20) * 20));
+      const page = structuredClone(selected.slice(offset, offset + 20));
+      return {counts, offset, linkedin: page.filter(row => !row.card), vacancies: page.filter(row => row.card)};
     }, onChanged, back() {}, openVacancy(id) { opened.push(["vacancy", id]); },
     prepareApplication(id) { opened.push(["application", id]); }});
   const tree = node => [node, ...node.children.flatMap(tree)];
@@ -45,7 +59,7 @@ async function setup(t, invoke, onChanged) {
     && (node.textContent === caption || node.textContent.startsWith(`${caption} · `)));
   const form = () => find(node => node.tag === "form");
   const input = () => find(node => node.tag === "textarea");
-  return {find, button, form, input, invoked, opened};
+  return {find, button, form, input, invoked, opened, refresh};
 }
 
 test("triages vacancies persistently and shows which required skills are backed by experience", async t => {
@@ -62,15 +76,15 @@ test("triages vacancies persistently and shows which required skills are backed 
   assert.equal(view.find(node => node.attributes["aria-label"] === "SQL · supported by experience"), undefined);
   await view.button("Favorite").onclick();
   assert.equal(status, "favorite");
-  view.button("Favorites").onclick();
+  await view.button("Favorites").onclick();
   view.button("Prepare application").onclick();
   assert.deepEqual(view.opened, [["application", 3]]);
   await view.button("Hide").onclick();
-  view.button("Hidden").onclick();
+  await view.button("Hidden").onclick();
   assert.equal(view.button("Prepare application"), undefined);
   await view.button("Show again").onclick();
   assert.equal(status, "new");
-  view.button("New").onclick();
+  await view.button("New").onclick();
   assert.ok(view.button("Backend engineer"));
 });
 
@@ -148,10 +162,84 @@ test("a rejected triage action preserves the rendered card and its error", async
     : response.promise);
   const request = view.button("Hide").onclick();
   assert.equal(view.button("Favorites").disabled, true);
-  view.button("Favorites").onclick();
+  await view.button("Favorites").onclick();
   response.reject(new Error("Fixture mutation failed"));
   await request;
   assert.equal(view.button("Favorites").disabled, false);
   assert.ok(view.button("Backend engineer"));
   assert.ok(view.find(node => node.textContent === "Fixture mutation failed"));
+});
+
+test("requests one page, fills gaps without rebuilding other cards and clamps the final page", async t => {
+  const vacancies = Array.from({length: 22}, (_, id) => ({
+    ...materialized, card: {...materialized.card, id, title: "Job " + id},
+  }));
+  const view = await setup(t, (command, args) => {
+    if (command === "vacancy_inbox_list") return {linkedin: [], vacancies};
+    assert.equal(command, "vacancy_inbox_set_status");
+    vacancies[args.id].status = args.status;
+  });
+  assert.deepEqual(view.invoked, [["vacancy_inbox_list", {status: "new", offset: 0}]]);
+  assert.ok(view.button("New · 22"));
+  const other = view.button("Job 1");
+  assert.equal(view.button("Job 20"), undefined);
+  await view.button("Favorite").onclick();
+  assert.equal(view.button("Job 1"), other);
+  assert.equal(view.button("Job 0"), undefined);
+  assert.ok(view.button("Job 20"));
+  assert.ok(view.button("Favorites · 1"));
+  await view.button("Next").onclick();
+  assert.deepEqual(view.invoked.at(-1), ["vacancy_inbox_list", {status: "new", offset: 20}]);
+  assert.ok(view.button("Job 21"));
+  await view.button("Hide").onclick();
+  assert.ok(view.button("Job 1"));
+  assert.equal(view.button("Next").disabled, true);
+  assert.ok(view.button("New · 20"));
+  await view.button("Hidden").onclick();
+  assert.deepEqual(view.invoked.at(-1), ["vacancy_inbox_list", {status: "hidden", offset: 0}]);
+  assert.ok(view.button("Job 21"));
+  await view.button("Show again").onclick();
+  assert.equal(view.invoked.at(-1)[0], "vacancy_inbox_set_status");
+  assert.ok(view.button("Hidden · 0"));
+});
+
+test("keeps pending LinkedIn drafts and previous page after a failed page request", async t => {
+  const vacancies = Array.from({length: 20}, (_, id) => ({
+    ...materialized, card: {...materialized.card, id, title: "Job " + id},
+  }));
+  let fail = true;
+  const view = await setup(t, (command, args) => {
+    if (fail && args.offset) throw new Error("Page unavailable");
+    return {linkedin: [posting], vacancies};
+  });
+  view.input().value = "Unsaved draft";
+  view.input().oninput();
+  await view.button("Next").onclick();
+  assert.ok(view.find(node => node.textContent === "Page unavailable"));
+  assert.equal(view.input().value, "Unsaved draft");
+  assert.equal(view.button("Next").disabled, false);
+  fail = false;
+  await view.button("Next").onclick();
+  assert.ok(view.button("Job 19"));
+  assert.equal(view.input(), undefined);
+  await view.button("Previous").onclick();
+  assert.equal(view.input().value, "Unsaved draft");
+});
+
+test("coalesces scheduled refreshes arriving while the last visible card is being triaged", async t => {
+  const write = deferred();
+  let vacancies = [materialized];
+  const view = await setup(t, command => command === "vacancy_inbox_list"
+    ? {linkedin: [], vacancies}
+    : write.promise);
+  const hide = view.button("Hide").onclick();
+  vacancies = [{...materialized, status: "hidden"},
+    {...materialized, card: {...materialized.card, id: 9, title: "Scheduled import"}}];
+  view.refresh();
+  view.refresh();
+  write.resolve();
+  await hide;
+  assert.ok(view.button("Scheduled import"));
+  assert.ok(view.button("Hidden · 1"));
+  assert.equal(view.invoked.filter(([command]) => command === "vacancy_inbox_list").length, 2);
 });

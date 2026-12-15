@@ -98,6 +98,140 @@ test("company boards require a board URL and preserve the filter and schedule wh
   }
 });
 
+test("company directory requires opt-in per provider and keeps the board URL draft when toggled", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const sources = [];
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return [...sources];
+      assert.equal(command, "save_scheduled_source");
+      const saved = {...args.source, id: sources.length + 1, mode: "active"};
+      sources.push(saved);
+      return saved;
+    }});
+  t.after(() => { close(); delete globalThis.document; });
+  await waitForRender();
+  const find = predicate => tree(body).find(predicate);
+  const click = label => find(el => el.tag === "button" && el.textContent === label).onclick();
+  const directory = () => find(el => el.textContent === "Search the company directory").parentElement.children[0];
+  const select = value => {
+    const provider = find(el => el.tag === "select");
+    provider.value = value;
+    provider.onchange();
+  };
+  const toggle = checked => {
+    directory().checked = checked;
+    directory().onchange();
+  };
+  const submit = () => find(el => el.tag === "form").onsubmit({preventDefault() {}});
+  for (const provider of ["greenhouse", "lever", "ashby"]) {
+    click("Add source");
+    assert.equal(directory().parentElement.hidden, true);
+    select(provider);
+    assert.equal(directory().parentElement.hidden, false);
+    assert.equal(directory().checked, false);
+    const url = find(el => el.type === "url");
+    url.value = "catalog:ats-directory";
+    const count = sources.length;
+    await submit();
+    assert.equal(sources.length, count);
+    url.value = "https://example.org/jobs";
+    toggle(true);
+    assert.equal(url.required, false);
+    assert.equal(url.disabled, true);
+    assert.equal(url.parentElement.hidden, true);
+    assert.ok(find(el => el.textContent?.includes("up to 10 companies")));
+    toggle(false);
+    assert.equal(url.value, "https://example.org/jobs");
+    assert.equal(url.required, true);
+    assert.equal(url.disabled, false);
+    toggle(true);
+    select(provider === "lever" ? "ashby" : "lever");
+    assert.equal(directory().checked, false);
+    toggle(true);
+    select("geekjob");
+    assert.equal(directory().parentElement.hidden, true);
+    assert.equal(directory().checked, false);
+    assert.equal(url.disabled, false);
+    select(provider);
+    toggle(true);
+    const filter = find(el => el.maxLength === 200);
+    filter.value = "  Rust  ";
+    await submit();
+    await waitForRender();
+    const {id, ...saved} = sources.at(-1);
+    assert.deepEqual(saved, {provider, name: "", query: "catalog:ats-directory", filter: "Rust",
+      interval: 60, limit: 20, mode: "active"});
+    const card = find(el => el.dataset.sourceKey === `${provider}-${id}`);
+    assert.ok(tree(card).some(el => el.textContent === "Company directory · Rust"));
+    tree(card).find(el => el.dataset.action === "settings").onclick();
+    assert.equal(directory().checked, true);
+    assert.equal(directory().disabled, true);
+    assert.equal(find(el => el.type === "url").parentElement.hidden, true);
+    assert.equal(find(el => el.maxLength === 200).value, "Rust");
+    click("Back to sources");
+    await waitForRender();
+  }
+});
+
+test("directory checks show the number of companies processed and preserve generic fetching status", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const source = {provider: "lever", mode: "active", running: true, interval: 60};
+  const close = renderScheduledSources({content, toolbar, lang: "ru", isCurrent: () => true,
+    async invoke() {
+      return [
+        {...source, id: 1, query: "catalog:ats-directory", progress: {phase: "fetching", processed: 3, total: 10}},
+        {...source, id: 2, query: "https://jobs.lever.co/example", progress: {phase: "fetching", processed: 0}},
+      ];
+    }});
+  t.after(() => { close(); delete globalThis.document; });
+  await waitForRender();
+  const elements = tree(body);
+  assert.ok(elements.some(el => el.textContent === "Каталог компаний"));
+  assert.ok(elements.some(el => el.textContent === "Проверка компаний · 3 из 10"));
+  assert.ok(elements.some(el => el.tag === "progress" && el.max === 10 && el.value === 3));
+  assert.ok(elements.some(el => el.textContent === "Загружаем объявления…"));
+});
+
+test("Talanto can schedule the latest jobs without a query and reopen the saved source", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const sources = [];
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return [...sources];
+      assert.equal(command, "save_scheduled_source");
+      sources.push({...args.source, id: 1, mode: "active"});
+      return sources[0];
+    }});
+  t.after(() => { close(); delete globalThis.document; });
+  await waitForRender();
+  const find = predicate => tree(body).find(predicate);
+  find(el => el.tag === "button" && el.textContent === "Add source").onclick();
+  const select = find(el => el.tag === "select");
+  assert.ok(select.children.some(option => option.value === "talanto" && option.textContent === "Talanto"));
+  select.value = "talanto";
+  select.onchange();
+  assert.ok(find(el => el.textContent?.includes("Matching jobs will appear in New vacancies")));
+  const query = () => find(el => el.textContent === "Query or search URL").parentElement.children[1];
+  assert.equal(query().required, false);
+  await find(el => el.tag === "form").onsubmit({preventDefault() {}});
+  await waitForRender();
+  assert.deepEqual(sources[0], {provider: "talanto", name: "", query: "", filter: "", interval: 60, limit: 20,
+    id: 1, mode: "active"});
+  find(el => el.dataset.action === "settings").onclick();
+  assert.equal(find(el => el.tag === "select").value, "talanto");
+  assert.equal(query().value, "");
+});
+
 test("scheduled sources preserve the current page, reveal a returning source and clamp after removal", async t => {
   const body = new Element("body");
   globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};

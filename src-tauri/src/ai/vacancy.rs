@@ -315,6 +315,8 @@ fn enrich_posting(
         skills: clean_skills(original.skills.iter().cloned().chain(result.skills)),
         description: original.description.clone(),
         url: original.url.clone(),
+        application_url: original.application_url.clone(),
+        published_at: original.published_at.clone(),
         metadata,
     };
     AutomaticVacancy {
@@ -484,6 +486,8 @@ mod tests {
             skills: Vec::new(),
             description: "Applicants may work remotely from anywhere in Germany.".into(),
             url: String::new(),
+            application_url: None,
+            published_at: None,
             metadata: None,
         };
         let analysis = parse_analysis(
@@ -517,6 +521,8 @@ mod tests {
             skills: vec!["Rust".into()],
             description: "Build tools with Rust and SQL.".into(),
             url: "https://hh.ru/vacancy/42".into(),
+            application_url: None,
+            published_at: None,
             metadata: Some(VacancyDetails {
                 location: "Krasnoyarsk".into(),
                 salary_min: Some(100_000),
@@ -560,6 +566,8 @@ mod tests {
             description: "Разработчик C/C++ в Примере. Стек: C, C++, Qt, Debian Linux. Гибрид."
                 .into(),
             url: "https://t.me/example_jobs/7".into(),
+            application_url: None,
+            published_at: None,
             metadata: None,
         };
         let result = parse_telegram(
@@ -601,6 +609,8 @@ mod tests {
             skills: Vec::new(),
             description: "На этой неделе встречаемся на конференции.".into(),
             url: "https://t.me/example_jobs/8".into(),
+            application_url: None,
+            published_at: None,
             metadata: None,
         };
         assert!(

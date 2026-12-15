@@ -1,0 +1,206 @@
+use super::*;
+use crate::store::{self, backup};
+use std::path::Path;
+
+const TARGET: &str = "https://careers.example.org/jobs/9";
+
+fn setup(db: &Connection) -> Rule {
+    db.execute_batch("INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+        VALUES(1,'hh','Rust','',60,5,1,0);
+        INSERT INTO document_version(id,kind,body) VALUES(2,'resume','Developer résumé');").unwrap();
+    Rule {
+        enabled: true,
+        search_id: 1,
+        resume_id: 2,
+        daily_limit: 1,
+        origins: vec!["https://careers.example.org/".into()],
+        name: "Example Candidate".into(),
+        email: "sample@example.org".into(),
+        letter: "".into(),
+    }
+}
+
+fn post(db: &Connection, id: i64) {
+    let draft = intake::Draft {
+        title: format!("Engineer {id}"),
+        company: "Workshop".into(),
+        skills: vec![],
+        description: String::new(),
+        url: format!("https://hh.ru/vacancy/{id}"),
+        metadata: None,
+        application_url: Some(TARGET.into()),
+        published_at: None,
+    };
+    db.execute(
+        "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(1,?1,?2)",
+        params![draft.url, serde_json::to_string(&draft).unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn quota_persists_until_the_next_local_day_and_sent_snapshot_restores() {
+    let profile = tempfile::tempdir().unwrap();
+    let path = profile.path().join("collection.db");
+    let mut db = store::open(&path).unwrap();
+    let rule = setup(&db);
+    post(&db, 1);
+    save(&mut db, &rule).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    post(&db, 11);
+    post(&db, 12);
+    let work = next(&mut db).unwrap().unwrap();
+    assert_eq!(work.application_url.as_deref(), Some(TARGET));
+    assert!(reserve(&mut db, &work, "https://wrong.example.org/jobs/11").is_err());
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    finish(&mut db, &work, &Outcome::Sent).unwrap();
+    finish(&mut db, &work, &Outcome::Sent).unwrap();
+    let docs = store::documents::sent_versions(&db).unwrap();
+    assert_eq!(docs.len(), 1);
+    let apps = workspace::list_applications(&db).unwrap();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].status, workspace::Status::Applied);
+    let card = store::vacancy_cards::list(&mut db, Some(apps[0].vacancy_id)).unwrap();
+    assert!(card[0].applied);
+    assert!(
+        store::prepared_apply::candidates(&mut db)
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    assert_eq!(
+        store::documents::list(&db, Some(apps[0].vacancy_id)).unwrap()[0].body,
+        "Developer résumé"
+    );
+    db.execute(
+        "UPDATE external_apply_job SET attempted_at=unixepoch('now','-2 days') WHERE status='sent'",
+        [],
+    )
+    .unwrap();
+    let second = next(&mut db).unwrap().unwrap();
+    assert!(!reserve(&mut db, &second, TARGET).unwrap());
+    assert_eq!(history(&db).unwrap()[0].status, "skipped");
+    let json = backup::export(&mut db).unwrap();
+    backup::restore(&mut db, &json).unwrap();
+    assert!(!load(&db).unwrap().enabled);
+    assert_eq!(store::documents::sent_versions(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn paused_dismissed_and_superseded_candidates_cannot_dispatch() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 21);
+    let work = next(&mut db).unwrap().unwrap();
+    db.execute("UPDATE vacancy_search SET enabled=0 WHERE id=1", [])
+        .unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    db.execute("UPDATE vacancy_search SET enabled=1 WHERE id=1", [])
+        .unwrap();
+    rule.letter = "Updated".into();
+    save(&mut db, &rule).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    post(&db, 22);
+    let work = next(&mut db).unwrap().unwrap();
+    db.execute(
+        "UPDATE vacancy_search_post SET draft=NULL WHERE url=?",
+        [&work.hh_url],
+    )
+    .unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    assert!(
+        history(&db)
+            .unwrap()
+            .iter()
+            .any(|row| row.status == "skipped")
+    );
+    post(&db, 23);
+    let work = next(&mut db).unwrap().unwrap();
+    defer(&mut db, &work, "Network").unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    user_pause(&mut db).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+}
+
+#[test]
+fn changing_hh_search_filters_discards_candidates_from_the_previous_query() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 25);
+    let old = next(&mut db).unwrap().unwrap();
+    db.execute("UPDATE vacancy_search SET input='Design' WHERE id=1", [])
+        .unwrap();
+    assert!(!reserve(&mut db, &old, TARGET).unwrap());
+    post(&db, 26);
+    let current = next(&mut db).unwrap().unwrap();
+    hh_only(&mut db, &current, "hh.ru").unwrap();
+    assert_eq!(history(&db).unwrap()[0].status, "hhOnly");
+    assert!(quota_available(&db, 1).unwrap());
+}
+
+#[test]
+fn different_saved_external_vacancy_cannot_hide_an_existing_hh_application() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 24);
+    let work = next(&mut db).unwrap().unwrap();
+    let hh = intake::save(&mut db, &work.draft).unwrap().id;
+    let mut employer = work.draft.clone();
+    employer.url = TARGET.into();
+    let other = intake::save(&mut db, &employer).unwrap().id;
+    assert_ne!(hh, other);
+    workspace::save_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id: hh,
+            status: workspace::Status::Applied,
+            next_action: String::new(),
+        },
+    )
+    .unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    assert_eq!(history(&db).unwrap()[0].status, "skipped");
+}
+
+#[test]
+fn failure_recording_confirmed_send_rolls_back_and_never_repeats_post() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 31);
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+    db.execute_batch("CREATE TRIGGER fail_doc BEFORE INSERT ON document_version BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(finish(&mut db, &work, &Outcome::Sent).is_err());
+    assert_eq!(history(&db).unwrap()[0].status, "pending");
+    assert!(workspace::list_applications(&db).unwrap().is_empty());
+    assert!(next(&mut db).unwrap().is_none());
+}
+
+#[test]
+fn migration_keeps_v22_workspace_and_starts_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v22.db");
+    let mut db = store::open_v20_fixture(&path);
+    db.execute_batch(include_str!("../../schema-v21.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../../schema-v22.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy(id,title,company) VALUES(1,'Role','Company');
+        INSERT INTO story(id,title,action,result) VALUES(2,'Evidence','Built','Ready');",
+    )
+    .unwrap();
+    let before = store::report(&mut db, 1).unwrap();
+    drop(db);
+    let mut migrated = store::open(&path).unwrap();
+    assert!(!load(&migrated).unwrap().enabled);
+    assert_eq!(store::report(&mut migrated, 1).unwrap(), before);
+}

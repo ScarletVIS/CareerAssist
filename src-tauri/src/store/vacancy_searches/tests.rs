@@ -19,6 +19,8 @@ fn post(url: &str) -> Draft {
         skills: vec!["Rust".into()],
         description: "Build local tools".into(),
         url: url.into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     }
 }
@@ -237,4 +239,86 @@ fn rejects_invalid_settings_and_discards_incoming_results_from_changed_searches(
     dismiss(&mut conn, search_id, std::slice::from_ref(&reviewed.url)).unwrap();
     let run = claim(&conn, search_id, 6, true).unwrap().unwrap();
     assert_eq!(run.known, HashSet::from([reviewed.url]));
+}
+
+#[test]
+fn queued_dates_survive_repeated_scans_reopen_and_import_from_a_stale_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("pending.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let search = save(&conn, None, &settings(Provider::Hh), 0).unwrap();
+    let first = post("https://hh.ru/vacancy/42");
+    let mut listing = first.clone();
+    for day in [
+        None,
+        Some("2026-12-01"),
+        Some("2026-12-03"),
+        Some("2026-12-01"),
+        None,
+    ] {
+        listing.published_at = day.map(str::to_owned);
+        let run = claim(&conn, search.id, 1, true).unwrap().unwrap();
+        finish(&mut conn, &run, 2, std::slice::from_ref(&listing), None).unwrap();
+        listing.description = "Do not overwrite the reviewed text".into();
+    }
+    drop(conn);
+    let mut conn = store::open(&path).unwrap();
+    let queued = inbox(&conn, search.id).unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].description, first.description);
+    assert_eq!(queued[0].published_at.as_deref(), Some("2026-12-03"));
+    assert!(
+        serde_json::to_value(&queued[0])
+            .unwrap()
+            .get("previousPublicationDays")
+            .is_none()
+    );
+    let id = store::intake::save(&mut conn, &first).unwrap().id;
+    let history =
+        serde_json::to_value(store::publications::history(&conn, Some(id)).unwrap()).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(history[0]["day"], "2026-12-03");
+    assert_eq!(history[1]["day"], "2026-12-01");
+    assert!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["confirmed"] == true)
+    );
+    assert!(inbox(&conn, search.id).unwrap().is_empty());
+}
+
+#[test]
+fn repeated_hh_scan_records_a_new_day_without_changing_hidden_status() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let search = save(&conn, None, &settings(Provider::Hh), 0).unwrap();
+    let mut draft = post("https://hh.ru/vacancy/42");
+    draft.published_at = Some("2026-12-01".into());
+    let id = store::intake::save(&mut conn, &draft).unwrap().id;
+    conn.execute(
+        "INSERT INTO vacancy_inbox(vacancy_id,provider,status) VALUES(?1,'hh','hidden')",
+        [id],
+    )
+    .unwrap();
+    for (now, day) in [(1, "2026-12-01"), (2, "2026-12-02"), (3, "2026-12-02")] {
+        draft.published_at = Some(day.into());
+        let claim = claim(&conn, search.id, now, true).unwrap().unwrap();
+        finish(&mut conn, &claim, now, std::slice::from_ref(&draft), None).unwrap();
+    }
+    assert_eq!(
+        store::publications::history(&conn, Some(id)).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT status FROM vacancy_inbox WHERE vacancy_id=?1",
+            [id],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        "hidden"
+    );
+    assert!(inbox(&conn, search.id).unwrap().is_empty());
+    assert_eq!(store::library(&mut conn).unwrap().vacancies.len(), 1);
 }

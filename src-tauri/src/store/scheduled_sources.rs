@@ -1,3 +1,4 @@
+use super::catalog::NOT_IMPORTED;
 use super::{
     Result,
     intake::{self, Draft, Review},
@@ -142,12 +143,6 @@ pub(crate) struct Source {
     pub(crate) progress: Option<CheckProgress>,
 }
 
-const NOT_IMPORTED: &str = "NOT EXISTS(
-    SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url
-) AND NOT EXISTS(
-    SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url
-)";
-
 fn source_query() -> String {
     format!(
         "SELECT 'linkedin' AS provider,s.id,s.name,s.input,'' AS filter,s.interval_minutes,
@@ -172,7 +167,7 @@ fn source_query() -> String {
             s.result_limit,s.enabled,s.stopped,COALESCE(s.last_run,s.last_checked),
             s.last_added,s.last_error,
             (SELECT count(*) FROM telegram_channel_post p
-             WHERE p.channel_id=s.id AND p.dismissed=0),
+             WHERE p.channel_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED}),
             s.last_checked+s.interval_minutes*60,
             s.last_found,
             NULL
@@ -398,7 +393,7 @@ fn discard_nonmatching_board_posts(conn: &Connection, id: i64, filter: &str) -> 
     let mut removed = Vec::new();
     for row in rows {
         let (id, json) = row?;
-        let draft: Draft = serde_json::from_str(&json)?;
+        let draft = vacancy_searches::queued_draft(&json)?;
         let location = draft
             .metadata
             .as_ref()
@@ -596,7 +591,7 @@ pub(crate) fn pending_board(
     stmt.query_map(params![id, provider.key(), limit.min(100)], |row| {
         row.get::<_, String>(0)
     })?
-    .map(|draft| Ok(serde_json::from_str(&draft?)?))
+    .map(|draft| vacancy_searches::queued_draft(&draft?))
     .collect()
 }
 
@@ -629,7 +624,7 @@ pub(crate) fn mark_attempt(
     let (table, available) = board_queue(provider)?;
     conn.execute(
         &format!(
-            "UPDATE {table} AS p SET attempted_at=?4 WHERE p.search_id=?1 AND {available} AND p.url=?3"
+            "UPDATE {table} AS p SET attempted_at=?4 WHERE p.search_id=?1 AND {available} AND p.url=?3 AND {NOT_IMPORTED}"
         ),
         params![id, provider.key(), url, now],
     )?;
@@ -649,7 +644,7 @@ pub(crate) fn save_board_post(
     let saved_draft: Option<String> = tx
         .query_row(
             &format!(
-                "SELECT p.draft FROM {table} p WHERE p.search_id=?1 AND {available} AND p.url=?3"
+                "SELECT p.draft FROM {table} p WHERE p.search_id=?1 AND {available} AND p.url=?3 AND {NOT_IMPORTED}"
             ),
             params![id, provider.key(), original.url],
             |row| row.get(0),
@@ -658,7 +653,13 @@ pub(crate) fn save_board_post(
     let Some(saved_draft) = saved_draft else {
         return Ok(false);
     };
-    if serde_json::from_str::<Draft>(&saved_draft)? != *original {
+    let mut queued = vacancy_searches::queued_draft(&saved_draft)?;
+    // An intervening scan may have learned a publication day. It is not
+    // part of the text reviewed by the user or the model.
+    if provider != Provider::Linkedin {
+        queued.published_at.clone_from(&original.published_at);
+    }
+    if queued != *original {
         return Ok(false);
     }
     let mut source = original.clone();
@@ -671,7 +672,9 @@ pub(crate) fn save_board_post(
             ..review
         },
     )?;
-    vacancy_inbox::mark_scheduled(&tx, saved.id, provider, &original.url)?;
+    if !saved.existing {
+        vacancy_inbox::mark_scheduled(&tx, saved.id, provider, &original.url)?;
+    }
     let acknowledge = if provider == Provider::Linkedin {
         "dismissed=1"
     } else {

@@ -1,0 +1,76 @@
+.paged-select {
+  display: block;
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.paged-select > input {
+  text-overflow: ellipsis;
+  padding-inline-end: 1.8rem;
+}
+
+.paged-select > input::placeholder { color: var(--ink); opacity: 1; }
+.paged-select::after {
+  content: "";
+  position: absolute;
+  right: .75rem;
+  top: calc(50% - .28rem);
+  width: .4rem;
+  height: .4rem;
+  border: solid var(--sub);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.paged-select-popup {
+  position: absolute;
+  inset: calc(100% + .25rem) auto auto 0;
+  width: 100%;
+  z-index: 5;
+  display: block;
+  margin: 0;
+  padding: 0;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-control);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+}
+.paged-select-above .paged-select-popup { top: auto; bottom: calc(100% + .25rem); }
+.paged-select-popup[popover] { position: fixed; }
+.paged-select-list { display: block; }
+.paged-select-option {
+  display: block;
+  height: 36px;
+  line-height: 36px;
+  padding-inline: .65rem;
+  font-size: .875rem;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.paged-select-option[aria-selected=true] { color: var(--accent); font-weight: 650; }
+.paged-select-option:is([data-active], :hover) { background: var(--hover); }
+.paged-select-option[aria-disabled=true] { color: var(--sub); cursor: default; }
+.paged-select-feedback:not(:empty) {
+  display: block;
+  padding: .5rem .65rem;
+  color: var(--sub);
+  font-size: .875rem;
+  white-space: normal;
+}
+.experience-chat-header-actions .paged-select { width: clamp(15rem, 25vw, 20rem); }
+.list-pagination-control .paged-select { width: 6rem; }
+#suggestions, .workspace-suggestions {
+  max-height: 6rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: .2rem;
+}

@@ -1,0 +1,131 @@
+//! Dispatch one application from a selected Telegram channel. Recipient selection
+//! uses the original posting, never an AI suggestion or a channel administrator list.
+mod recipient;
+pub(crate) use recipient::annotate_links;
+
+use crate::{Db, store::telegram_apply as store, telegram_sender, with_db};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+pub(crate) struct Runner(Mutex<()>);
+
+#[derive(Serialize)]
+pub(crate) struct Snapshot {
+    rule: store::Rule,
+    history: Vec<store::Entry>,
+}
+
+#[tauri::command]
+pub(crate) fn telegram_apply_state(db: Db<'_>) -> Result<Snapshot, String> {
+    with_db(db, |conn| {
+        Ok(Snapshot {
+            rule: store::load(conn)?,
+            history: store::history(conn)?,
+        })
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_account(app: AppHandle) -> Result<String, String> {
+    telegram_sender::account(&app).await
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_save(app: AppHandle, rule: store::Rule) -> Result<(), String> {
+    let revision = with_db(app.state(), |conn| store::revision(conn))?;
+    let account_id = if rule.enabled {
+        telegram_sender::account(&app).await?
+    } else {
+        String::new()
+    };
+    with_db(app.state(), |conn| {
+        store::save(conn, &rule, &account_id, &revision)
+    })
+}
+
+#[tauri::command]
+pub(crate) fn telegram_apply_pause(db: Db<'_>) -> Result<(), String> {
+    with_db(db, store::pause)
+}
+
+fn caption(message: &str, title: &str, post: &str) -> String {
+    let message = message.trim();
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(65)
+        .collect();
+    [message, &title, post]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_tick(
+    app: AppHandle,
+    runner: State<'_, Runner>,
+) -> Result<usize, String> {
+    let Ok(_running) = runner.0.try_lock() else {
+        return Ok(0);
+    };
+    let Some(work) = with_db(app.state(), store::next)? else {
+        return Ok(0);
+    };
+    let username = match recipient::extract(&work.description, &work.post_url) {
+        Ok(username) => username,
+        Err(message) => {
+            with_db(app.state(), |conn| store::skip(conn, &work, message))?;
+            return Ok(0);
+        }
+    };
+    let caption = caption(&work.message, &work.title, &work.post_url);
+    if !with_db(app.state(), |conn| store::reserve(conn, &work, &username))? {
+        return Ok(0);
+    }
+    let result =
+        telegram_sender::send(&app, &work.account_id, &username, &caption, &work.resume).await;
+    with_db(app.state(), |conn| store::finish(conn, &work, &result))?;
+    Ok(usize::from(matches!(
+        result,
+        telegram_sender::Delivery::Sent
+    )))
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_open_post(url: String) -> Result<(), String> {
+    let post = crate::telegram::canonical_public_post(&url)
+        .ok_or("Проверьте ссылку на пост. / Invalid channel post URL.")?;
+    crate::browser_link::open(&post).await
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_export_login(window: WebviewWindow) -> Result<bool, String> {
+    use std::io::Write;
+    let Some(path) = window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .add_filter("Python", &["py"])
+        .set_file_name("telegram-account.py")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    if path.extension().and_then(|ext| ext.to_str()) != Some("py") {
+        return Err("Выберите файл .py. / Choose a .py file.".into());
+    }
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("Invalid directory")?)
+        .map_err(|e| e.to_string())?;
+    file.write_all(telegram_sender::HELPER.as_bytes())
+        .map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(true)
+}

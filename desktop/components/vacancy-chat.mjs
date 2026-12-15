@@ -1,4 +1,5 @@
 import {bindProvider, createProviderFields, providerError} from "./ai-draft.mjs";
+import {readingButton} from "./document-reading.mjs";
 
 function el(tag, text, cls) {
   const node = document.createElement(tag);
@@ -33,7 +34,9 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
   sourcePreview.append(el("summary", tr("Описание вакансии для модели", "Vacancy description shared with the model")));
   const description = el("p");
   description.style.whiteSpace = "pre-wrap";
-  sourcePreview.append(description);
+  sourcePreview.append(readingButton(() => description.textContent, {
+    lang, kind: "vacancy", title: tr("Описание вакансии для модели", "Vacancy description shared with the model"),
+  }), description);
   const info = el("div", null, "vacancy-chat-context-info");
   info.append(tags, sourcePreview);
   const form = el("div", null, "workspace-form vacancy-chat-composer");
@@ -79,7 +82,13 @@ export async function renderChat({id, library, lang, content, toolbar, invoke, i
       const who = row.role === "user" ? tr("Вы", "You") : tr("Помощник", "Assistant");
       const text = el("p", row.content);
       text.style.whiteSpace = "pre-wrap";
-      article.append(el("strong", who), text);
+      const author = el("strong", who);
+      if (row.content.length > 600 || row.content.split("\n").length > 8) {
+        const actions = el("div", null, "actions");
+        actions.append(author, readingButton(() => row.content, {lang, kind: "text", title: `${who} · ${job.title}`}));
+        article.append(actions);
+      } else article.append(author);
+      article.append(text);
       history.append(article);
     }
     confirm.hidden = true;

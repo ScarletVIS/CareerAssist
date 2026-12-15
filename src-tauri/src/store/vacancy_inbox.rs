@@ -1,3 +1,4 @@
+use super::catalog::NOT_IMPORTED;
 use super::{
     Result,
     intake::{self, Draft, Imported, Review},
@@ -11,9 +12,6 @@ use std::collections::{HashMap, HashSet};
 const NO_POST: &str =
     "Вакансия уже разобрана или недоступна. / The vacancy was already reviewed or is unavailable.";
 const INVALID_TARGET: &str = "Выберите одну вакансию. / Select one vacancy.";
-const LINKEDIN_PENDING: &str = "p.dismissed=0
-  AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
-  AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url)";
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -218,7 +216,7 @@ pub(crate) fn list(conn: &mut Connection) -> Result<Inbox> {
         "WITH recent AS (
              SELECT p.id,p.url,p.draft,ROW_NUMBER() OVER (
                  PARTITION BY p.url ORDER BY p.has_description DESC,p.id DESC) AS rank
-             FROM linkedin_search_post p WHERE {LINKEDIN_PENDING}
+             FROM linkedin_search_post p WHERE p.dismissed=0 AND {NOT_IMPORTED}
          )
          SELECT p.draft,COALESCE(s.status,'new')
          FROM recent p LEFT JOIN linkedin_inbox_state s USING(url)
@@ -256,8 +254,12 @@ fn set_saved_status(conn: &Connection, id: i64, status: Status) -> Result<()> {
 fn linked_vacancy(conn: &Connection, url: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
-            "SELECT vacancy_id FROM vacancy_intake WHERE url=?1 OR reviewed_url=?1
-             ORDER BY url=?1 DESC,vacancy_id LIMIT 1",
+            "SELECT vacancy_id FROM (
+                SELECT vacancy_id, CASE WHEN url=?1 THEN 0 ELSE 1 END AS priority
+                FROM vacancy_intake WHERE url=?1 OR reviewed_url=?1
+                UNION ALL SELECT vacancy_id,2 FROM vacancy_exchange_key
+                WHERE kind='url' AND value=?1
+             ) ORDER BY priority,vacancy_id LIMIT 1",
             [url],
             |row| row.get(0),
         )
@@ -338,6 +340,8 @@ pub(crate) fn paste_linkedin(
                     skills: Vec::new(),
                     description: String::new(),
                     url: url.to_owned(),
+                    application_url: None,
+                    published_at: None,
                     metadata: None,
                 })
             },
@@ -385,6 +389,8 @@ mod tests {
             skills: vec!["Rust".into(), "CI/CD".into()],
             description: description.into(),
             url: url.into(),
+            application_url: None,
+            published_at: None,
             metadata: None,
         }
     }
@@ -407,6 +413,36 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn catalog_import_hides_linkedin_stub_and_rejects_stale_actions() {
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        queue(&db, 1, &draft(LINK, ""));
+        let job = store::Job {
+            id: None,
+            title: "Engineer".into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+        };
+        store::catalog::import(
+            &mut db,
+            "https://jobs.example",
+            42,
+            job,
+            DESCRIPTION,
+            Some("https://de.linkedin.com/jobs/view/engineer-100?trk=jobs"),
+        )
+        .unwrap();
+        assert!(list(&mut db).unwrap().linkedin.is_empty());
+        assert!(
+            store::linkedin_searches::pending_descriptions(&db, 1, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(paste_linkedin(&mut db, LINK, "Stale text").is_err());
+        assert!(set_status(&mut db, None, Some(LINK), Status::Favorite).is_err());
+        assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 1);
     }
 
     #[test]

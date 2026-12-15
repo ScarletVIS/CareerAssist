@@ -7,7 +7,8 @@ class Element {
   constructor(tag) { this.tag = tag; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
-  setAttribute() {}
+  attributes = {};
+  setAttribute(key, value) { this.attributes[key] = value; }
   focus() { this.focused = true; }
   *walk() {
     yield this;
@@ -37,9 +38,27 @@ function screen(t, respond, changes = {}) {
   const find = value => [...section.walk()].find(node => node.textContent === value);
   const box = value => [...section.walk()].find(node =>
     node.tag === "label" && node.children[1]?.children[0]?.textContent === value).children[0];
-  return {find, box, calls, leave: () => { active = false; }, saves: () => saves,
+  const read = title => [...section.walk()].find(node => node.attributes["aria-label"] === `Read · ${title}`);
+  return {find, box, calls, read, leave: () => { active = false; }, saves: () => saves,
     draft: () => [...section.walk()].find(node => node.tag === "textarea")};
 }
+
+test("reading distinguishes saved analysis from the unsaved draft and ignores blank edits", async t => {
+  const view = screen(t, () => ({analysis:"First analysis"}), {sources: [{description}]});
+  assert.equal(view.read("AI analysis").hidden, true);
+  await view.find("Run analysis").onclick();
+  const readDraft = view.read("New analysis");
+  assert.equal(readDraft.disabled, false);
+  view.draft().value = "  ";
+  view.draft().oninput();
+  assert.equal(readDraft.disabled, true);
+  view.draft().value = "Revised analysis";
+  view.draft().oninput();
+  assert.equal(readDraft.disabled, false);
+  await view.find("Save analysis").onclick();
+  assert.equal(view.read("AI analysis").hidden, false);
+  assert.ok(view.find("Revised analysis"));
+});
 
 test("rerun submits the full posting and keeps existing fields unless a change is checked", async t => {
   const view = screen(t, command => command === "ai_analyze_vacancy" ? {

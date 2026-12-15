@@ -14,6 +14,18 @@ pub(crate) struct Draft {
     pub skills: Vec<String>,
     pub description: String,
     pub url: String,
+    #[serde(
+        rename = "applicationUrl",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub application_url: Option<String>,
+    #[serde(
+        rename = "publishedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub published_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Metadata>,
 }
@@ -46,6 +58,8 @@ impl Draft {
             skills,
             description: self.description.trim().to_owned(),
             url: normalized_url(&self.url)?,
+            application_url: None,
+            published_at: self.published_at.clone(),
             metadata: None,
         })
     }
@@ -88,10 +102,21 @@ pub(crate) fn canonical_telegram_post(url: &str) -> Option<String> {
     {
         return None;
     }
+    let position = url
+        .query_pairs()
+        .find(|(name, _)| name == "n")
+        .map(|(_, value)| value.parse::<u32>())
+        .transpose()
+        .ok()?
+        .unwrap_or(1);
     url.set_scheme("https").ok()?;
     url.set_query(None);
     url.set_fragment(None);
-    crate::telegram::canonical_public_post(url.as_str())
+    let mut key = crate::telegram::canonical_public_post(url.as_str())?;
+    if position > 1 {
+        key.push_str(&format!("?n={position}"));
+    }
+    Some(key)
 }
 
 const MIN_DESCRIPTION_WORDS: usize = 12;
@@ -254,7 +279,7 @@ pub(crate) fn remember_duplicate_link(tx: &Transaction<'_>, id: i64, draft: &Dra
                 Ok(None)
             }
         },
-    )?;
+    ).optional()?.flatten();
     if let Some((source, reviewed)) = row
         && telegram_aliases(tx, id, &source, reviewed.as_deref())?.len() < MAX_TELEGRAM_ALIASES
     {
@@ -329,13 +354,22 @@ fn find_duplicate_normalized(
         }
     }
 
+    // Compare original, reviewed and catalog snapshots before the looser Telegram fallback.
+    for draft in [Some(identity), (identity != reviewed).then_some(reviewed)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(id) = super::catalog::matching_posting(conn, draft)? {
+            return Ok(Some(id));
+        }
+    }
     let candidates = [
         Some(identity),
         (identity.description != reviewed.description || identity.company != reviewed.company)
             .then_some(reviewed),
     ];
     let mut by_description = conn.prepare_cached(
-        "SELECT i.vacancy_id, i.company, v.company, i.description, i.reviewed_description
+        "SELECT i.vacancy_id, i.company, v.company, i.description, i.reviewed_description, i.url
          FROM vacancy_intake_key k
          JOIN vacancy_intake i ON i.vacancy_id=k.vacancy_id
          JOIN vacancy v ON v.id=i.vacancy_id
@@ -348,6 +382,18 @@ fn find_duplicate_normalized(
         let company = normalized_words(&draft.company);
         let mut rows = by_description.query([description_prefix(&text)])?;
         while let Some(row) = rows.next()? {
+            // Telegram extracts a headline from free text. Other sites provide
+            // a job title, so their shared boilerplate alone is insufficient.
+            let previous_url: String = row.get(5)?;
+            let telegram = [
+                canonical_telegram_post(&draft.url),
+                canonical_telegram_post(&previous_url),
+            ];
+            if telegram.iter().all(Option::is_none)
+                || telegram.iter().flatten().any(|url| url.contains("?n="))
+            {
+                continue;
+            }
             if matches_description(row, &company, &text)? {
                 return Ok(Some(row.get(0)?));
             }
@@ -422,7 +468,8 @@ impl Entry {
                 self.reviewed_description.as_deref().unwrap_or(""),
             ],
             &self.telegram_aliases,
-        )
+        )?;
+        super::catalog::reindex(tx, self.vacancy_id)
     }
 }
 
@@ -487,6 +534,27 @@ pub(super) fn save_review_in_transaction(
     if !identity.has_source() {
         return Err("Нет исходного объявления. / Missing source posting.".into());
     }
+    // A pasted description can acquire its first link during review. Use
+    // that link on first save so reimporting it does not create a second event.
+    let source = if identity.url.is_empty() {
+        &normalized
+    } else {
+        identity
+    };
+    let record_source = |id| -> Result<()> {
+        super::publications::record(
+            tx,
+            id,
+            Some(&source.url),
+            source
+                .published_at
+                .as_deref()
+                .or(normalized.published_at.as_deref()),
+            None,
+        )?;
+        super::vacancy_searches::record_pending_days(tx, id, &source.url)?;
+        super::telegram_channels::resolve_import(tx, id, source)
+    };
     if let Some(id) = find_duplicate_normalized(tx, identity, &normalized)? {
         let mut description_updated = false;
         if identity.url == normalized.url
@@ -512,6 +580,7 @@ pub(super) fn save_review_in_transaction(
                 ],
             )? != 0;
             if description_updated {
+                super::catalog::reindex(tx, id)?;
                 if let Some(details) = &draft.metadata {
                     fit::fill_vacancy_location(tx, id, details)?;
                 }
@@ -524,11 +593,8 @@ pub(super) fn save_review_in_transaction(
                 )?;
             }
         }
-        remember_duplicate_link(tx, id, identity)?;
-        if identity != &normalized {
-            remember_duplicate_link(tx, id, &normalized)?;
-        }
-        super::telegram_channels::resolve_import(tx, identity, &normalized)?;
+        remember_duplicate_link(tx, id, source)?;
+        record_source(id)?;
         return Ok(Imported {
             id,
             existing: true,
@@ -542,6 +608,7 @@ pub(super) fn save_review_in_transaction(
         skills: draft.skills.clone(),
     };
     let id = write_job(tx, &job, true)?;
+    record_source(id)?;
     if draft.metadata.is_some() || review.requirements.is_some() {
         fit::save_vacancy_details(
             tx,
@@ -550,7 +617,6 @@ pub(super) fn save_review_in_transaction(
             review.requirements,
         )?;
     }
-    super::telegram_channels::resolve_import(tx, identity, &normalized)?;
     Entry {
         vacancy_id: id,
         reviewed_description: (identity.description != normalized.description)
@@ -588,6 +654,8 @@ pub(super) fn snapshot(tx: &Transaction<'_>) -> Result<Vec<Entry>> {
                 skills: serde_json::from_str(&row.get::<_, String>(3)?)?,
                 description: row.get(4)?,
                 url,
+                application_url: None,
+                published_at: None,
                 metadata: None,
             },
             reviewed_description: row.get(6)?,

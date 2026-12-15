@@ -57,6 +57,10 @@ fn xml_listing(node: Node<'_, '_>, base: &Url) -> Listing {
         skills: vec![],
         description: plain(&description),
         url: link(base, href),
+        application_url: None,
+        published_at: ["published", "pubDate", "date"]
+            .into_iter()
+            .find_map(|tag| element_text(node, tag).and_then(super::feed_date)),
         metadata: None,
     }
 }
@@ -104,6 +108,8 @@ fn json_jobs(
                 skills,
                 description: plain(field(row, "description")),
                 url: link(base, field(row, "url")),
+                application_url: None,
+                published_at: super::publication_day(&row["datePosted"]),
                 metadata: None,
             });
         }

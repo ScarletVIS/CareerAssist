@@ -1,5 +1,6 @@
 import {profileFields} from "./profile-fields.mjs";
 import {createSkillPicker} from "./skill-picker.mjs";
+import {setSelectOptions} from "./paged-select.mjs";
 
 const labels = {
   ru: {
@@ -17,7 +18,7 @@ const labels = {
     history: "История отклика", documents: "Документы", openInterview: "Собеседование", noHistory: "Изменений пока нет.",
     sentDocuments: "Отправленные документы",
     markReply: "Отметить ответ работодателя",
-    undoReply: "Снять отметку об ответе", replyMarked: "Ответ работодателя отмечен",
+    replyReceived: "Есть ответ", undoReply: "Снять отметку об ответе", replyMarked: "Ответ работодателя отмечен",
     resume: "Резюме", letter: "Сопроводительное письмо", sent: "Отправлена версия",
     noDeadline: "Без срока", noAction: "Без следующего действия",
     noJobs: "Чтобы начать отслеживать отклики, добавьте вакансию в раздел «Вакансии».",
@@ -39,7 +40,7 @@ const labels = {
     history: "Application history", documents: "Documents", openInterview: "Interview", noHistory: "No changes recorded yet.",
     sentDocuments: "Sent documents",
     markReply: "Record employer reply",
-    undoReply: "Remove reply mark", replyMarked: "Employer reply recorded",
+    replyReceived: "Reply received", undoReply: "Remove reply mark", replyMarked: "Employer reply recorded",
     resume: "Résumé", letter: "Cover letter", sent: "Sent version",
     noDeadline: "No due date", noAction: "No next action",
     noJobs: "Add a vacancy in Vacancies to start tracking your applications.",
@@ -283,10 +284,11 @@ async function showApplications(ctx, text) {
     const form = element("form", null, "workspace-form");
     editor.append(element("h2", existing ? text.editApplication : text.newApplication), form);
     const vacancy = field(form, text.vacancy, element("select"));
-    for (const job of existing ? [jobs.get(existing.vacancyId)] : available) {
-      vacancy.add(new Option(job.company ? job.title + " · " + job.company : job.title, String(job.id)));
-    }
     vacancy.disabled = Boolean(existing);
+    const choices = existing ? [jobs.get(existing.vacancyId)] : available;
+    const vacancyField = setSelectOptions(vacancy,
+      choices.map(job => [String(job.id), job.company ? job.title + " · " + job.company : job.title]),
+      {lang: ctx.lang, value: String(choices[0].id), label: text.vacancy});
     const status = field(form, text.status, element("select"));
     for (const state of states) status.add(new Option(text[state], state));
     status.value = existing?.status ?? "planned";
@@ -310,7 +312,7 @@ async function showApplications(ctx, text) {
       ctx.notice(text.applicationSaved);
       await renderWorkspace("applications", {...ctx, applicationView: view, focusApplication: true});
     }, close);
-    (existing ? status : vacancy).focus();
+    (existing ? status : vacancyField).focus();
   }
 
   if (available.length) {
@@ -378,6 +380,8 @@ async function showApplications(ctx, text) {
           await ctx.setReply(vacancyId, next);
           if (next) replied.add(vacancyId);
           else replied.delete(vacancyId);
+          const badge = rows.get(vacancyId)?.querySelector(".application-reply");
+          if (badge) badge.hidden = !next;
           if (ctx.isCurrent() && next) ctx.notice(text.replyMarked);
         } catch (error) {
           if (ctx.isCurrent()) {
@@ -435,6 +439,9 @@ async function showApplications(ctx, text) {
         const summary = element("span", null, "application-choice-summary");
         summary.append(element("strong", item.nextAction || text.noAction),
           element("small", job.company ? `${job.title} · ${job.company}` : job.title));
+        const badge = element("small", text.replyReceived, "application-reply");
+        badge.hidden = !replied.has(item.vacancyId);
+        summary.append(badge);
         choice.append(summary);
         const due = deadlines.get(item.vacancyId);
         if (due && item.status !== "closed") choice.append(agendaDate(due, item.status, now, formatters, text));

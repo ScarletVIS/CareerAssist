@@ -9,6 +9,8 @@ fn post(id: u32) -> Draft {
         skills: vec![],
         description: String::new(),
         url: format!("https://www.linkedin.com/jobs/view/{id}"),
+        application_url: None,
+        published_at: None,
         metadata: None,
     }
 }
@@ -378,6 +380,7 @@ fn scheduled_checks_retry_missing_descriptions_after_the_discovery_checkpoint() 
         &second,
         4,
         Scan {
+            observed: &[],
             rows: &[],
             detail_attempts: &[no_description, described.clone()],
             complete: true,
@@ -434,6 +437,7 @@ fn a_detail_response_does_not_restore_a_dismissed_or_imported_card() {
         &second,
         4,
         Scan {
+            observed: &[],
             rows: &[],
             detail_attempts: &attempts,
             complete: true,
@@ -478,6 +482,7 @@ fn scan_reports_only_new_posts_still_available_for_review() {
         &second,
         4,
         Scan {
+            observed: &[],
             rows: &[repeat, dismissed, imported, fresh.clone()],
             detail_attempts: &[],
             complete: true,
@@ -491,4 +496,35 @@ fn scan_reports_only_new_posts_still_available_for_review() {
     assert_eq!(count_reviewable(&conn, id, &result.new_urls).unwrap(), 1);
     store::intake::save(&mut conn, &fresh).unwrap();
     assert_eq!(count_reviewable(&conn, id, &result.new_urls).unwrap(), 0);
+}
+
+#[test]
+fn checkpoint_observations_count_only_new_publication_dates() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let search = save(&conn, None, "Rust", 30, 20, true, 0).unwrap();
+    let mut posting = post(42);
+    posting.published_at = Some("2026-12-01".into());
+    let id = store::intake::save(&mut conn, &posting).unwrap().id;
+    posting.published_at = Some("2026-12-02".into());
+    for now in [1, 2] {
+        let claim = claim(&conn, search.id, now, true).unwrap().unwrap();
+        finish_scan(
+            &mut conn,
+            &claim,
+            now,
+            Scan {
+                rows: &[],
+                observed: std::slice::from_ref(&posting),
+                detail_attempts: &[],
+                complete: true,
+                error: None,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        store::publications::history(&conn, Some(id)).unwrap().len(),
+        2
+    );
+    assert!(inbox(&conn, search.id).unwrap().is_empty());
 }

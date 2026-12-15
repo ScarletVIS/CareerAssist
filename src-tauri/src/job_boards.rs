@@ -315,6 +315,8 @@ mod tests {
             skills: vec![],
             description: "Build tooling".into(),
             url: "https://geekjob.ru/vacancy/6b1b9ab03e6366baf208ff3f".into(),
+            application_url: None,
+            published_at: None,
             metadata: None,
         };
         let response = collect_rows(vec![row], Some(error())).unwrap();

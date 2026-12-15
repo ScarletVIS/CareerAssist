@@ -4,6 +4,7 @@ import {text} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {renderVacancySearches} from "./vacancy-searches.mjs";
 import {companyBoardExamples} from "./vacancy-providers.mjs";
+import {setSelectOptions} from "./paged-select.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
@@ -213,6 +214,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
           skills.value = mergeSkills(readSkills(skills.value), posting.skills).join(", ");
           editTerms(suggestedTerms(readTerms(), posting.metadata ?? {}), readRequirements());
           description.value = posting.description;
+          if (posting.publishedAt) item.publishedAt = posting.publishedAt;
           description.oninput();
           detail.open = true;
           feedback.textContent = "";
@@ -263,7 +265,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       const sourceEdited = reviewed.title !== item.title || reviewed.company !== item.company ||
         reviewed.url !== item.url || reviewed.description !== item.description ||
         reviewed.skills.join(", ") !== item.skills.join(", ");
-      return {item: {...reviewed, ...(Object.keys(metadata).length && {metadata})},
+      return {item: {...reviewed, ...(item.publishedAt && {publishedAt:item.publishedAt}), ...(Object.keys(metadata).length && {metadata})},
       ...((dismissScheduled || sourceEdited || entry.analyzed) && {original:item}),
       ...(analysis.value.trim() && {analysis:analysis.value.trim()}),
       ...(conditions.months != null || conditions.seniority || conditions.languages.length ? {conditions} : {})};
@@ -674,11 +676,12 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       config.append(node("small",tr("Для общего предпросмотра вставьте до 10 ссылок, по одной на строку. Запомнить можно одну ссылку за раз.",
         "Paste up to 10 links, one per line, for a combined preview. Save one source link at a time.")));
       const name = field(config,tr("Название для сохранения источника","Name for saved source"));
-      const saved = field(config,tr("Мои источники","My sources"),"select");
+      const label = tr("Мои источники","My sources");
+      const saved = field(config,label,"select");
       let feeds = readFeeds();
-      function options() {
-        saved.replaceChildren(new Option(tr("Выберите источник","Choose a source"),""));
-        for (const f of feeds) saved.add(new Option(f.name,f.url));
+      function options(value = "") {
+        setSelectOptions(saved, [["", tr("Выберите источник","Choose a source")],
+          ...feeds.map(feed => [feed.url, feed.name])], {lang, value, label});
       }
       options();
       saved.onchange = () => { if (saved.value) { input.value = saved.value; name.value = feeds.find(f=>f.url===saved.value).name; } resetPreview(); };
@@ -690,7 +693,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
           const url = new URL(input.value.trim());
           if (!name.value.trim() || url.protocol!=="https:" || url.username || url.password) throw new Error(tr("Введите название и публичный HTTPS-адрес.","Enter a name and a public HTTPS URL."));
           const next = [...feeds.filter(f=>f.url!==url.href),{name:name.value.trim(),url:url.href}];
-          localStorage.setItem(savedKey,JSON.stringify(next)); feeds=next; options(); saved.value=url.href;
+          localStorage.setItem(savedKey,JSON.stringify(next)); feeds=next; options(url.href);
           notify(tr("Источник сохранён.","Source saved."));
         } catch (err) { notify(errorText(err,lang)); }
       });

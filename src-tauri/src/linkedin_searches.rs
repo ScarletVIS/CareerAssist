@@ -173,6 +173,9 @@ pub(crate) async fn run_saved(
             checked,
             searches::Scan {
                 rows,
+                observed: fetched
+                    .as_ref()
+                    .map_or(&[], |result| result.observed.as_slice()),
                 detail_attempts: &detail_attempts,
                 complete,
                 error,

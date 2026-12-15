@@ -1,0 +1,33 @@
+.publication-history {
+  display: grid;
+  gap: .6rem;
+  padding-top: 1rem;
+  margin-top: 1rem;
+  border-top: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.publication-history :is(h2, p, ol) { margin: 0; }
+.publication-history h2 { font-size: 1rem; }
+.publication-history .publication-count { color: var(--accent); }
+.publication-history ol {
+  list-style: none;
+  margin: .35rem 0 .35rem .35rem;
+  padding: 0 0 0 1.05rem;
+  border-inline-start: 2px solid var(--line);
+}
+.publication-history li { display: grid; position: relative; gap: .12rem; padding-block: .25rem; }
+.publication-history li + li { margin-top: .45rem; }
+.publication-history li::before {
+  content: "";
+  position: absolute;
+  inset: .63rem auto auto calc(-1.05rem - 5px);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sub);
+}
+.publication-history li:first-child::before { background: var(--accent); }
+.publication-history time { font-weight: 600; }
+.publication-history span, .publication-history small { color: var(--sub); font-size: .85rem; line-height: 1.45; }
+.publication-history button { justify-self: start; }

@@ -7,15 +7,19 @@ pub(crate) mod documents;
 pub(crate) mod experience;
 pub(crate) mod experience_chat;
 pub(crate) mod experience_context;
+pub(crate) mod external_apply;
 pub(crate) mod fit;
 pub(crate) mod import;
 pub(crate) mod intake;
 pub(crate) mod interview;
 pub(crate) mod interview_audio;
 pub(crate) mod linkedin_searches;
+pub(crate) mod prepared_apply;
+pub(crate) mod publications;
 mod report;
 pub(crate) mod scheduled_sources;
 mod skills;
+pub(crate) mod telegram_apply;
 pub(crate) mod telegram_channels;
 #[cfg(test)]
 mod tests;
@@ -35,7 +39,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 26;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -66,6 +70,19 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 22 {
         tx.execute_batch(include_str!("schema-v22.sql"))?;
+    }
+    if version < 23 {
+        tx.execute_batch(include_str!("schema-v23.sql"))?;
+    }
+    if version < 24 {
+        tx.execute_batch(include_str!("schema-v24.sql"))?;
+    }
+    if version < 25 {
+        tx.execute_batch(include_str!("schema-v25.sql"))?;
+        catalog::backfill_exchange_keys(&tx)?;
+    }
+    if version < 26 {
+        tx.execute_batch(include_str!("schema-v26.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -167,7 +184,7 @@ fn open_v20_fixture(path: &Path) -> Connection {
 
 #[cfg(test)]
 fn drop_v20_tables(conn: &Connection) {
-    conn.execute_batch("DROP TABLE interview_audio;").unwrap();
+    conn.execute_batch("DROP TABLE vacancy_publication; ALTER TABLE telegram_channel_post DROP COLUMN published_at; DROP TABLE vacancy_exchange_key; DROP TRIGGER queue_telegram_apply; DROP TRIGGER invalidate_telegram_apply; DROP TABLE telegram_apply_job; DROP TABLE telegram_apply_rule; DROP TRIGGER queue_external_apply; DROP TRIGGER refresh_external_apply_query; DROP TABLE external_apply_job; DROP TABLE external_apply_rule; DROP TABLE interview_audio;").unwrap();
 }
 
 #[cfg(test)]

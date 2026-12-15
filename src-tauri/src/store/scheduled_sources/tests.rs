@@ -20,6 +20,8 @@ fn posting(url: &str) -> Draft {
         skills: vec!["Rust".into()],
         description: "Build reliable tooling for the engineering team. Maintain public APIs and improve internal services.".into(),
         url: url.into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     }
 }
@@ -29,13 +31,13 @@ fn upgrades_v13_schedules_and_reopens_settings_with_pending_postings() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("scheduled.sqlite3");
     let mut old = store::open(&path).unwrap();
-    store::drop_v14_columns(&old);
-    old.execute_batch("PRAGMA user_version=13").unwrap();
     linkedin_searches::save(&old, None, "Rust", 60, 25, false, 0).unwrap();
     let original = posting("https://www.linkedin.com/jobs/view/42");
     let claim = linkedin_searches::claim(&old, 1, 0, true).unwrap().unwrap();
     linkedin_searches::finish(&mut old, &claim, 100, &[original], true, None).unwrap();
     telegram_channels::save(&old, "@rust_jobs", 5, "Rust", true).unwrap();
+    store::drop_v14_columns(&old);
+    old.execute_batch("PRAGMA user_version=13").unwrap();
     drop(old);
 
     let mut db = store::open(&path).unwrap();
@@ -349,6 +351,57 @@ fn active_queues_are_ready_before_next_fetch_and_during_source_cooldown() {
 }
 
 #[test]
+fn board_queue_enriches_only_dates_and_does_not_reopen_consumed_entries() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let provider = Provider::Lever;
+    let mut config = settings(provider, "https://jobs.lever.co/team");
+    let id = save(&mut db, &config, 0).unwrap().id;
+    let original = posting("https://jobs.lever.co/team/abc");
+    let mut current = original.clone();
+    let scan = |db: &mut Connection, draft: &Draft| {
+        let claim = vacancy_searches::claim(db, id, 0, true).unwrap().unwrap();
+        vacancy_searches::finish(db, &claim, 10, std::slice::from_ref(draft), None).unwrap();
+    };
+    scan(&mut db, &original);
+    mark_attempt(&db, provider, id, &original.url, 9).unwrap();
+    current.description.clear();
+    for day in ["2026-12-01", "2026-12-02", "2026-12-02"] {
+        current.published_at = Some(day.into());
+        scan(&mut db, &current);
+    }
+    let pending = pending_board(&db, provider, id, 1).unwrap();
+    assert_eq!(pending[0].published_at.as_deref(), Some("2026-12-02"));
+    assert_eq!(pending[0].description, original.description);
+    assert_eq!(
+        db.query_row("SELECT attempted_at FROM vacancy_search_post", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        9
+    );
+    config.id = Some(id);
+    config.filter = "tooling".into();
+    save(&mut db, &config, 20).unwrap();
+    assert!(
+        save_board_post(
+            &mut db,
+            provider,
+            id,
+            &original,
+            &original,
+            Review::default()
+        )
+        .unwrap()
+    );
+    scan(&mut db, &current);
+    current.published_at = Some("2026-12-03".into());
+    scan(&mut db, &current);
+    assert!(pending_board(&db, provider, id, 1).unwrap().is_empty());
+    assert_eq!(store::publications::history(&db, None).unwrap().len(), 3);
+    assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 1);
+}
+
+#[test]
 fn imports_board_post_and_acknowledges_it_in_one_transaction() {
     let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
     let source = save(&mut db, &settings(Provider::Hh, "Rust"), 10).unwrap();
@@ -626,5 +679,76 @@ fn company_schedules_reopen_and_import_filtered_postings_without_ai_or_duplicate
         );
         set_mode(&db, provider, updated.id, Mode::Paused, 4).unwrap();
         assert!(due(&db, 4).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn catalog_links_hide_only_matching_queue_entries_and_recheck_in_flight_saves() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    for (provider, url, other, shared) in [
+        (
+            Provider::Linkedin,
+            "https://www.linkedin.com/jobs/view/42",
+            "https://www.linkedin.com/jobs/view/43",
+            "https://www.linkedin.com/jobs/search-results/?currentJobId=42&trackingId=abc",
+        ),
+        (
+            Provider::Hh,
+            "https://hh.ru/vacancy/42",
+            "https://hh.ru/vacancy/43",
+            "https://krsk.hh.ru/vacancy/42?from=search",
+        ),
+    ] {
+        let source = save(&mut db, &settings(provider, "Rust"), 10).unwrap();
+        let rows = [posting(url), posting(other)];
+        let id = source.id;
+        if provider == Provider::Linkedin {
+            let claim = linkedin_searches::claim(&db, id, 10, false)
+                .unwrap()
+                .unwrap();
+            linkedin_searches::finish(&mut db, &claim, 20, &rows, true, None).unwrap();
+        } else {
+            let claim = vacancy_searches::claim(&db, id, 10, false)
+                .unwrap()
+                .unwrap();
+            vacancy_searches::finish(&mut db, &claim, 20, &rows, None).unwrap();
+        }
+        assert_eq!(get(&db, provider, id).unwrap().pending, 2);
+        let job = store::Job {
+            id: None,
+            title: "Engineer".into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+        };
+        let saved = store::catalog::import(
+            &mut db,
+            "https://jobs.example",
+            42,
+            job,
+            "Shared posting",
+            Some(shared),
+        )
+        .unwrap();
+        assert_eq!(get(&db, provider, id).unwrap().pending, 1);
+        assert!(!board_post_pending(&db, provider, id, url).unwrap());
+        assert_eq!(
+            pending_board(&db, provider, id, 10).unwrap(),
+            [rows[1].clone()]
+        );
+        assert!(
+            !save_board_post(&mut db, provider, id, &rows[0], &rows[0], Review::default()).unwrap()
+        );
+        let inbox = if provider == Provider::Linkedin {
+            assert_eq!(
+                linkedin_searches::count_reviewable(&db, id, &[url.into()]).unwrap(),
+                0
+            );
+            linkedin_searches::inbox(&db, id).unwrap()
+        } else {
+            vacancy_searches::inbox(&db, id).unwrap()
+        };
+        assert_eq!(inbox, [rows[1].clone()]);
+        store::delete_job(&mut db, saved.id).unwrap();
+        assert_eq!(get(&db, provider, id).unwrap().pending, 2);
     }
 }

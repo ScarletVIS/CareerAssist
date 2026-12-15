@@ -101,6 +101,10 @@ jobs:
       - name: Install Tauri CLI
         uses: ./.github/actions/setup-tauri-cli
       - name: Build Debian package
+        # Only main and validated release tags ship the shared Google Desktop client.
+        env: &google_desktop
+          CAREERASSIST_GOOGLE_CLIENT_ID: ${{ github.event_name != 'pull_request' && !github.event.repository.fork && (github.ref == 'refs/heads/main' || needs.core.outputs.update_url != '') && vars.CAREERASSIST_GOOGLE_CLIENT_ID || '' }}
+          CAREERASSIST_GOOGLE_CLIENT_SECRET: ${{ github.event_name != 'pull_request' && !github.event.repository.fork && (github.ref == 'refs/heads/main' || needs.core.outputs.update_url != '') && secrets.CAREERASSIST_GOOGLE_CLIENT_SECRET || '' }}
         run: python3 scripts/build-deb.py
       - name: Test version-bound update signatures and manifest
         run: bash .github/scripts/test-release-manifest.sh
@@ -154,6 +158,7 @@ jobs:
       - name: Install Tauri CLI
         uses: ./.github/actions/setup-tauri-cli
       - name: Build NSIS installer
+        env: *google_desktop
         run: cargo tauri build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
       - name: Install and verify the application executable
         shell: pwsh
@@ -212,6 +217,7 @@ jobs:
       - name: Install Tauri CLI
         uses: ./.github/actions/setup-tauri-cli
       - name: Build universal disk image
+        env: *google_desktop
         run: cargo tauri build --ci --target universal-apple-darwin --bundles dmg -- --locked
       - name: Verify both architectures inside the disk image
         run: |

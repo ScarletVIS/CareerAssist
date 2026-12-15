@@ -208,3 +208,54 @@ fn distinguishes_empty_results_from_interrupted_or_unrecognized_pages() {
         ACCESS
     );
 }
+
+#[test]
+fn scheduled_hh_draft_preserves_the_employer_link_before_flattening_markup() {
+    let mut direct = vacancy(1);
+    direct["responseUrl"] = json!("https://jobs.example.org/apply/47");
+    let mut anchored = vacancy(2);
+    anchored["snippet"]["resp"] =
+        json!(r#"<p><a href="https://jobs.example.org/jobs/8">Откликнуться</a></p>"#);
+    let mut plain = vacancy(3);
+    plain["description"] = json!("<p>https://jobs.example.org/jobs/9</p>");
+    let found = listings(
+        &scheduled_query("Rust", 3).unwrap(),
+        &search(&[direct, anchored, plain]),
+        3,
+    )
+    .unwrap();
+    let links: Vec<_> = found
+        .iter()
+        .map(|row| row.application_url.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "https://jobs.example.org/apply/47",
+            "https://jobs.example.org/jobs/8",
+            "https://jobs.example.org/jobs/9"
+        ]
+    );
+    assert_eq!(found[1].url, "https://hh.ru/vacancy/2");
+    assert_eq!(found[1].description, "Learn Rust\n\nОткликнуться");
+}
+
+#[test]
+fn published_day_uses_the_posting_date_and_ignores_missing_or_malformed_metadata() {
+    let mut first = vacancy(1);
+    first["publicationTime"] = json!("2026-12-01T00:30:00+0700");
+    let mut second = vacancy(2);
+    second["publicationDate"] = json!({"@date":"2026-12-02"});
+    let mut third = vacancy(3);
+    third["publicationTime"] = json!("yesterday");
+    third["updatedAt"] = json!("2026-12-03");
+    let rows = listings(
+        &endpoint("Rust", 3).unwrap(),
+        &search(&[first, second, third]),
+        3,
+    )
+    .unwrap();
+    assert_eq!(rows[0].published_at.as_deref(), Some("2026-12-01"));
+    assert_eq!(rows[1].published_at.as_deref(), Some("2026-12-02"));
+    assert!(rows[2].published_at.is_none());
+}

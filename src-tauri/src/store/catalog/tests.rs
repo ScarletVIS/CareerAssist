@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{self, Story, backup, workspace};
+use crate::store::{self, Story, backup, intake, workspace};
 use serde_json::{Value, json};
 use std::sync::{Arc, Barrier};
 
@@ -107,7 +107,15 @@ fn v3_migrates_without_inventing_remote_ids_and_import_survives_restart() {
         workspace::list_applications(&db).unwrap()[0].next_action,
         "Interview"
     );
-    let other = import_example(&mut db, "https://other.example", 42, job("Engineer")).unwrap();
+    let other = import(
+        &mut db,
+        "https://other.example",
+        42,
+        job("Engineer"),
+        DESCRIPTION,
+        Some("https://careers.example/other"),
+    )
+    .unwrap();
     assert_ne!(other.id, first.id);
     assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 3);
 }
@@ -129,7 +137,15 @@ fn missing_skills_and_failed_source_insert_roll_back_the_whole_import() {
 fn backup_restores_provenance_rejects_damaged_mappings_and_reads_v2() {
     let mut db = store::open(Path::new(":memory:")).unwrap();
     let imported = import_example(&mut db, SITE, 2, job("Engineer")).unwrap();
-    let other = import_example(&mut db, SITE, 3, job("Analyst")).unwrap();
+    let other = import(
+        &mut db,
+        SITE,
+        3,
+        job("Analyst"),
+        DESCRIPTION,
+        Some("https://careers.example/analyst"),
+    )
+    .unwrap();
     let snapshot = backup::export(&mut db).unwrap();
     let raw: Value = serde_json::from_str(&snapshot).unwrap();
     assert_eq!(
@@ -166,6 +182,7 @@ fn backup_restores_provenance_rejects_damaged_mappings_and_reads_v2() {
     old.as_object_mut().unwrap().remove("experience");
     old["version"] = json!(2);
     for field in [
+        "publicationHistory",
         "catalogSources",
         "pendingPublications",
         "chatTurns",
@@ -263,7 +280,21 @@ fn pending_publication_survives_restore_and_clears_only_with_confirmed_link() {
     assert_eq!(backup::export(&mut db).unwrap(), before);
     let restored = claim(&db);
     assert_ne!(original, restored);
-    assert!(link_claim(&mut db, SITE, id, 9, &original, "Stale", Some(URL)).is_err());
+    assert!(
+        link_claim(
+            &mut db,
+            SITE,
+            id,
+            9,
+            &original,
+            Snapshot {
+                description: "Stale",
+                url: Some(URL),
+                published: None
+            }
+        )
+        .is_err()
+    );
     assert_eq!(backup::export(&mut db).unwrap(), before);
     let restored_data: Value = serde_json::from_str(&before).unwrap();
     assert_eq!(
@@ -288,8 +319,11 @@ fn pending_publication_survives_restore_and_clears_only_with_confirmed_link() {
         id,
         9,
         &restored,
-        "Edited on preview",
-        Some(URL),
+        Snapshot {
+            description: "Edited on preview",
+            url: Some(URL),
+            published: Some("2026-12-02"),
+        },
     )
     .unwrap();
     let data: Value = serde_json::from_str(&backup::export(&mut db).unwrap()).unwrap();
@@ -300,7 +334,287 @@ fn pending_publication_survives_restore_and_clears_only_with_confirmed_link() {
         "Edited on preview"
     );
     assert_eq!(data["catalogSources"][0]["url"], URL);
+    assert_eq!(data["publicationHistory"][0]["day"], "2026-12-02");
     let mut duplicate = data.clone();
     duplicate["pendingPublications"] = json!([{"site":SITE,"vacancyId":id}]);
     assert!(backup::inspect(&duplicate.to_string()).is_err());
+}
+
+const LONG: &str = "We are looking for an engineer to design, build and maintain reliable Rust tools for our team. You will work on the test harness, document the public interface, and help other engineers plan safe migrations.";
+
+fn draft(url: &str) -> intake::Draft {
+    intake::Draft {
+        title: "Engineer".into(),
+        company: "Demo".into(),
+        skills: vec!["Rust".into()],
+        description: LONG.into(),
+        url: url.into(),
+        application_url: None,
+        published_at: None,
+        metadata: None,
+    }
+}
+
+#[test]
+fn matching_an_intake_link_attaches_the_catalog_without_overwriting_work() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let raw = draft("https://krsk.hh.ru/vacancy/525?hhtmFrom=search");
+    let edited = draft("https://careers.example/vacancy/46?utm_source=hh");
+    let id = intake::save_review(
+        &mut db,
+        &edited,
+        intake::Review {
+            original: Some(&raw),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .id;
+    let mut local = job("Local edit");
+    local.id = Some(id);
+    local.skills = vec!["SQL".into()];
+    store::save_job(&mut db, local).unwrap();
+    workspace::save_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id: id,
+            status: workspace::Status::Applied,
+            next_action: "Interview".into(),
+        },
+    )
+    .unwrap();
+
+    let canonical = Some("https://hh.ru/vacancy/525");
+    assert_eq!(
+        existing_id(&db, SITE, 42, "Server", "Demo", "updated", canonical).unwrap(),
+        Some(id)
+    );
+    assert!(sources(&db, id).unwrap().is_empty());
+    let mut without_skills = job("Server");
+    without_skills.skills.clear();
+    let imported = import(&mut db, SITE, 42, without_skills, "updated", canonical).unwrap();
+    assert!(imported.existing);
+    assert_eq!(imported.id, id);
+    assert_eq!(linked_id(&db, SITE, id).unwrap(), Some(42));
+    let other_url = Some("https://careers.example/vacancy/46");
+    let repeat = import(&mut db, SITE, 43, job("Server"), "again", other_url).unwrap();
+    assert!(repeat.existing);
+    assert_eq!(repeat.id, id);
+    assert_eq!(linked_id(&db, SITE, id).unwrap(), Some(42));
+    assert_eq!(sources(&db, id).unwrap()[0].description, "updated");
+    let other_site = "https://other.example";
+    assert_eq!(
+        shared_id(&db, other_site, "Server", "Demo", "", canonical).unwrap(),
+        None
+    );
+    let another = import(&mut db, other_site, 42, job("Server"), "again", other_url).unwrap();
+    assert!(another.existing);
+    assert_eq!(another.id, id);
+    assert_eq!(sources(&db, id).unwrap().len(), 2);
+    assert_eq!(
+        shared_id(&db, SITE, "Server", "Demo", "", canonical).unwrap(),
+        Some(42)
+    );
+    let library = store::library(&mut db).unwrap();
+    assert_eq!(library.vacancies.len(), 1);
+    assert_eq!(library.vacancies[0].title, "Local edit");
+    assert_eq!(library.vacancies[0].skills, ["SQL"]);
+    assert_eq!(
+        workspace::list_applications(&db).unwrap()[0].next_action,
+        "Interview"
+    );
+    let backup = backup::export(&mut db).unwrap();
+    backup::restore(&mut db, &backup).unwrap();
+    assert_eq!(
+        existing_id(&db, SITE, 44, "New", "Demo", "", canonical).unwrap(),
+        Some(id)
+    );
+    assert_eq!(
+        existing_id(&db, SITE, 45, "New", "Demo", "", other_url).unwrap(),
+        Some(id)
+    );
+}
+
+#[test]
+fn catalog_matching_checks_entire_text_company_and_distinct_source_ids() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let first = import(&mut db, SITE, 1, job("Engineer"), LONG, None).unwrap();
+    let same = import(
+        &mut db,
+        SITE,
+        2,
+        job(" engineer "),
+        &LONG.to_uppercase().replace(' ', "\n  "),
+        None,
+    )
+    .unwrap();
+    assert!(same.existing);
+    assert_eq!(same.id, first.id);
+    let mut other_company = job("Engineer");
+    other_company.company = "Other".into();
+    assert!(
+        !import(&mut db, SITE, 3, other_company, LONG, None)
+            .unwrap()
+            .existing
+    );
+    assert!(
+        !import(
+            &mut db,
+            SITE,
+            4,
+            job("Engineer"),
+            &format!("{LONG} Updated"),
+            None
+        )
+        .unwrap()
+        .existing
+    );
+    assert!(
+        !import(&mut db, SITE, 5, job("Analyst"), LONG, None)
+            .unwrap()
+            .existing
+    );
+    for id in 6..8 {
+        assert!(
+            !import(&mut db, SITE, id, job("Engineer"), "Short", None)
+                .unwrap()
+                .existing
+        );
+    }
+    let numbered = format!("Separate role. {LONG}");
+    for (id, url) in [
+        (8, "https://t.me/example_jobs/12"),
+        (9, "https://t.me/example_jobs/12?n=2"),
+    ] {
+        assert!(
+            !import(&mut db, SITE, id, job("Engineer"), &numbered, Some(url))
+                .unwrap()
+                .existing
+        );
+    }
+}
+
+#[test]
+fn pasted_catalog_post_is_not_duplicated_after_restore_or_snapshot_update() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let first = import(
+        &mut db,
+        SITE,
+        42,
+        job("Engineer"),
+        LONG,
+        Some("https://t.me/example_jobs/12"),
+    )
+    .unwrap();
+    let backup = backup::export(&mut db).unwrap();
+    backup::restore(&mut db, &backup).unwrap();
+    for url in ["https://t.me/s/Example_Jobs/012?single", ""] {
+        let imported = intake::save(&mut db, &draft(url)).unwrap();
+        assert!(imported.existing);
+        assert_eq!(imported.id, first.id);
+    }
+    let changed = draft("https://t.me/example_jobs/12?n=2");
+    assert_eq!(intake::find_duplicate(&db, &changed).unwrap(), None);
+    link_snapshot(&mut db, SITE, first.id, 42, "Changed", Some(URL)).unwrap();
+    assert_eq!(
+        intake::find_duplicate(&db, &draft("https://t.me/example_jobs/12")).unwrap(),
+        None
+    );
+    assert_eq!(
+        intake::find_duplicate(&db, &draft(URL)).unwrap(),
+        Some(first.id)
+    );
+    store::delete_job(&mut db, first.id).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM vacancy_exchange_key", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn importing_a_pending_publication_does_not_resolve_an_uncertain_post() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let id = store::save_job(&mut db, job("Engineer")).unwrap();
+    db.execute(
+        "INSERT INTO publication_pending(site,vacancy_id,description) VALUES(?1,?2,?3)",
+        params![SITE, id, LONG],
+    )
+    .unwrap();
+    assert!(reserved(&db, "https://jobs.example/api/v2", id).unwrap());
+    let posting = ("Engineer", "Demo", LONG, None);
+    assert_eq!(pending_id(&db, SITE, posting, Some(id)).unwrap(), None);
+    assert_eq!(
+        pending_id(&db, SITE, posting, Some(id + 1)).unwrap(),
+        Some(id)
+    );
+    let before = backup::export(&mut db).unwrap();
+    let result = import(&mut db, SITE, 42, job("Engineer"), LONG, None).unwrap();
+    assert!(result.existing);
+    assert_eq!(result.id, id);
+    assert_eq!(backup::export(&mut db).unwrap(), before);
+    assert_eq!(
+        existing_id(
+            &db,
+            "https://other.example",
+            42,
+            "Engineer",
+            "Demo",
+            LONG,
+            None
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn failing_exchange_index_write_rolls_back_the_source_and_card() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let id = intake::save(&mut db, &draft(URL)).unwrap().id;
+    let before = backup::export(&mut db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_exchange_key BEFORE INSERT ON vacancy_exchange_key
+        BEGIN SELECT RAISE(ABORT,'failed'); END",
+    )
+    .unwrap();
+    assert!(import_example(&mut db, SITE, 4, job("Engineer")).is_err());
+    assert!(import(&mut db, SITE, 5, job("Other"), LONG, None).is_err());
+    assert!(sources(&db, id).unwrap().is_empty());
+    assert_eq!(backup::export(&mut db).unwrap(), before);
+}
+
+#[test]
+fn simultaneous_paste_and_catalog_import_create_one_local_vacancy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut web = store::open(&path).unwrap();
+    let mut local = store::open(&path).unwrap();
+    let barrier = Barrier::new(2);
+    let (pasted, shared) = std::thread::scope(|scope| {
+        let paste = scope.spawn(|| {
+            barrier.wait();
+            intake::save(
+                &mut local,
+                &draft("https://krsk.hh.ru/vacancy/42?from=search"),
+            )
+            .unwrap()
+        });
+        barrier.wait();
+        let shared = import(
+            &mut web,
+            SITE,
+            23,
+            job("Engineer"),
+            "Updated",
+            Some("https://hh.ru/vacancy/42"),
+        )
+        .unwrap();
+        (paste.join().unwrap(), shared)
+    });
+    assert_eq!(pasted.id, shared.id);
+    assert_ne!(pasted.existing, shared.existing);
+    assert_eq!(linked_id(&local, SITE, pasted.id).unwrap(), Some(23));
+    assert_eq!(store::library(&mut web).unwrap().vacancies.len(), 1);
 }

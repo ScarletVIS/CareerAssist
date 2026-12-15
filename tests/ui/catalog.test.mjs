@@ -23,7 +23,7 @@ function tree(element) {
 }
 
 const row = {id:17, title:"Database engineer", company:"Example", skills:["SQL"], description:"Fixture", url:""};
-async function screen(respond, chat = false) {
+async function screen(respond, chat = false, verify = () => "sample-token") {
   const content = new Element("div"), toolbar = new Element("div");
   let current = true;
   const calls = [], imported = [], replies = [], batchResults = [];
@@ -31,7 +31,7 @@ async function screen(respond, chat = false) {
     async invoke(command, args) {
       calls.push([command, args]);
       if (command === "catalog_request_code") return;
-      if (command === "catalog_verify_code") return "sample-token";
+      if (command === "catalog_verify_code") return verify(args);
       return respond(command, args);
     },
     afterImport: result => imported.push(result), afterBatchImport: () => imported.push("batch"),
@@ -54,7 +54,8 @@ async function screen(respond, chat = false) {
     input("Code from your email").value = "123456";
     await submit();
   }
-  return {input,click,submit,login,calls,imported,replies,batchResults,content,find,leave:() => { current = false; }};
+  return {input,click,submit,login,calls,imported,replies,batchResults,content,find,leave:() => { current = false; },
+    reopen:() => renderCatalog({...ctx, isCurrent:() => true})};
 }
 
 test("opening a catalog is local; import previews details and commits manually entered skills once", async () => {
@@ -67,7 +68,7 @@ test("opening a catalog is local; import previews details and commits manually e
   });
   assert.equal(ui.calls.length, 0);
   const address = ui.input("jobAssist API address");
-  assert.equal(address.value, "");
+  assert.equal(address.value, "https://api.homeassistjob.com/api/v2");
   assert.equal(address.placeholder, "https://api.homeassistjob.com/api/v2");
   await ui.login();
   await ui.click("View vacancy");
@@ -82,6 +83,93 @@ test("opening a catalog is local; import previews details and commits manually e
   resolve({id:4,existing:false});
   await saving;
   assert.deepEqual(ui.imported, [{id:4,existing:false}]);
+});
+
+test("a window keeps the authenticated account until logout and never reuses the token for a different site", async () => {
+  const ui = await screen(command => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:[row]};
+    if (command === "catalog_logout") throw Error("offline");
+    throw Error(command);
+  }, false, ({site}) => site.endsWith("other.test") ? "another-token" : "sample-token");
+  await ui.login();
+  ui.leave();
+  await ui.reopen();
+  assert.ok(ui.find(node => node.textContent === "user@example.test · https://example.test"));
+  assert.deepEqual(ui.calls.map(([name]) => name), ["catalog_request_code", "catalog_verify_code", "catalog_list", "catalog_list"]);
+  assert.ok(!tree(ui.content).some(node => node.textContent.includes("sample-token")));
+  await ui.click("Sign out of jobAssist");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_logout", {site:"https://example.test", token:"sample-token"}]);
+  assert.ok(ui.find(node => node.textContent.includes("Signed out locally")));
+  await ui.reopen();
+  assert.equal(ui.calls.at(-1)[0], "catalog_logout");
+  assert.equal(ui.input("Email address").value, "");
+  ui.input("jobAssist API address").value = "https://other.test";
+  ui.input("Email address").value = "another@example.test";
+  await ui.submit();
+  ui.input("Code from your email").value = "654321";
+  await ui.submit();
+  assert.deepEqual(ui.calls.at(-1), ["catalog_list", {site:"https://other.test", token:"another-token", page:1}]);
+});
+
+test("leaving during verification discards a late sign-in response", async () => {
+  let finish;
+  const ui = await screen(command => {throw Error(command);}, false, () => new Promise(done => { finish = done; }));
+  ui.input("Email address").value = "user@example.test";
+  await ui.submit();
+  ui.input("Code from your email").value = "123456";
+  const pending = ui.submit();
+  ui.leave();
+  finish("old-token");
+  await pending;
+  await ui.reopen();
+  assert.equal(ui.input("Email address").value, "");
+  assert.deepEqual(ui.calls.map(([name]) => name), ["catalog_request_code", "catalog_verify_code"]);
+});
+
+test("an expired token is forgotten and the account can request another code", async () => {
+  const ui = await screen(() => { throw "Войдите в jobAssist повторно. / Sign in to jobAssist again."; });
+  await ui.login();
+  assert.ok(ui.find(node => node.role === "alert" && node.textContent === "Sign in to jobAssist again."));
+  assert.equal(ui.input("Email address").value, "user@example.test");
+  await ui.reopen();
+  assert.equal(ui.calls.filter(([cmd]) => cmd === "catalog_list").length, 1);
+});
+
+test("an already linked job opens directly, while a match is linked only after preview and confirmation", async () => {
+  const match = {...row,id:21,localId:54,linked:false,skills:[]};
+  const ui = await screen(command => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:[{...row,localId:77,linked:true},match]};
+    if (command === "catalog_detail") return match;
+    if (command === "catalog_import") return {id:54,existing:true};
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Open in collection");
+  assert.deepEqual(ui.imported, [{id:77,existing:true}]);
+  assert.equal(ui.calls.at(-1)[0], "catalog_list");
+  await ui.click("View vacancy");
+  assert.equal(ui.calls.at(-1)[0], "catalog_detail");
+  assert.ok(ui.find(node => node.textContent === "Link and open"));
+  await ui.submit();
+  assert.equal(ui.calls.at(-1)[1].remoteId, 21);
+  assert.deepEqual(ui.imported.at(-1), {id:54,existing:true});
+});
+
+test("batch review skips linked jobs, links matches without skills and counts each remote ID once", async () => {
+  const ui = await screen((command, args) => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:[
+      {...row,localId:5,linked:true,skills:[]}, {...row,id:18,localId:6,linked:false,skills:[]}, {...row,id:19}
+    ]};
+    if (command === "catalog_import") return {id:args.remoteId, existing:args.remoteId === 18};
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Import from all pages");
+  assert.ok(ui.find(node => node.textContent === "Already in collection · 2"));
+  assert.ok(ui.find(node => node.textContent === "To add · 1"));
+  await ui.click("Confirm import");
+  assert.deepEqual(ui.calls.filter(([cmd]) => cmd === "catalog_import").map(([,args]) => args.remoteId), [18,19]);
+  assert.deepEqual(ui.batchResults, [{added:1,existing:2,failed:0,remaining:0}]);
 });
 
 test("bulk import previews every page, skips missing skills and reports existing records", async () => {
@@ -194,16 +282,85 @@ test("publishing continues after a definitive rejection and retry skips successf
         company:"Example",description:"Description",url:null,remoteId:null,pending:false}));
       calls.push(args);
       if (args.item.id === 1 && reject) throw "Сайт отклонил поля вакансии. / The site rejected the vacancy fields.";
-      return args.item.id + 100;
+      return {remoteId:args.item.id + 100,existing:false};
     }
   });
   find("Select all eligible").onclick();
   await find("Publish selected (2)").onclick();
   assert.deepEqual(calls.map(c=>c.item.id), [1,2]);
   assert.ok(find("The site rejected the vacancy fields."));
-  assert.ok(find("Already in catalog #102"));
+  assert.ok(find("Published #102"));
   reject = false;
   await find("Publish selected (1)").onclick();
   assert.deepEqual(calls.map(c=>c.item.id), [1,2,1]);
   assert.ok(calls.every(c=>!c.retry));
+});
+
+test("publication separates verified duplicates from similar jobs, without forcing a repeat POST", async () => {
+  const ui = await screen((command,args) => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:[]};
+    if (command === "publication_preview") return [1,2,3].map(id => ({...row,id,remoteId:id === 3 ? 143 : null}));
+    if (command === "publish_vacancy") {
+      if (args.item.id === 1) return {remoteId:101,existing:true};
+      throw "Сайт обнаружил дубликат. / The site found a duplicate.";
+    }
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Share vacancies");
+  await ui.click("Select all eligible");
+  await ui.click("Publish selected (2)");
+  assert.ok(ui.find(node => node.textContent === "Already in catalog #101"));
+  assert.ok(ui.find(node => node.textContent === "The site found a duplicate."));
+  assert.ok(ui.find(node => node.role === "status" && node.textContent.includes("Already in catalog · 1")
+    && node.textContent.includes("Possible duplicates · 1") && node.textContent.includes("Failed · 0")));
+  await ui.click("Select all eligible");
+  assert.ok(ui.find(node => node.textContent === "Publish selected (0)" && node.disabled));
+  assert.deepEqual(ui.calls.filter(([cmd]) => cmd === "publish_vacancy").map(([,args]) => args.item.id), [1,2]);
+});
+
+test("after publishing the catalog refreshes once and shows the newly linked card", async () => {
+  let published = false;
+  const ui = await screen(command => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:published ? [{...row,localId:31,linked:true}] : []};
+    if (command === "publication_preview") return [{...row,id:31}];
+    if (command === "publish_vacancy") {
+      published = true;
+      return {remoteId:row.id,existing:false};
+    }
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Share vacancies");
+  await ui.click("Back to catalog");
+  assert.equal(ui.calls.filter(([cmd]) => cmd === "catalog_list").length, 1);
+  await ui.click("Share vacancies");
+  await ui.click("Select all eligible");
+  await ui.click("Publish selected (1)");
+  await ui.click("Back to catalog");
+  assert.equal(ui.calls.filter(([cmd]) => cmd === "catalog_list").length, 2);
+  await ui.click("Open in collection");
+  assert.deepEqual(ui.imported, [{id:31,existing:true}]);
+});
+
+test("expired publication stops the queue and retains edited text for the same account without resending", async () => {
+  const ui = await screen(command => {
+    if (command === "catalog_list") return {page:1,lastPage:1,items:[]};
+    if (command === "publication_preview") return [row,{...row,id:22}];
+    if (command === "publish_vacancy") throw "Нужен повторный вход на сайт. / Sign in to the site again.";
+    throw Error(command);
+  });
+  await ui.login();
+  await ui.click("Share vacancies");
+  const description = ui.find(node => node.tag === "textarea");
+  description.value = "Fixture edited for publication";
+  description.oninput();
+  await ui.click("Select all eligible");
+  await ui.click("Publish selected (2)");
+  assert.ok(ui.find(node => node.role === "alert" && node.textContent === "Sign in to the site again."));
+  await ui.login();
+  await ui.click("Share vacancies");
+  assert.equal(ui.find(node => node.tag === "textarea").value, description.value);
+  assert.equal(ui.calls.filter(([cmd]) => cmd === "publish_vacancy").length, 1);
+  assert.ok(ui.find(node => node.textContent === "Publish selected (0)" && node.disabled));
 });

@@ -87,17 +87,19 @@ fn v18_keeps_the_report_and_only_backfills_discovered_vacancies() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("inbox.sqlite3");
     let mut db = open(&path).unwrap();
-    drop_v18_tables(&db);
-    db.execute_batch("PRAGMA user_version=17").unwrap();
     let posting = intake::Draft {
         title: "Platform engineer".into(),
         company: "Sample Workshop".into(),
         skills: vec!["Rust".into()],
         description: "Build application services.".into(),
         url: "https://www.linkedin.com/jobs/view/123".into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     };
     let vacancy = intake::save(&mut db, &posting).unwrap().id;
+    drop_v18_tables(&db);
+    db.execute_batch("PRAGMA user_version=17").unwrap();
     let manual = save_job(&mut db, job()).unwrap();
     save_story(&mut db, story()).unwrap();
     db.execute_batch(
@@ -311,6 +313,8 @@ fn deleting_a_vacancy_removes_its_local_records_without_reusing_its_id() {
         skills: vec!["Rust".into()],
         description: "Build backend services for a test application.".into(),
         url: "https://www.linkedin.com/jobs/view/123".into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     };
     let id = intake::save(&mut db, &posting).unwrap().id;
@@ -570,4 +574,53 @@ fn failed_case_link_edit_rolls_back_text_and_skills() {
     };
     assert!(save_story_with_details(&mut db, changed, Some(&details)).is_err());
     assert_eq!(backup::export(&mut db).unwrap(), before);
+}
+
+#[test]
+fn v25_indexes_old_catalog_and_intake_without_changing_the_report() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("exchange.sqlite3");
+    let mut db = open_v20_fixture(&path);
+    for ddl in [
+        include_str!("../schema-v21.sql"),
+        include_str!("../schema-v22.sql"),
+        include_str!("../schema-v23.sql"),
+        include_str!("../schema-v24.sql"),
+    ] {
+        db.execute_batch(ddl).unwrap();
+    }
+    let a = save_job(&mut db, job()).unwrap();
+    let b = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    db.execute(
+        "INSERT INTO catalog_vacancy(site,remote_id,vacancy_id,description,url)
+        VALUES('https://example.org', 83, ?1, 'Original', 'https://hh.ru/vacancy/101')",
+        [a],
+    )
+    .unwrap();
+    db.execute("INSERT INTO vacancy_intake(vacancy_id,title,company,skills,description,url)
+        VALUES(?1, 'Backend', 'Example', '[]', 'Original', 'https://www.linkedin.com/jobs/view/221')", [b]).unwrap();
+    let before = report(&mut db, a).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, a).unwrap(), before);
+        for (url, id) in [
+            ("https://nsk.hh.ru/vacancy/101?from=search", a),
+            ("https://linkedin.com/jobs/view/role-221/", b),
+        ] {
+            let found = catalog::existing_id(
+                &db,
+                "https://jobs.example",
+                12,
+                "Updated",
+                "",
+                "",
+                Some(url),
+            )
+            .unwrap();
+            assert_eq!(found, Some(id));
+        }
+        assert_eq!(library(&mut db).unwrap().vacancies.len(), 2);
+    }
 }

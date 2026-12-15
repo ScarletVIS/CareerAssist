@@ -41,8 +41,8 @@ function editor(respond, lang = "en", aiPreferences = {provider: "codex"}, state
   const {actions, result} = parts;
   const [request, status] = actions.children;
   const [, proposal, resultActions] = result.children;
-  const [apply, dismiss] = resultActions.children;
-  return {view, actions, nodes: {draft, request, status, result, proposal, apply, dismiss}, calls};
+  const [apply, dismiss, read] = resultActions.children;
+  return {view, actions, nodes: {draft, request, status, result, proposal, apply, dismiss, read}, calls};
 }
 
 test("the editor offers one AI action that uses the configured provider and waits for acceptance", async () => {
@@ -61,6 +61,8 @@ test("the editor offers one AI action that uses the configured provider and wait
   }]]);
   assert.equal(nodes.draft.value, original);
   assert.equal(nodes.result.hidden, false);
+  assert.equal(nodes.read.type, "button");
+  assert.equal(nodes.read.attributes["aria-label"], "Read · Suggested edit");
   nodes.apply.onclick();
   assert.equal(nodes.draft.value, "Example project took three days.");
   assert.equal(nodes.result.hidden, true);

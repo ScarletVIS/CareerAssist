@@ -1,4 +1,5 @@
 import {createSkillPicker} from "./skill-picker.mjs";
+import {setSelectOptions, setSelectValue, setSelectDisabled} from "./paged-select.mjs";
 import {text} from "../i18n.mjs";
 
 const tabs = ["cases", "workplaces", "projects", "achievements", "skills"];
@@ -118,13 +119,10 @@ function editor(ctx, snapshot, entry, t, close) {
   function field(key, label, type = "text", options) {
     const group = el("label", label);
     const input = el(options ? "select" : type === "textarea" ? "textarea" : "input");
-    if (options) {
-      input.add(new Option(t.unspecified, ""));
-      for (const [value, name] of options) input.add(new Option(name, String(value)));
-    } else if (type === "textarea") {
+    if (type === "textarea") {
       input.rows = 4;
       group.className = "experience-wide";
-    } else {
+    } else if (!options) {
       input.type = type;
     }
     if (type === "checkbox") {
@@ -132,8 +130,9 @@ function editor(ctx, snapshot, entry, t, close) {
       input.checked = Boolean(entry[key]);
       group.prepend(input);
     } else {
-      input.value = entry[key] ?? "";
       group.append(input);
+      if (options) setSelectOptions(input, [["", t.unspecified], ...options], {lang:ctx.lang, label, value:entry[key] ?? ""});
+      else input.value = entry[key] ?? "";
     }
     fields.append(group);
     controls[key] = input;
@@ -149,8 +148,8 @@ function editor(ctx, snapshot, entry, t, close) {
   if (controls.projectId) {
     const syncWorkplace = () => {
       const project = snapshot.entries.find(item => item.id === Number(controls.projectId.value));
-      controls.workplaceId.disabled = Boolean(project);
-      if (project) controls.workplaceId.value = project.workplaceId ?? "";
+      setSelectDisabled(controls.workplaceId, Boolean(project));
+      if (project) setSelectValue(controls.workplaceId, project.workplaceId ?? "");
     };
     controls.projectId.onchange = syncWorkplace;
     syncWorkplace();
@@ -282,16 +281,14 @@ function caseLibrary(ctx, snapshot, entries, t) {
   const skill = el("select");
   skill.setAttribute("aria-label", t.caseSkill);
   const skills = new Map(records.flatMap(({item}) => item.skills.map(name => [caseKey(name), name])));
-  skill.add(new Option(t.allCaseSkills, ""));
-  for (const [key, name] of [...skills].sort(([, a], [, b]) => a.localeCompare(b, ctx.lang))) {
-    skill.add(new Option(name, key));
-  }
+  const sorted = [...skills].sort(([, a], [, b]) => a.localeCompare(b, ctx.lang));
   if (!skills.has(state.skill)) state.skill = "";
-  skill.value = state.skill;
   skillLabel.append(skill);
+  setSelectOptions(skill, [["", t.allCaseSkills], ...sorted], {lang:ctx.lang, label:t.caseSkill, value:state.skill});
   const reset = button(t.clearCaseFilters, () => {
     state.query = search.value = "";
-    state.skill = skill.value = "";
+    state.skill = "";
+    setSelectValue(skill, "");
     render();
     search.focus();
   }, "experience-case-reset");

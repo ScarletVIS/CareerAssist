@@ -204,6 +204,8 @@ mod tests {
             skills: vec!["SQL".into()],
             description: "Build SQL services".into(),
             url: "https://example.test/job/1".into(),
+            application_url: None,
+            published_at: None,
             metadata: Some(VacancyDetails {
                 description: "Reviewed text".into(),
                 location: "Tomsk".into(),
@@ -327,6 +329,8 @@ mod tests {
             skills: vec!["Rust".into()],
             description: String::new(),
             url: "https://www.linkedin.com/jobs/view/12345".into(),
+            application_url: None,
+            published_at: None,
             metadata: Some(VacancyDetails {
                 location: "Berlin".into(),
                 salary: Some(60_000),

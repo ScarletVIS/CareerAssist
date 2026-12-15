@@ -188,7 +188,7 @@ pub(crate) struct TrackerDetails {
 }
 
 // Dates are calendar days in the user's locale, without a time or UTC offset.
-fn validate_date(date: &str) -> Result<()> {
+pub(super) fn validate_date(date: &str) -> Result<()> {
     let bytes = date.as_bytes();
     if bytes.len() == 10
         && bytes.iter().enumerate().all(|(i, b)| {

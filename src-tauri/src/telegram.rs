@@ -95,9 +95,9 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
         {
             continue;
         }
-        let body = message
-            .select_single(".tgme_widget_message_text")
-            .formatted_text();
+        let text = message.select_single(".tgme_widget_message_text");
+        crate::telegram_apply::annotate_links(&text);
+        let body = text.formatted_text();
         let description = body.trim();
         let Some(title) = description.lines().next() else {
             continue;
@@ -110,6 +110,11 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
                 skills: Vec::new(),
                 description: description.to_owned(),
                 url: format!("https://t.me/{}/{id}", target.channel),
+                application_url: None,
+                published_at: message
+                    .select_single(".tgme_widget_message_date time[datetime], time.time[datetime]")
+                    .attr("datetime")
+                    .and_then(|value| crate::store::publications::date(&value)),
                 metadata: None,
             },
         );
@@ -149,6 +154,7 @@ mod tests {
 
     const PAGE: &str = r#"<html><body>
       <article class="tgme_widget_message" data-post="Example_Jobs/42">
+        <a class="tgme_widget_message_date"><time datetime="2026-12-11T23:30:00-03:00">23:30</time></a>
         <div class="tgme_widget_message_text"><b>QA &amp; Dev</b><br>Test role <i>in a team</i>.<script>invisible</script></div>
       </article>
       <article class="tgme_widget_message" data-post="example_jobs/43">
@@ -220,6 +226,8 @@ mod tests {
         assert_eq!(listings[0].title, "Another job");
         assert_eq!(listings[0].description, "Another job\nApply here.");
         assert_eq!(listings[1].url, "https://t.me/example_jobs/42");
+        assert_eq!(listings[1].published_at.as_deref(), Some("2026-12-11"));
+        assert!(listings[0].published_at.is_none());
         assert_eq!(listings[1].description, "QA & Dev\nTest role in a team.");
         assert!(listings[1].skills.is_empty());
         assert!(listings[1].company.is_empty());

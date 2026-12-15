@@ -1,5 +1,6 @@
 import {text} from "../i18n.mjs";
 import {configuredProviderOptions, providerError} from "./ai-draft.mjs";
+import {readingButton} from "./document-reading.mjs";
 import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
   formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
 
@@ -85,12 +86,15 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
   const run = action(savedAnalysis ? tr("Повторить анализ", "Run analysis again") : tr("Запустить анализ", "Run analysis"));
   run.disabled = !options || !description;
   const heading = node("div", null, "vacancy-analysis-heading");
-  heading.append(node("h2", t("vacancyAnalysis")), run);
+  const readSaved = readingButton(() => saved.textContent, {kind: "text", lang, title: t("vacancyAnalysis")});
+  readSaved.hidden = !savedAnalysis?.trim();
+  heading.append(node("h2", t("vacancyAnalysis")), readSaved, run);
   const status = node("p");
   status.setAttribute("role", "status");
   const result = node("div", null, "vacancy-analysis-result");
   result.hidden = true;
-  const analysisLabel = node("label", tr("Новый анализ", "New analysis"));
+  const draftTitle = tr("Новый анализ", "New analysis");
+  const analysisLabel = node("label", draftTitle);
   const draft = node("textarea");
   draft.rows = 6;
   draft.maxLength = 4000;
@@ -99,7 +103,9 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
   const save = action(tr("Сохранить анализ", "Save analysis"), "primary");
   const cancel = action(tr("Отмена", "Cancel"));
   const actions = node("div", null, "actions");
-  actions.append(save, cancel);
+  const readDraft = readingButton(() => draft.value, {kind: "text", lang, title: draftTitle});
+  draft.oninput = () => { readDraft.disabled = !draft.value.trim(); };
+  actions.append(readDraft, save, cancel);
   result.append(analysisLabel, selections, actions);
   const section = node("section", null, "vacancy-full-description vacancy-analysis");
   const eligibility = node("p");
@@ -124,6 +130,7 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
         throw new Error(tr("Модель вернула пустой анализ.", "The model returned an empty analysis."));
       }
       draft.value = response.analysis;
+      readDraft.disabled = false;
       selections.replaceChildren(node("legend", tr("Какие поля обновить", "Fields to update")));
       const fields = proposalFields(item, response, lang);
       if (fields.some(({key}) => ["location", "workFormat", "remoteScope"].includes(key))) {
@@ -176,6 +183,7 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
       if (isCurrent()) {
         saved.textContent = analysis;
         saved.hidden = false;
+        readSaved.hidden = false;
         run.textContent = tr("Повторить анализ", "Run analysis again");
         result.hidden = true;
         status.textContent = tr("Анализ сохранён.", "Analysis saved.");

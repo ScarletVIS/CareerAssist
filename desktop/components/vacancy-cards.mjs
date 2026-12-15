@@ -1,3 +1,5 @@
+import {publicationHistory} from "./publication-history.mjs";
+import {readingButton} from "./document-reading.mjs";
 import {text} from "../i18n.mjs";
 import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
   formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
@@ -130,7 +132,16 @@ function skillsSection(item, t) {
   return section;
 }
 
-function vacancyIdentity(item, t, open) {
+export function appliedBadge(lang) {
+  const label = text(lang, "vacancyApplied");
+  const badge = node("span", label, "vacancy-applied");
+  badge.setAttribute("role", "status");
+  badge.setAttribute("aria-label", label);
+  return badge;
+}
+
+function vacancyIdentity(item, lang, open) {
+  const t = key => text(lang, key);
   const title = node(open ? "h2" : "h1", open ? null : item.title);
   title.id = `vacancy-title-${item.id}`;
   if (open) {
@@ -149,11 +160,12 @@ function vacancyIdentity(item, t, open) {
     if (item.company) company.title = item.company;
     identity.append(company);
   }
+  if (item.applied) identity.append(appliedBadge(lang));
   return {identity, title};
 }
 
 export function vacancyHeading(item, lang) {
-  return vacancyIdentity(item, key => text(lang, key)).identity;
+  return vacancyIdentity(item, lang).identity;
 }
 
 function vacancyScore(item, t) {
@@ -264,7 +276,7 @@ export function vacancyCards(items, options) {
   const grid = node("div", null, "vacancy-grid");
   for (const item of items) {
     const card = node("article", null, "vacancy-card vacancy-card-preview");
-    const {identity, title} = vacancyIdentity(item, t, open);
+    const {identity, title} = vacancyIdentity(item, lang, open);
     card.setAttribute("aria-labelledby", title.id);
     card.append(identity);
     if (item.salaryMin != null || item.salary != null) card.append(previewPay(item, lang));
@@ -308,7 +320,7 @@ export function vacancyList(items, options) {
   for (const item of items) {
     const row = node("tr");
     row.setAttribute("role", "row");
-    const {identity} = vacancyIdentity(item, t, open);
+    const {identity} = vacancyIdentity(item, lang, open);
     const summary = node("td");
     summary.setAttribute("role", "cell");
     summary.append(identity);
@@ -340,6 +352,17 @@ export function vacancyList(items, options) {
 
 export function vacancyDetail(item, sources, lang, analysisPanel) {
   const t = key => text(lang, key);
+  function descriptionBlock(label, body, kind = "vacancy") {
+    const section = node("section", null, "vacancy-full-description");
+    const heading = node("div", null, "vacancy-card-top");
+    heading.append(node("h2", label));
+    if (body?.trim()) {
+      heading.append(readingButton(() => body, {kind, lang, title: [label, item.title].filter(Boolean).join(" · ")}));
+    }
+    section.append(heading);
+    if (body) section.append(node("p", body));
+    return section;
+  }
   const card = node("article", null, "vacancy-card vacancy-card-full");
   card.setAttribute("aria-labelledby", `vacancy-title-${item.id}`);
   const layout = node("div", null, "vacancy-detail-layout");
@@ -348,6 +371,7 @@ export function vacancyDetail(item, sources, lang, analysisPanel) {
   const heading = node("div", null, "vacancy-card-top");
   heading.append(node("h2", t("vacancyTerms")), vacancyScore(item, t));
   terms.append(heading, vacancyFacts(item, t, lang), skillsSection(item, t));
+  if (item.publicationHistory) terms.append(publicationHistory(item.publicationHistory, lang));
   layout.append(narrative, terms);
   card.append(layout);
   if (!item.customDescription && !sources.some(source => source.description)) {
@@ -356,21 +380,15 @@ export function vacancyDetail(item, sources, lang, analysisPanel) {
     narrative.append(description);
   }
   if (item.customDescription) {
-    const description = node("section", null, "vacancy-full-description");
-    description.append(node("h2", t("vacancyDescription")), node("p", item.customDescription));
-    narrative.append(description);
+    narrative.append(descriptionBlock(t("vacancyDescription"), item.customDescription));
   }
   if (analysisPanel) narrative.append(analysisPanel);
   for (const source of sources) {
     if (source.analysis && !analysisPanel) {
-      const analysis = node("section", null, "vacancy-full-description");
-      analysis.append(node("h2", t("vacancyAnalysis")), node("p", source.analysis));
-      narrative.append(analysis);
+      narrative.append(descriptionBlock(t("vacancyAnalysis"), source.analysis, "text"));
     }
     if (source.description || source.url || source.site) {
-      const original = node("section", null, "vacancy-full-description");
-      original.append(node("h2", t("vacancyOriginal")));
-      if (source.description) original.append(node("p", source.description));
+      const original = descriptionBlock(t("vacancyOriginal"), source.description);
       if (source.url || source.site) original.append(node("small", source.url || source.site));
       narrative.append(original);
     }

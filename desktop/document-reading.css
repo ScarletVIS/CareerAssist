@@ -1,0 +1,166 @@
+.reading-dialog {
+  width: min(82rem, 97vw);
+  height: 94vh;
+  max-height: 96vh;
+  max-width: 100vw;
+  padding: 0;
+  overflow: hidden;
+}
+.reading-dialog .reading-view { height: 100%; }
+.reading-view {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+  height: clamp(21rem, 63vh, 58rem);
+  container-type: inline-size;
+}
+.reading-bar, .reading-size, .document-edit-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem;
+}
+.reading-bar, .document-edit-header {
+  padding-block-end: .8rem;
+  border-bottom: 1px solid var(--line);
+}
+.reading-dialog .reading-bar { padding: .85rem 1.2rem; }
+.reading-bar h2, .document-edit-header h2 {
+  margin: 0;
+  flex: 1 1 10rem;
+  font-size: 1.15rem;
+  overflow-wrap: anywhere;
+}
+.reading-size { gap: 0; }
+.reading-size button { background: transparent; border-color: transparent; min-width: 2.5rem; }
+.reading-size output { font-size: .87rem; color: var(--sub); font-variant-numeric: tabular-nums; }
+.reading-stage {
+  position: relative;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  background: var(--paper);
+  border-radius: var(--radius-inset);
+}
+.reading-page {
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  outline-offset: -2px;
+}
+.reading-prose {
+  max-width: min(75ch, 50rem);
+  margin: auto;
+  padding: 1.65em 1.35em 2.5em;
+  overflow-wrap: anywhere;
+  font-size: var(--reading-size);
+  line-height: 1.6;
+}
+.reading-prose .reading-part { margin: 0; white-space: pre-wrap; }
+.reading-part + .reading-part { margin-block-start: 1.1em; }
+.reading-prose .reading-part p { margin: 0; }
+.reading-prose .reading-part h3, .reading-prose .reading-part h4 {
+  margin: 0 0 .45em;
+  font-size: 1.21em;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--ink);
+}
+.reading-prose .reading-part h4 { font-size: 1.04em; color: var(--accent); }
+.reading-prose .reading-profile { border-bottom: 1px solid var(--line); padding-bottom: 1.1em; }
+.reading-prose .reading-profile h3 { font-size: 1.65em; margin-bottom: .22em; }
+.reading-prose .reading-profile p { color: var(--sub); }
+.reading-prose .reading-profile p::first-line { color: var(--accent); }
+.reading-skills { display: flex; flex-wrap: wrap; gap: .4em; }
+.reading-skills span {
+  background: var(--active);
+  color: var(--accent);
+  border-radius: .35rem;
+  padding: .14em .6em;
+  font-size: .89em;
+  min-width: 0;
+}
+.reading-rail {
+  position: relative;
+  flex: 0 0 3rem;
+  max-height: 94%;
+  overflow-y: auto;
+  scrollbar-width: none;
+  margin-inline-start: .55rem;
+}
+.reading-rail button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 26px;
+  padding: 0 .35rem;
+  background: transparent;
+  border: none;
+  outline-offset: -2px;
+}
+.reading-rail button::before {
+  content: "";
+  width: 1rem;
+  height: 3px;
+  background: var(--field-line);
+  border-radius: 2px;
+}
+.reading-rail .reading-submark::before { width: .55rem; }
+.reading-rail button[aria-current]::before { width: 1.8rem; background: var(--accent); }
+.reading-rail button:is(:hover,:focus-visible)::before { width: 2.1rem; background: var(--ink); }
+.reading-tip {
+  position: absolute;
+  z-index: 1;
+  inset-inline-start: 3.55rem;
+  width: min(18rem, calc(100% - 4rem));
+  max-height: 100%;
+  overflow: hidden;
+  padding: .85rem 1rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  box-shadow: 0 .4rem 1.4rem var(--shadow);
+  overflow-wrap: anywhere;
+  font-size: .94rem;
+}
+.reading-tip b, .reading-tip p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+}
+.reading-tip p { margin: .3rem 0 0; -webkit-line-clamp: 3; }
+.document-edit-panels:not(.has-proposal) > .document-draft-field,
+.document-edit-panels:not(.has-proposal) > .document-ai-actions {
+  width: min(100%, 50rem);
+  justify-self: center;
+}
+.document-draft-field textarea, .prepared-document textarea {
+  max-inline-size: 100%;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  padding: .9em 1em;
+}
+.document-draft-field textarea { min-block-size: 52vh; }
+@container (max-width: 34rem) {
+  .reading-prose { padding: 1em .65em 2em; }
+  .reading-rail { margin-inline-start: 0; flex-basis: 2.4rem; }
+  .reading-rail button::before { max-width: 100%; }
+  .reading-rail button { min-height: 36px; }
+  .reading-tip { inset-inline-start: 2.4rem; width: calc(100% - 2.8rem); }
+  .reading-bar h2 { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .reading-rail button::before { transition: width var(--motion-feedback) var(--ease-enter); }
+}
+.document-preview { min-width: 0; }
+.document-reader .document-reader-header { padding-bottom: 0; border: none; }
+.reading-dialog .reading-bar h2 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}

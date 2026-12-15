@@ -124,7 +124,11 @@ pub(crate) async fn run(
     let _running = Running { state: &state, id };
     let (rows, error, found) = match collect(app, &claim).await {
         Ok((rows, message)) => {
-            let found = Some(rows.len());
+            let found = Some(
+                rows.iter()
+                    .filter(|row| !claim.known.contains(&row.url))
+                    .count(),
+            );
             (rows, message, found)
         }
         Err(error) => (Vec::new(), Some(error), None),

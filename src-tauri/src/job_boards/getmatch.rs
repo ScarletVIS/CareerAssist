@@ -131,6 +131,11 @@ impl Offer {
                 .collect(),
             description: plain(&description),
             url: card_url(self.id).into(),
+            application_url: None,
+            published_at: self
+                .published_at
+                .as_deref()
+                .and_then(crate::store::publications::date),
             metadata: None,
         })
     }
@@ -294,6 +299,8 @@ mod tests {
           ]
         }"#;
         let page = Page::read(input).ok().unwrap();
-        assert_eq!(page.listings().next().unwrap().title, "Developer");
+        let latest = page.listings().next().unwrap();
+        assert_eq!(latest.title, "Developer");
+        assert_eq!(latest.published_at.as_deref(), Some("2026-12-01"));
     }
 }

@@ -2,12 +2,13 @@ use super::{Result, fit, read_jobs};
 use careerassist::fit::{Language, RemoteScope, WorkLocation, assess};
 use rusqlite::Connection;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Card {
     pub(crate) id: i64,
+    pub(crate) applied: bool,
     title: String,
     company: String,
     skills: Vec<String>,
@@ -133,17 +134,72 @@ fn source_previews(conn: &Connection, id: Option<i64>) -> Result<HashMap<i64, Pr
     Ok(previews)
 }
 
+// Older collections can contain several cards for the same posting. Only
+// equate generic URLs when the saved company and role also match.
+fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
+    let mut query = conn.prepare(
+        "WITH submitted(id) AS (
+            SELECT vacancy_id FROM application WHERE status IN ('applied','interview','offer')
+            UNION SELECT vacancy_id FROM application_event WHERE status IN ('applied','interview','offer')
+            UNION SELECT vacancy_id FROM document_version WHERE sent_at IS NOT NULL
+         )
+         SELECT id, NULL, NULL, NULL, NULL, NULL FROM submitted
+         WHERE id IS NOT NULL AND (?1 IS NULL OR id=?1)
+         UNION ALL
+         SELECT v.id, v.title, v.company, other.title, other.company, k.value
+         FROM submitted JOIN vacancy other ON other.id=submitted.id
+         JOIN vacancy_exchange_key k ON k.vacancy_id=other.id AND k.kind='url'
+         JOIN vacancy_exchange_key duplicate ON duplicate.kind='url' AND duplicate.value=k.value
+            AND duplicate.vacancy_id<>k.vacancy_id
+         JOIN vacancy v ON v.id=duplicate.vacancy_id
+         WHERE (?1 IS NULL OR v.id=?1)",
+    )?;
+    let mut rows = query.query([id])?;
+    let mut ids = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let url = row.get_ref(5)?.as_str_or_null()?;
+        if url.is_none()
+            || crate::catalog_identity::matches(
+                (
+                    row.get_ref(1)?.as_str()?,
+                    row.get_ref(2)?.as_str()?,
+                    "",
+                    url,
+                ),
+                (
+                    row.get_ref(3)?.as_str()?,
+                    row.get_ref(4)?.as_str()?,
+                    "",
+                    url,
+                ),
+            )
+        {
+            ids.insert(row.get(0)?);
+        }
+    }
+    Ok(ids)
+}
+
 pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> {
-    let show_requirements = id.is_some();
     let tx = conn.transaction()?;
-    let profile = fit::assessment_profile(&tx)?;
-    let jobs = read_jobs(&tx, id)?;
-    let mut inputs: HashMap<_, _> = fit::vacancy_inputs(&tx, id)?
+    let cards = list_in_connection(&tx, id)?;
+    tx.commit()?;
+    Ok(cards)
+}
+
+pub(crate) fn list_in_connection(
+    conn: &rusqlite::Transaction<'_>,
+    id: Option<i64>,
+) -> Result<Vec<Card>> {
+    let show_requirements = id.is_some();
+    let profile = fit::assessment_profile(conn)?;
+    let jobs = read_jobs(conn, id)?;
+    let mut inputs: HashMap<_, _> = fit::vacancy_inputs(conn, id)?
         .into_iter()
         .map(|input| (input.id, input))
         .collect();
-    let mut previews = source_previews(&tx, id)?;
-    tx.commit()?;
+    let mut previews = source_previews(conn, id)?;
+    let applied = applied_ids(conn, id)?;
 
     jobs.into_iter()
         .map(|job| {
@@ -164,6 +220,7 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
             let assessment = assess(&profile, &conditions, covered_skills, required_skills);
             Ok(Card {
                 id,
+                applied: applied.contains(&id),
                 title: job.title,
                 company: job.company,
                 skills: job.skills,
@@ -206,6 +263,26 @@ mod tests {
     use crate::store::{self, intake::Draft, workspace};
 
     #[test]
+    fn submitted_badge_covers_duplicate_postings_and_preserves_unrelated_roles() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            "INSERT INTO vacancy(id,title,company) VALUES
+          (1,'Rust','Acme'),(2,'Rust engineer','Acme'),(3,'Design','Acme');
+          INSERT INTO vacancy_exchange_key VALUES
+          ('url','https://hh.ru/vacancy/42',1),('url','https://hh.ru/vacancy/42',2),
+          ('url','https://acme.example/hiring',1),('url','https://acme.example/hiring',3);
+          INSERT INTO application VALUES(1,'planned','');",
+        )
+        .unwrap();
+        assert!(applied_ids(&db, None).unwrap().is_empty());
+        db.execute("UPDATE application SET status='applied'", [])
+            .unwrap();
+        assert_eq!(applied_ids(&db, None).unwrap(), HashSet::from([1, 2]));
+        assert!(list(&mut db, Some(2)).unwrap()[0].applied);
+        assert!(!list(&mut db, Some(3)).unwrap()[0].applied);
+    }
+
+    #[test]
     fn card_uses_the_report_score_and_reopens_with_saved_conditions_and_source() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("careerassist.sqlite3");
@@ -219,6 +296,8 @@ mod tests {
                 skills: vec!["Rust".into(), "SQL".into()],
                 description: format!("Строить\nвитрины. {}", "Описание ".repeat(60)),
                 url: "https://www.example.com/jobs/1".into(),
+                application_url: None,
+                published_at: None,
                 metadata: Some(store::intake::Metadata {
                     location: "Красноярск".into(),
                     work_format: "remote".into(),
@@ -242,6 +321,8 @@ mod tests {
                 skills: vec![],
                 description: String::new(),
                 url: "https://jobs.example/analyst".into(),
+                application_url: None,
+                published_at: None,
                 metadata: None,
             },
         )

@@ -37,8 +37,12 @@ fn round_trip_preserves_ids_links_unused_skills_profile_and_tracker() {
     let report_before = report(&mut source, 7).unwrap();
     let data: Value = serde_json::from_str(&snapshot).unwrap();
     assert_eq!(data["version"], VERSION);
+    let mut expected = example();
+    let added = data["vacancies"][0]["addedAt"].as_i64().unwrap();
+    assert!(added > 0);
+    expected["vacancies"][0]["addedAt"] = json!(added);
     for key in ["skills", "vacancies", "cases", "profile", "applications"] {
-        assert_eq!(data[key], example()[key], "{key}");
+        assert_eq!(data[key], expected[key], "{key}");
     }
     assert_eq!(inspect(&snapshot).unwrap(), counts);
     let mut dest = database();

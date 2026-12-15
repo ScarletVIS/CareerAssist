@@ -138,6 +138,27 @@ test("manual intake rejects a results page and imports a single posting with the
   assert.equal(ui.cards().length, 1);
 });
 
+test("manual Talanto import accepts a job UUID and keeps the canonical link after review", async t => {
+  installDom(t);
+  const url = "https://talanto.work/jobs/12345678-1234-4321-abcd-abcdef123456";
+  const job = {title: "Engineer", company: "Example", description: "Build tools.", skills: ["Rust"], url};
+  const ui = setup(command => command === "job_board_vacancies" ? {rows: [job]} : {id: 10, existing: false},
+    undefined, "manual");
+  assert.ok(ui.field("Source").children.some(option => option.value === "talanto" && option.textContent === "Talanto"));
+  ui.provider("talanto");
+  const link = ui.field("Link to a single vacancy");
+  link.value = "https://talanto.work/jobs/python";
+  await ui.submit();
+  assert.match(ui.status(), /individual vacancy/);
+  assert.deepEqual(ui.calls, []);
+  link.value = url + "?utm_source=test";
+  await ui.submit();
+  assert.deepEqual(ui.calls, [["job_board_vacancies", {provider: "talanto", input: link.value, limit: 1}]]);
+  assert.equal(ui.field("Source link").value, url);
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.at(-1), ["save_intake", {item: job}]);
+});
+
 test("source preview keeps structured fields and can retry a failed AI analysis", async t => {
   installDom(t);
   const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salary: 5000, currency: "USD", period: "month", salaryNet: true};
@@ -690,7 +711,7 @@ test("Telegram source analysis preserves the previous choice and updates it only
   await Promise.resolve();
   const card = id => tree(content).find(el => el.dataset.sourceKey === "telegram-" + id);
   const button = (root, title) => tree(root).find(el => el.tag === "button" && el.textContent === title);
-  const checkbox = () => tree(content).find(el => el.type === "checkbox");
+  const checkbox = () => tree(content).find(el => el.textContent === "Automatically analyze posts with AI").parentElement.children[0];
   const form = () => tree(content).find(el => el.tag === "form");
   const submit = () => form().onsubmit({preventDefault() {}});
 
@@ -806,11 +827,12 @@ test("LinkedIn schedules persist settings and review queued vacancies before sto
   assert.equal(search, undefined);
 });
 
-test("GeekJob and getmatch load direct results for review", async t => {
+test("job catalogs load direct results for review", async t => {
   installDom(t);
   const cases = [
     {provider: "geekjob", label: "GeekJob", input: "", url: "https://geekjob.ru/vacancy/123"},
     {provider: "getmatch", label: "getmatch", input: "https://getmatch.ru/vacancies/42", url: "https://getmatch.ru/vacancies/42"},
+    {provider: "talanto", label: "Talanto", input: "Rust", url: "https://talanto.work/jobs/12345678-1234-4321-abcd-abcdef123456"},
   ];
   for (const {provider, label, input, url} of cases) {
     const job = {title: "Backend engineer", company: "Example", skills: [], description: "Work with Rust", url};

@@ -752,3 +752,42 @@ fn catalog_links_hide_only_matching_queue_entries_and_recheck_in_flight_saves() 
         assert_eq!(get(&db, provider, id).unwrap().pending, 2);
     }
 }
+
+#[test]
+fn talanto_reopens_queue_rejects_other_hosts_and_remembers_reviewed_urls() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("talanto.sqlite");
+    let mut db = store::open(&path).unwrap();
+    let provider = Provider::Talanto;
+    let id = save(&mut db, &settings(provider, "Rust"), 10).unwrap().id;
+    let claim = vacancy_searches::claim(&db, id, 10, false)
+        .unwrap()
+        .unwrap();
+    let row = posting("https://talanto.work/jobs/01234567-89ab-4cde-b012-3456789abcde");
+    let wrong = posting("https://talanto.work.example/jobs/01234567-89ab-4cde-b012-3456789abcde");
+    assert!(vacancy_searches::finish(&mut db, &claim, 20, &[wrong, row.clone()], None).is_err());
+    assert_eq!(get(&db, provider, id).unwrap().pending, 0);
+    vacancy_searches::finish(&mut db, &claim, 20, std::slice::from_ref(&row), None).unwrap();
+    drop(db);
+
+    let mut db = store::open(&path).unwrap();
+    assert!(provider.can_import_without_ai());
+    assert_eq!(queued(&db, true).unwrap(), [(provider, id)]);
+    assert_eq!(
+        pending_board(&db, provider, id, 1).unwrap(),
+        std::slice::from_ref(&row)
+    );
+    assert!(save_board_post(&mut db, provider, id, &row, &row, Review::default()).unwrap());
+    let next = vacancy_searches::claim(&db, id, 2000, false)
+        .unwrap()
+        .unwrap();
+    assert!(next.known.contains(&row.url));
+    vacancy_searches::finish(&mut db, &next, 2001, &[row], None).unwrap();
+    assert_eq!(get(&db, provider, id).unwrap().pending, 0);
+    assert_eq!(
+        db.query_row("SELECT provider FROM vacancy_inbox", [], |r| r
+            .get::<_, Provider>(0))
+            .unwrap(),
+        provider
+    );
+}

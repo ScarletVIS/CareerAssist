@@ -17,6 +17,7 @@ const copy = {
   installUpdateFailed: ["Не удалось установить обновление.", "Could not install the update."],
   desktop: ["Рабочий стол", "Workspace"],
   navigation: ["Разделы", "Sections"],
+  home: ["Главная", "Home"],
   language: ["Язык интерфейса", "Interface language"],
   settings: ["Настройки", "Settings"],
   onboarding: ["Первые шаги", "Getting started"],

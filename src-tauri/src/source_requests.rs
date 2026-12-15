@@ -18,6 +18,7 @@ use tokio::{
 pub(crate) static HH: Source = Source::new("hh.ru", Provider::Hh);
 pub(crate) static GEEKJOB: Source = Source::new("GeekJob", Provider::Geekjob);
 pub(crate) static GETMATCH: Source = Source::new("getmatch", Provider::Getmatch);
+pub(crate) static TALANTO: Source = Source::new("Talanto", Provider::Talanto);
 pub(crate) static GREENHOUSE: Source = Source::new("Greenhouse", Provider::Greenhouse);
 pub(crate) static LEVER: Source = Source::new("Lever", Provider::Lever);
 pub(crate) static ASHBY: Source = Source::new("Ashby", Provider::Ashby);
@@ -38,7 +39,15 @@ pub(crate) struct Permit<'a> {
 }
 
 pub(crate) fn restore(conn: &Connection) -> crate::store::Result<()> {
-    for source in [&HH, &GEEKJOB, &GETMATCH, &GREENHOUSE, &LEVER, &ASHBY] {
+    for source in [
+        &HH,
+        &GEEKJOB,
+        &GETMATCH,
+        &TALANTO,
+        &GREENHOUSE,
+        &LEVER,
+        &ASHBY,
+    ] {
         let until = searches::blocked_until(conn, source.provider)?;
         source.blocked_until.store(until, Ordering::Relaxed);
     }

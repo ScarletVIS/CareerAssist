@@ -97,3 +97,37 @@ test("a late comparison does not replace newer results and failures leave the se
   await first;
   assert.equal(ui.find("CI/CD"), undefined);
 });
+
+test("limits checkboxes to one page, keeps selections and selects the entire filtered result", async t => {
+  const vacancies = Array.from({length: 43}, (_, i) => ({
+    id: i + 1, title: "Developer " + (i + 1), company: i % 2 ? "North" : "South",
+  }));
+  const selection = {ids: []};
+  const ui = fixture(t, {library: {vacancies}, selection, invoke: () => supported});
+  await ui.ready;
+  assert.equal(ui.inputs("checkbox").length, 20);
+  assert.equal(ui.find("Developer 21"), undefined);
+  ui.find("Next").onclick();
+  assert.ok(ui.find("Developer 21"));
+  const first = ui.inputs("checkbox")[0];
+  first.checked = true;
+  await first.onchange();
+  assert.deepEqual(selection.ids, [21]);
+  ui.find("Previous").onclick();
+  assert.equal(ui.inputs("checkbox")[0].checked, false);
+  ui.find("Next").onclick();
+  assert.equal(ui.inputs("checkbox")[0].checked, true);
+  const [search] = ui.inputs("search");
+  search.value = "north";
+  search.oninput();
+  assert.ok(ui.find("Developer 2"));
+  assert.equal(ui.inputs("checkbox").length, 20);
+  await ui.find("Select results").onclick();
+  assert.deepEqual(selection.ids, [21, ...vacancies.filter(job => job.company === "North").map(job => job.id)]);
+  ui.find("Next").onclick();
+  assert.equal(ui.inputs("checkbox").length, 1);
+  assert.equal(ui.inputs("checkbox")[0].checked, true);
+  await ui.find("Clear selection").onclick();
+  ui.find("Previous").onclick();
+  assert.ok(ui.inputs("checkbox").every(item => !item.checked));
+});

@@ -91,3 +91,13 @@
   .vacancy-filters label:first-child { grid-column: 1 / -1; }
   .vacancy-reset { justify-self: start; }
 }
+
+.vacancy-archive {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  color: var(--sub);
+  font-size: .8rem;
+}
+.vacancy-archive select { width: auto; min-height: 2rem; }
+.vacancy-archive-note { margin: 0 0 1rem; font-size: .875rem; color: var(--sub); }

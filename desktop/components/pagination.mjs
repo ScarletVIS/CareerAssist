@@ -15,7 +15,7 @@ export function createPagination({lang, label, onPageChange}) {
   function changePage(nextPage) {
     if (!Number.isInteger(nextPage) || nextPage === page || nextPage < 1 || nextPage > pageCount) return;
     page = nextPage;
-    onPageChange();
+    return onPageChange((page - 1) * pageSize);
   }
 
   function pageButton(label, targetPage) {

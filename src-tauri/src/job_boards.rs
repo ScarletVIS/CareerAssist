@@ -1,9 +1,10 @@
 mod geekjob;
 mod getmatch;
+mod talanto;
 
 use crate::{
     boards::{Listing, job_postings, response_bytes},
-    source_requests::{GEEKJOB, GETMATCH},
+    source_requests::{GEEKJOB, GETMATCH, TALANTO},
 };
 use reqwest::{Client, StatusCode, Url, redirect, retry};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,7 @@ const MAX_PAGES: usize = 10;
 pub(crate) enum Provider {
     Geekjob,
     Getmatch,
+    Talanto,
 }
 
 impl Provider {
@@ -30,6 +32,7 @@ impl Provider {
         match self {
             Self::Geekjob => "geekjob.ru",
             Self::Getmatch => "getmatch.ru",
+            Self::Talanto => "talanto.work",
         }
     }
 
@@ -37,6 +40,7 @@ impl Provider {
         match self {
             Self::Geekjob => "GeekJob",
             Self::Getmatch => "getmatch",
+            Self::Talanto => "Talanto",
         }
     }
 
@@ -85,7 +89,7 @@ fn target(provider: Provider, input: &str, limit: u32) -> Result<Target, String>
         if !input.is_empty() {
             match provider {
                 Provider::Geekjob => catalog.params.push(("qs".into(), input.into())),
-                Provider::Getmatch => catalog.keywords = input.into(),
+                Provider::Getmatch | Provider::Talanto => catalog.keywords = input.into(),
             }
         }
         return Ok(Target::Catalog(catalog));
@@ -102,6 +106,7 @@ fn target(provider: Provider, input: &str, limit: u32) -> Result<Target, String>
     match provider {
         Provider::Geekjob => geekjob::target(&url),
         Provider::Getmatch => getmatch::target(&url),
+        Provider::Talanto => talanto::target(&url),
     }
 }
 
@@ -166,6 +171,7 @@ impl<'a> Source<'a> {
         let rate = match self.provider {
             Provider::Geekjob => &GEEKJOB,
             Provider::Getmatch => &GETMATCH,
+            Provider::Talanto => &TALANTO,
         };
         let permit = rate.acquire().await.map_err(FetchError::Failed)?;
         let response = self
@@ -193,6 +199,9 @@ impl<'a> Source<'a> {
 
     async fn card(&self, url: &Url) -> Result<Listing, FetchError> {
         let bytes = self.get(url).await?;
+        if self.provider == Provider::Talanto {
+            return talanto::read_card(url, &bytes);
+        }
         read_card(url, &bytes)
     }
 }
@@ -261,6 +270,7 @@ async fn search(
     match provider {
         Provider::Geekjob => geekjob::search(&source, catalog, limit as usize, known).await,
         Provider::Getmatch => getmatch::search(&source, catalog, limit as usize).await,
+        Provider::Talanto => talanto::search(&source, catalog, limit as usize, known).await,
     }
 }
 
@@ -270,7 +280,7 @@ mod tests {
 
     #[test]
     fn recurring_searches_accept_keywords_or_catalogs_and_bound_input() {
-        for provider in [Provider::Geekjob, Provider::Getmatch] {
+        for provider in [Provider::Geekjob, Provider::Getmatch, Provider::Talanto] {
             assert!(validate_search(provider, "", 20).is_ok());
             assert!(validate_search(provider, "Rust developer", 20).is_ok());
             assert!(validate_search(provider, "Rust", 101).is_err());

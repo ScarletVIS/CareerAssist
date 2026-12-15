@@ -115,31 +115,116 @@ function button(label, run, className) {
   return node;
 }
 
+function loadSources(invoke) {
+  return invoke("scheduled_sources").then(rows => ({rows}), error => ({error}));
+}
+
+function renderOverview(context, {applications, schedules}, tr) {
+  const {library, openSection, lang} = context;
+  const number = new Intl.NumberFormat(lang);
+  const link = (label, target) => button(label, () => openSection(target), "application-summary-link");
+  const overview = element("div", null, "application-summary-columns home-overview");
+  const collection = element("section", null, "card application-summary-card");
+  collection.append(element("h2", tr("Коллекция", "Collection")));
+  const totals = element("dl", null, "home-totals");
+  for (const [label, count, target] of [
+    [tr("Вакансии", "Vacancies"), library.vacancyCount, "vacancies"],
+    [tr("Кейсы", "Cases"), library.cases.length, "experience"],
+    [tr("Навыки в базе", "Skills in the library"), library.skills.length],
+  ]) {
+    const item = element("div");
+    const term = element("dt");
+    if (target) term.append(link(label, target));
+    else term.textContent = label;
+    item.append(term, element("dd", number.format(count)));
+    totals.append(item);
+  }
+  const sources = element("div", null, "home-sources");
+  const links = element("div", null, "home-heading");
+  links.append(link(tr("Поиск по расписанию", "Scheduled search"), "scheduled-search"),
+    link(tr("Новые вакансии", "New vacancies"), "vacancy-inbox"));
+  sources.append(links);
+  const sourceStatus = element("div");
+  sources.append(sourceStatus);
+  let request = 0;
+  async function refreshSources() {
+    const serial = ++request;
+    const next = await loadSources(context.invoke);
+    if (context.isCurrent() && serial === request) showSources(next);
+  }
+  function showSources(result) {
+    if ("error" in result) {
+      const error = element("p", String(result.error), "workspace-error");
+      error.setAttribute("role", "alert");
+      sourceStatus.replaceChildren(error, button(tr("Повторить загрузку", "Retry loading sources"), refreshSources));
+      return;
+    }
+    const active = number.format(result.rows.filter(item => item.mode === "active").length);
+    const total = number.format(result.rows.length);
+    const pending = number.format(result.rows.reduce((sum, item) => sum + item.pending, 0));
+    const text = result.rows.length
+      ? tr(`Активных источников — ${active} из ${total} · В очереди — ${pending}`,
+        `Active sources — ${active} of ${total} · Queued — ${pending}`)
+      : tr("Источники ещё не настроены.", "No sources configured yet.");
+    sourceStatus.replaceChildren(element("p", text, "application-summary-note"));
+  }
+  showSources(schedules);
+  context.onSourcesReady?.(refreshSources);
+  collection.append(totals, sources);
+
+  const tracker = element("section", null, "card application-summary-card");
+  const heading = element("div", null, "home-heading");
+  heading.append(element("h2", tr("Отклики", "Applications") + " · " + number.format(applications.length)),
+    link(tr("К откликам", "View applications"), "applications"));
+  tracker.append(heading);
+  const breakdown = element("dl", null, "home-breakdown");
+  for (const [status, label] of [
+    ["planned", tr("Запланированы", "Planned")], ["applied", tr("Отправлены", "Applied")],
+    ["interview", tr("Собеседование", "Interview")], ["offer", tr("Оффер", "Offer")],
+    ["closed", tr("Закрыты", "Closed")],
+  ]) {
+    const count = applications.filter(item => item.status === status).length;
+    const row = element("div");
+    const value = element("dd");
+    const bar = element("progress");
+    bar.max = applications.length || 1;
+    bar.value = count;
+    bar.setAttribute("aria-hidden", "true");
+    value.append(bar, element("span", number.format(count)));
+    row.append(element("dt", label), value);
+    breakdown.append(row);
+  }
+  tracker.append(breakdown);
+  overview.append(collection, tracker);
+  return overview;
+}
+
 export async function renderApplicationSummary(context) {
-  const {content, toolbar, lang, invoke, isCurrent, back, backLabel, openApplication} = context;
+  const {content, toolbar, lang, invoke, isCurrent, openApplication} = context;
   const tr = (ru, en) => lang === "en" ? en : ru;
-  const title = element("h1", tr("Недельная сводка", "Weekly summary"));
+  const title = element("h1", tr("Главная", "Home"));
   toolbar.replaceChildren(title);
-  if (back) toolbar.append(button(backLabel ?? tr("К откликам", "Back to applications"), back, "section-back"));
   const status = element("p", tr("Загружаем сводку…", "Loading summary…"));
   status.setAttribute("role", "status");
-  content.replaceChildren(status);
+  if (!context.background) content.replaceChildren(status);
   let snapshot;
   try {
     snapshot = await Promise.all([
       invoke("list_applications"), invoke("tracker_details"), invoke("sent_versions"),
-      invoke("application_replies"), invoke("vacancy_cards"),
+      invoke("application_replies"), invoke("application_vacancies"),
+      loadSources(invoke),
     ]);
   } catch (error) {
     if (!isCurrent()) return;
     status.className = "workspace-error";
     status.setAttribute("role", "alert");
     status.textContent = String(error);
-    content.append(button(tr("Повторить загрузку", "Retry loading summary"), () => renderApplicationSummary(context)));
+    content.replaceChildren(status);
+    content.append(button(tr("Повторить загрузку", "Retry loading summary"), () => renderApplicationSummary({...context, background: false})));
     return;
   }
   if (!isCurrent()) return;
-  const [applications, tracker, sentVersions, replies, vacancies] = snapshot;
+  const [applications, tracker, sentVersions, replies, vacancies, schedules] = snapshot;
   const now = new Date();
   const summary = buildApplicationSummary({applications, tracker, sentVersions, replies, vacancies}, {now, lang});
   const calendar = new Intl.DateTimeFormat(lang, {day: "numeric", month: "long", year: "numeric", timeZone: "UTC"});
@@ -182,7 +267,7 @@ export async function renderApplicationSummary(context) {
 
   function block(heading, rows, empty, meta, hint) {
     const card = element("section", null, "card application-summary-card");
-    card.append(element("h2", heading));
+    card.append(element("h3", heading));
     if (hint) card.append(element("p", hint, "application-summary-note"));
     if (!rows.length) {
       card.append(element("p", empty, "application-summary-note"));
@@ -202,7 +287,7 @@ export async function renderApplicationSummary(context) {
 
   function sourceBlock() {
     const card = element("section", null, "card application-summary-card");
-    card.append(element("h2", tr("По источникам", "By source")));
+    card.append(element("h3", tr("По источникам", "By source")));
     card.append(element("p", tr("Отклики, впервые отправленные за этот период, и их ответы к сегодняшнему дню.",
       "First-time applications sent in this period and responses recorded to date."), "application-summary-note"));
     if (!summary.sources.length) {
@@ -243,6 +328,9 @@ export async function renderApplicationSummary(context) {
         "The last send was at least seven calendar days ago. There is no recorded reply or next due date.")),
   );
   const view = element("div", null, "application-summary");
-  view.append(horizon, stats, activity);
+  const overview = renderOverview(context, {applications, schedules}, tr);
+  const week = element("div", null, "home-heading home-week");
+  week.append(element("h2", tr("Недельная сводка", "Weekly summary")), horizon);
+  view.append(overview, week, stats, activity);
   content.replaceChildren(view);
 }

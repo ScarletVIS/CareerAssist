@@ -211,6 +211,7 @@ button.vacancy-skill-chip[data-matched]:hover,
 .vacancy-source-mark[data-source-icon="hh"] { background: var(--vacancy-hh-fill); color: var(--vacancy-hh-ink); }
 .vacancy-source-mark[data-source-icon="getmatch"],
 .vacancy-source-mark[data-source-icon="geekjob"],
+.vacancy-source-mark[data-source-icon="talanto"],
 .vacancy-source-mark[data-source-icon="catalog"] { background: var(--vacancy-code-fill); color: var(--vacancy-code-ink); }
 
 .vacancy-preview-score {

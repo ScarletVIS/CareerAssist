@@ -204,3 +204,60 @@ fn migration_keeps_v22_workspace_and_starts_disabled() {
     assert!(!load(&migrated).unwrap().enabled);
     assert_eq!(store::report(&mut migrated, 1).unwrap(), before);
 }
+
+#[test]
+fn v27_preserves_selected_search_without_replaying_preexisting_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v26.db");
+    let mut db = store::open_v20_fixture(&path);
+    for ddl in [
+        include_str!("../../schema-v21.sql"),
+        include_str!("../../schema-v22.sql"),
+        include_str!("../../schema-v23.sql"),
+        include_str!("../../schema-v24.sql"),
+        include_str!("../../schema-v25.sql"),
+        include_str!("../../schema-v26.sql"),
+    ] {
+        db.execute_batch(ddl).unwrap();
+    }
+    let rule = setup(&db);
+    post(&db, 10);
+    save(&mut db, &rule).unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy(id,title,company) VALUES(1,'Role','Company');
+         INSERT INTO story(id,title,action,result) VALUES(2,'Evidence','Built','Ready');
+         INSERT INTO vacancy_search(provider,input,interval_minutes,result_limit,enabled,next_at,filter)
+         VALUES('lever','acme',30,20,1,0,'Backend');"
+    ).unwrap();
+    let before = store::report(&mut db, 1).unwrap();
+    // Force a failure after replacing the search and restoring its queue.
+    db.execute_batch("CREATE TABLE vacancy_inbox_v26(id INTEGER)")
+        .unwrap();
+    drop(db);
+    assert!(store::open(&path).is_err());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        26
+    );
+    db.execute_batch("DROP TABLE vacancy_inbox_v26").unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = store::open(&path).unwrap();
+        assert_eq!(store::report(&mut db, 1).unwrap(), before);
+        assert_eq!(load(&db).unwrap().search_id, 1);
+        assert!(next(&mut db).unwrap().is_none());
+        assert_eq!(store::vacancy_searches::inbox(&db, 1).unwrap().len(), 1);
+        assert_eq!(
+            store::scheduled_sources::get(&db, store::scheduled_sources::Provider::Lever, 2)
+                .unwrap()
+                .filter,
+            "Backend"
+        );
+    }
+    let mut db = store::open(&path).unwrap();
+    post(&db, 11);
+    assert!(next(&mut db).unwrap().is_some());
+}

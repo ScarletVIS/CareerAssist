@@ -11,11 +11,12 @@ const sources = [
   {key:"linkedin", label:"LinkedIn", icon:"linkedin", domains:["linkedin.com"]},
   {key:"geekjob", label:"GeekJob", icon:"geekjob", domains:["geekjob.ru"]},
   {key:"getmatch", label:"getmatch", icon:"getmatch", domains:["getmatch.ru"]},
+  {key:"talanto", label:"Talanto", icon:"talanto", domains:["talanto.work"]},
   {key:"greenhouse", label:"Greenhouse", icon:"web", domains:["boards.greenhouse.io", "job-boards.greenhouse.io"]},
   {key:"lever", label:"Lever", icon:"web", domains:["jobs.lever.co", "jobs.eu.lever.co"]},
   {key:"ashby", label:"Ashby", icon:"web", domains:["jobs.ashbyhq.com"]},
 ];
-const sourceMarks = {hh:"hh", linkedin:"in", geekjob:"GJ", getmatch:"‹/›", catalog:"JA", manual:"✎", intake:"▤", web:"↗"};
+const sourceMarks = {hh:"hh", linkedin:"in", geekjob:"GJ", getmatch:"‹/›", talanto:"T", catalog:"JA", manual:"✎", intake:"▤", web:"↗"};
 
 function node(tag, content, className) {
   const element = document.createElement(tag);

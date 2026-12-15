@@ -105,8 +105,9 @@ fn identifies_posting(url: &Url) -> bool {
         && !url.cannot_be_a_base()
         && url.port().is_none()
     {
-        match url.host_str() {
-            Some("jobs.lever.co" | "jobs.eu.lever.co" | "jobs.ashbyhq.com") => {
+        match (url.host_str(), team) {
+            (Some("jobs.lever.co" | "jobs.eu.lever.co" | "jobs.ashbyhq.com"), _)
+            | (Some("talanto.work"), "jobs") => {
                 return id.len() == 36
                     && id.bytes().enumerate().all(|(index, c)| {
                         if matches!(index, 8 | 13 | 18 | 23) {
@@ -116,8 +117,13 @@ fn identifies_posting(url: &Url) -> bool {
                         }
                     });
             }
-            Some(
-                "job-boards.greenhouse.io" | "boards.greenhouse.io" | "job-boards.eu.greenhouse.io",
+            (
+                Some(
+                    "job-boards.greenhouse.io"
+                    | "boards.greenhouse.io"
+                    | "job-boards.eu.greenhouse.io",
+                ),
+                _,
             ) => {
                 return id
                     .strip_prefix("jobs/")
@@ -203,6 +209,10 @@ mod tests {
             "https://jobs.ashbyhq.com/team/11111111-aaaa-ffff-8888-999999999999"
         ));
         assert!(stable_id("https://job-boards.greenhouse.io/team/jobs/1234"));
+        assert!(!stable_id("https://talanto.work/jobs/engineering"));
+        assert!(!stable_id(
+            "https://talanto.work/companies/11111111-aaaa-ffff-8888-999999999999"
+        ));
         assert!(!stable_id("https://jobs.lever.co/team/engineering"));
         assert!(!stable_id("https://example.com/team/jobs/1234"));
     }

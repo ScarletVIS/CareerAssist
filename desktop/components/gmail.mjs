@@ -13,48 +13,76 @@ export function gmailSync(invoke, onReplies) {
   };
 }
 
-export async function renderGmail({content, toolbar, invoke, lang, isCurrent, sync, openTracker}) {
-  const tr = (ru, en) => lang === "en" ? en : ru;
-  toolbar.append(element("h1", tr("Ответы из Gmail", "Replies from Gmail")));
+export function renderGmail(context) {
+  const {content, toolbar, lang} = context;
+  toolbar.append(element("h1", lang === "en" ? "Replies from Gmail" : "Ответы из Gmail"));
   const page = element("section", null, "card workspace-form");
-  const account = element("h2");
+  content.append(page);
+  return renderMailbox(page, context, false);
+}
+
+export function renderGmailSettings(context) {
+  return renderMailbox(context.content, context, true);
+}
+
+async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, openSettings, openReplies}, manage) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const account = element(manage ? "strong" : "h2", null, "gmail-account");
   const explanation = element("p", tr(
     "Каждые 10 минут CareerAssist проверяет входящие письма и отмечает ответ в трекере, если компания и должность однозначно совпали с откликом.",
     "Every 10 minutes, CareerAssist checks incoming mail and marks a reply in the tracker when the employer and role identify a single application."));
-  const setup = element("p");
-  setup.id = "gmail-sign-in-help";
   const status = element("p");
   status.setAttribute("role", "status");
   const error = element("p", null, "workspace-error");
   error.setAttribute("role", "alert");
   const actions = element("div", null, "actions");
-  const signIn = tr("Войти через Google", "Sign in with Google");
-  const connect = button(signIn, () => run("gmail_connect"));
-  connect.setAttribute("aria-describedby", setup.id);
-  const check = button(tr("Проверить сейчас", "Check now"), () => run("gmail_sync"));
-  const disconnect = button(tr("Отключить Gmail", "Disconnect Gmail"), () => run("gmail_disconnect"));
-  const tracker = button(tr("Открыть трекер", "Open tracker"), openTracker);
-  actions.append(connect, check, tracker, disconnect);
-  page.append(account, explanation, setup, actions, status, error);
-  let signInAvailable = false;
+  page.append(account, explanation);
   let busy = false;
-  function updateControls() {
-    connect.disabled = busy || !signInAvailable;
-    check.disabled = disconnect.disabled = busy;
-  }
-  function show(state) {
-    signInAvailable = state.signInAvailable;
-    account.textContent = state.connected ? state.email : tr("Почта не подключена", "Mailbox disconnected");
-    setup.hidden = state.connected && signInAvailable;
-    setup.textContent = signInAvailable ? tr(
-      "В браузере выберите аккаунт Google и разрешите CareerAssist читать почту. Для поиска ответов используются только заголовки, метки и даты писем.",
-      "Choose a Google account in your browser and allow CareerAssist to read your mail. Only message headers, labels and dates are used to find replies.")
-      : tr("Вход через Google недоступен в этой сборке CareerAssist.", "Google sign-in is unavailable in this build of CareerAssist.");
-    connect.textContent = state.connected ? tr("Подключить заново", "Reconnect") : signIn;
-    disconnect.hidden = check.hidden = tracker.hidden = !state.connected;
+  let state;
+  let updateControls;
+  if (manage) {
+    const setup = element("p");
+    setup.id = "gmail-sign-in-help";
+    page.append(setup);
+    const signIn = tr("Войти через Google", "Sign in with Google");
+    const connect = button(signIn, () => run("gmail_connect"));
+    connect.setAttribute("aria-describedby", setup.id);
+    const disconnect = button(tr("Отключить Gmail", "Disconnect Gmail"), () => run("gmail_disconnect"));
+    const replies = button(tr("Открыть ответы", "Open replies"), openReplies);
+    actions.append(connect, disconnect, replies);
+    updateControls = () => {
+      setup.hidden = state.connected && state.signInAvailable;
+      setup.textContent = state.signInAvailable ? tr(
+        "В браузере выберите аккаунт Google и разрешите CareerAssist читать почту. Для поиска ответов используются только заголовки, метки и даты писем.",
+        "Choose a Google account in your browser and allow CareerAssist to read your mail. Only message headers, labels and dates are used to find replies.")
+        : tr("Вход через Google недоступен в этой сборке CareerAssist.", "Google sign-in is unavailable in this build of CareerAssist.");
+      connect.textContent = state.connected ? tr("Подключить заново", "Reconnect") : signIn;
+      connect.className = state.connected ? "" : "gmail-google-sign-in";
+      connect.disabled = busy || !state.signInAvailable;
+      disconnect.disabled = replies.disabled = busy;
+      disconnect.hidden = replies.hidden = !state.connected;
+    };
+  } else {
+    const check = button(tr("Проверить сейчас", "Check now"), () => run("gmail_sync"));
     check.className = "primary";
-    connect.className = state.connected ? "" : "gmail-google-sign-in";
+    const tracker = button(tr("Открыть трекер", "Open tracker"), openTracker);
+    const settings = button(tr("Настройки Gmail", "Gmail settings"), openSettings);
+    actions.append(check, tracker, settings);
+    updateControls = () => {
+      check.hidden = tracker.hidden = !state.connected;
+      check.disabled = busy;
+      settings.className = state.connected ? "" : "primary";
+      settings.textContent = state.connected ? tr("Настройки Gmail", "Gmail settings")
+        : tr("Подключить Gmail в настройках", "Connect Gmail in Settings");
+    };
+  }
+  page.append(actions, status, error);
+  actions.hidden = true;
+  function show(next) {
+    state = next;
+    account.textContent = state.connected ? state.email : tr("Почта не подключена", "Mailbox disconnected");
     updateControls();
+    actions.hidden = false;
     status.textContent = "";
     if (state.hasMore) {
       status.textContent = tr(`Проверена часть почты. Новых ответов — ${state.matched}. Продолжим при следующей проверке.`,
@@ -66,22 +94,22 @@ export async function renderGmail({content, toolbar, invoke, lang, isCurrent, sy
     }
   }
   async function run(command) {
-    if (busy || (command === "gmail_connect" && !signInAvailable)) return;
+    if (busy || !state || (command === "gmail_connect" && !state.signInAvailable)) return;
     busy = true;
     updateControls();
     error.textContent = "";
     status.textContent = command === "gmail_connect" ? tr("Завершите вход в браузере…", "Finish signing in through your browser…")
       : tr("Обновляем…", "Updating…");
     try {
-      let state = command === "gmail_sync" ? await sync() : await invoke(command);
-      if (command === "gmail_connect" && state.connected) {
+      let result = command === "gmail_sync" ? await sync() : await invoke(command);
+      if (command === "gmail_connect" && result.connected) {
         if (isCurrent()) {
-          show(state);
+          show(result);
           status.textContent = tr("Проверяем входящие…", "Checking incoming mail…");
         }
-        state = await sync();
+        result = await sync();
       }
-      if (isCurrent()) show(state);
+      if (isCurrent()) show(result);
     } catch (cause) {
       if (!isCurrent()) return;
       status.textContent = "";
@@ -91,10 +119,14 @@ export async function renderGmail({content, toolbar, invoke, lang, isCurrent, sy
       updateControls();
     }
   }
-  const state = await invoke("gmail_state");
-  if (!isCurrent()) return;
-  show(state);
-  content.append(page);
+  try {
+    const initial = await invoke("gmail_state");
+    if (!isCurrent()) return;
+    show(initial);
+  } catch (cause) {
+    if (!isCurrent()) return;
+    error.textContent = providerError(cause, lang);
+  }
   return (result, cause) => {
     if (busy || !isCurrent()) return;
     if (result) show(result);

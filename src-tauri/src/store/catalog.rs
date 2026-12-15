@@ -17,6 +17,7 @@ pub(super) const NOT_IMPORTED: &str = "NOT EXISTS(
 ) AND NOT (
     (p.url GLOB 'https://www.linkedin.com/jobs/view/[0-9]*'
      OR p.url GLOB 'https://hh.ru/vacancy/[0-9]*'
+     OR p.url GLOB 'https://talanto.work/jobs/????????-????-????-????-????????????'
      OR p.url GLOB 'https://t.me/*/[0-9]*'
      OR p.url GLOB 'https://jobs.lever.co/*/????????-????-????-????-????????????'
      OR p.url GLOB 'https://jobs.eu.lever.co/*/????????-????-????-????-????????????'
@@ -396,6 +397,37 @@ pub(super) fn restore(tx: &Transaction<'_>, sources: &[Source], pending: &[Pendi
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn renamed_talanto_post_keeps_its_catalog_id_and_stays_out_of_the_queue() {
+    use super::scheduled_sources::{Provider, board_post_pending};
+    let mut db = super::open(std::path::Path::new(":memory:")).unwrap();
+    let url = "https://talanto.work/jobs/11111111-aaaa-ffff-8888-999999999999";
+    let site = "https://jobs.example";
+    let job = Job {
+        id: None,
+        title: "Engineer".into(),
+        company: "Example".into(),
+        skills: vec!["Rust".into()],
+    };
+    db.execute_batch(
+        "INSERT INTO vacancy_search(id,provider,input,interval_minutes,result_limit,enabled,next_at)
+         VALUES(1,'talanto','Rust',60,10,1,0);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(1,?1,'{}')",
+        [url],
+    )
+    .unwrap();
+    assert!(board_post_pending(&db, Provider::Talanto, 1, url).unwrap());
+    let saved = import(&mut db, site, 1, job, "Original", Some(url)).unwrap();
+    assert_eq!(
+        existing_id(&db, site, 2, "Developer", "New name", "Updated", Some(url)).unwrap(),
+        Some(saved.id)
+    );
+    assert!(!board_post_pending(&db, Provider::Talanto, 1, url).unwrap());
 }
 
 #[cfg(test)]

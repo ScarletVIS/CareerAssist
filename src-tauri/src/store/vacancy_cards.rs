@@ -1,3 +1,8 @@
+mod paging;
+pub(crate) use paging::{
+    ApplicationJob, Page, PageRequest, application_jobs, fill_ratings, install_invalidation, page,
+};
+
 use super::{Result, fit, read_jobs};
 use careerassist::fit::{Language, RemoteScope, WorkLocation, assess};
 use rusqlite::Connection;
@@ -77,28 +82,19 @@ fn excerpt(description: &str) -> String {
     short
 }
 
+fn source_domain(url: Option<String>) -> String {
+    url.as_deref()
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.trim_start_matches("www.").to_owned())
+        })
+        .unwrap_or_default()
+}
+
 fn source_previews(conn: &Connection, id: Option<i64>) -> Result<HashMap<i64, Preview>> {
-    let mut stmt = conn.prepare(
-        "WITH origins AS (
-             SELECT v.id, COALESCE(i.reviewed_description, i.description) AS intake_description,
-                    COALESCE(i.reviewed_url, i.url) AS intake_url,
-                    c.description AS catalog_description, c.url AS catalog_url, c.site,
-                    i.vacancy_id IS NOT NULL AND
-                    (trim(COALESCE(i.reviewed_description, i.description)) <> '' OR c.vacancy_id IS NULL OR
-                     (COALESCE(i.reviewed_url, i.url) <> '' AND trim(c.description) = '')) AS use_intake
-             FROM vacancy v
-             LEFT JOIN vacancy_intake i ON i.vacancy_id = v.id
-             LEFT JOIN catalog_vacancy c ON c.rowid = (
-                 SELECT rowid FROM catalog_vacancy WHERE vacancy_id = v.id
-                 ORDER BY trim(description) = '', site LIMIT 1
-             )
-             WHERE v.id BETWEEN ?2 AND ?3 AND (i.vacancy_id IS NOT NULL OR c.vacancy_id IS NOT NULL)
-         )
-         SELECT id,
-                substr(CASE WHEN use_intake THEN intake_description ELSE catalog_description END, 1, ?1),
-                CASE WHEN use_intake THEN intake_url ELSE COALESCE(catalog_url, site) END,
-                use_intake
-         FROM origins",
+    let mut stmt = conn.prepare_cached(
+        "SELECT id,substr(description,1,?1),url,kind='intake' FROM vacancy_origin WHERE id BETWEEN ?2 AND ?3 AND kind<>'manual'",
     )?;
     let mut rows = stmt.query([
         (DESCRIPTION_LENGTH + 1) as i64,
@@ -114,14 +110,7 @@ fn source_previews(conn: &Connection, id: Option<i64>) -> Result<HashMap<i64, Pr
         } else {
             SourceKind::Catalog
         };
-        let domain = url
-            .as_deref()
-            .and_then(|url| reqwest::Url::parse(url).ok())
-            .and_then(|url| {
-                url.host_str()
-                    .map(|host| host.trim_start_matches("www.").to_owned())
-            })
-            .unwrap_or_default();
+        let domain = source_domain(url);
         previews.insert(
             row.get(0)?,
             Preview {
@@ -136,7 +125,7 @@ fn source_previews(conn: &Connection, id: Option<i64>) -> Result<HashMap<i64, Pr
 
 // Older collections can contain several cards for the same posting. Only
 // equate generic URLs when the saved company and role also match.
-fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
+pub(crate) fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
     let mut query = conn.prepare(
         "WITH submitted(id) AS (
             SELECT vacancy_id FROM application WHERE status IN ('applied','interview','offer')
@@ -181,25 +170,49 @@ fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
 }
 
 pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> {
-    let tx = conn.transaction()?;
-    let cards = list_in_connection(&tx, id)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let cards = cards(&tx, id, None)?;
     tx.commit()?;
     Ok(cards)
 }
 
-pub(crate) fn list_in_connection(
+pub(crate) fn page_cards(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<Vec<Card>> {
+    page_cards_with_status(tx, ids, &applied_ids(tx, None)?)
+}
+
+pub(super) fn page_cards_with_status(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[i64],
+    applied: &HashSet<i64>,
+) -> Result<Vec<Card>> {
+    let profile = fit::assessment_profile(tx)?;
+    let mut result = Vec::with_capacity(ids.len());
+    for &id in ids {
+        result.extend(cards(tx, Some(id), Some((&profile, applied)))?);
+    }
+    Ok(result)
+}
+
+fn cards(
     conn: &rusqlite::Transaction<'_>,
     id: Option<i64>,
+    page_context: Option<(&fit::Conditions, &HashSet<i64>)>,
 ) -> Result<Vec<Card>> {
-    let show_requirements = id.is_some();
-    let profile = fit::assessment_profile(conn)?;
+    let show_requirements = id.is_some() && page_context.is_none();
+    let owned;
+    let (profile, applied) = match page_context {
+        Some(context) => context,
+        None => {
+            owned = (fit::assessment_profile(conn)?, applied_ids(conn, id)?);
+            (&owned.0, &owned.1)
+        }
+    };
     let jobs = read_jobs(conn, id)?;
     let mut inputs: HashMap<_, _> = fit::vacancy_inputs(conn, id)?
         .into_iter()
         .map(|input| (input.id, input))
         .collect();
     let mut previews = source_previews(conn, id)?;
-    let applied = applied_ids(conn, id)?;
 
     jobs.into_iter()
         .map(|job| {
@@ -217,7 +230,14 @@ pub(crate) fn list_in_connection(
                 required_skills,
                 ..
             } = input;
-            let assessment = assess(&profile, &conditions, covered_skills, required_skills);
+            let (score, work_location) = paging::rating(
+                conn,
+                id,
+                profile,
+                &conditions,
+                covered_skills,
+                required_skills,
+            )?;
             Ok(Card {
                 id,
                 applied: applied.contains(&id),
@@ -226,7 +246,7 @@ pub(crate) fn list_in_connection(
                 skills: job.skills,
                 location: conditions.location,
                 work_format: conditions.work_format,
-                work_location: assessment.work_location,
+                work_location,
                 remote_scope: conditions.remote_scope,
                 employment_type,
                 salary_min: conditions.salary_min,
@@ -240,10 +260,14 @@ pub(crate) fn list_in_connection(
                 } else {
                     excerpt(&custom_description)
                 },
-                custom_description,
+                custom_description: if page_context.is_none() {
+                    custom_description
+                } else {
+                    String::new()
+                },
                 source: preview.domain,
                 source_kind: preview.kind,
-                score: assessment.overall,
+                score,
                 matched_skills,
                 covered_skills,
                 required_skills,

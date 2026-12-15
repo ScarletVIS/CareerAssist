@@ -1,4 +1,5 @@
 import {localizeError} from "../i18n.mjs";
+import {createPagination} from "./pagination.mjs";
 
 function node(tag, value, className) {
   const element = document.createElement(tag);
@@ -55,9 +56,13 @@ export async function renderExperienceGaps({content, toolbar, lang, invoke, isCu
   const search = node("input");
   search.type = "search";
   search.placeholder = tr("Должность или компания", "Title or company");
-  search.oninput = renderChoices;
+  search.oninput = filterChoices;
   searchLabel.append(search);
   const choiceList = node("ul", null, "experience-gaps-choices");
+  const pagination = createPagination({
+    lang, label: tr("Страницы вакансий для сравнения", "Vacancies to compare pages"),
+    onPageChange: renderChoices,
+  });
   const controls = node("div", null, "actions");
   const chooseVisible = button(tr("Выбрать найденные", "Select results"), updateVisible);
   const clear = button(tr("Снять выбор", "Clear selection"), () => {
@@ -66,7 +71,7 @@ export async function renderExperienceGaps({content, toolbar, lang, invoke, isCu
   });
   controls.append(chooseVisible, clear);
   const selectionCount = node("small", null, "experience-gaps-count");
-  filters.append(selectionHeading, searchLabel, choiceList, controls, selectionCount);
+  filters.append(selectionHeading, searchLabel, choiceList, pagination.element, controls, selectionCount);
 
   const results = node("section", null, "experience-gaps-results");
   const resultHeading = node("h2", tr("Требования и примеры", "Requirements and evidence"));
@@ -84,14 +89,25 @@ export async function renderExperienceGaps({content, toolbar, lang, invoke, isCu
   content.replaceChildren(page);
 
   let request = 0;
-  let visible = [];
+  let visible = vacancies;
+  let searchKeys;
   let controlsById = new Map();
 
-  function renderChoices() {
+  function filterChoices() {
     const query = searchKey(search.value ?? "").trim();
-    visible = vacancies.filter(item => searchKey([item.title, item.company].filter(Boolean).join(" ")).includes(query));
+    if (query) {
+      searchKeys ??= vacancies.map(item => searchKey([item.title, item.company].filter(Boolean).join(" ")));
+      visible = vacancies.filter((_, i) => searchKeys[i].includes(query));
+    } else visible = vacancies;
+    pagination.reset();
+    renderChoices();
+  }
+
+  function renderChoices() {
+    const {start, end} = pagination.update(visible.length);
     controlsById = new Map();
-    choiceList.replaceChildren(...visible.map(item => {
+    choiceList.scrollTop = 0;
+    choiceList.replaceChildren(...visible.slice(start, end).map(item => {
       const row = node("li");
       const label = node("label");
       const check = node("input");

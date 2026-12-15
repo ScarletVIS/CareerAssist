@@ -70,6 +70,41 @@ fn failed_edit_rolls_back_record_and_links() {
 }
 
 #[test]
+fn v28_keeps_existing_company_search_and_match_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v27.sqlite");
+    let mut db = open(&path).unwrap();
+    let job_id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, job_id).unwrap();
+    drop_v29_tables(&db);
+    db.execute_batch(
+        "ALTER TABLE vacancy_search DROP COLUMN catalog_cursor;
+         INSERT INTO vacancy_search(provider,input,interval_minutes,result_limit,enabled,next_at,filter)
+         VALUES('lever','https://jobs.lever.co/example',60,20,0,9000,'Rust');
+         PRAGMA user_version=27;",
+    )
+    .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, job_id).unwrap(), before);
+        assert!(
+            vacancy_searches::claim(&db, 1, 9000, false)
+                .unwrap()
+                .is_none()
+        );
+        let search = vacancy_searches::claim(&db, 1, 9000, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(search.input, "https://jobs.lever.co/example");
+        assert_eq!(search.filter, "Rust");
+        assert!(search.catalog_cursor.is_empty());
+    }
+}
+
+#[test]
 fn later_schema_is_preserved() {
     let mut db = Connection::open_in_memory().unwrap();
     db.execute_batch(&format!("PRAGMA user_version={}", SCHEMA_VERSION + 1))

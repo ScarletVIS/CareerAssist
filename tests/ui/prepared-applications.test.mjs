@@ -31,7 +31,19 @@ function fixture(t, handle, initialId) {
     afterApplied: id => calls.push(["after", id]),
     async invoke(cmd, args) {
       calls.push([cmd, args]);
-      if (cmd === "prepared_candidates") return structuredClone(data);
+      if (cmd === "prepared_candidates") {
+        if (data.error) throw data.error;
+        const ranked = data.cards.toSorted((a, b) => (b.score ?? -1) - (a.score ?? -1) ||
+          b.coveredSkills - a.coveredSkills || b.id - a.id);
+        const index = ranked.findIndex(row => row.id === args.focusId);
+        const offset = Math.floor((index >= 0 ? index : Math.min(args.offset, Math.max(0, ranked.length - 1))) / 20) * 20;
+        return {revision: data.revision, cards: structuredClone(ranked.slice(offset, offset + 20)), total: ranked.length, offset};
+      }
+      if (cmd === "prepared_apply") {
+        const result = await handle?.(cmd, args);
+        data.cards = data.cards.filter(card => card.id !== args.id);
+        return result;
+      }
       if (cmd === "get_profile") return {name: "Alex", summary: "Engineer", skills: ["Rust"]};
       if (cmd === "library") return {cases: [
         {id: 10, title: "Rust services", action: "Rebuilt", result: "Reduced memory use", skills: ["Rust"]},
@@ -184,4 +196,63 @@ test("failed résumé reads leave the picker available and retry the chosen vers
   assert.equal(ui.find("Apply"), undefined);
   await ui.find("Retry").onclick();
   assert.match(ui.byTag("textarea")[1].value, /Second résumé/);
+});
+
+test("shortlist requests only the selected page, preserves drafts and follows the active vacancy across ranking changes", async t => {
+  const ui = fixture(t, undefined, 3);
+  ui.data.cards = Array.from({length: 44}, (_, id) => job(id + 1, 75, "Job " + (id + 1)));
+  const reload = await renderPreparedApplications(ui.context);
+  const requests = () => ui.calls.filter(([name]) => name === "prepared_candidates").map(([, args]) => args);
+  assert.deepEqual(requests(), [{offset: 0, initialId: 3, focusId: 3}]);
+  assert.ok(ui.find("Page 3 of 3"));
+  assert.equal(ui.byTag("strong").length, 4);
+  const letter = ui.byTag("textarea")[0];
+  letter.value = "Preserve this letter";
+  letter.oninput();
+  await ui.find("Previous").onclick();
+  assert.deepEqual(requests().at(-1), {offset: 20, focusId: null, initialId: 3});
+  assert.equal(ui.byTag("strong").length, 20);
+  assert.equal(ui.byTag("h2").at(-1).textContent, "Job 24");
+  ui.data.error = new Error("Page unavailable");
+  await ui.find("Next").onclick();
+  assert.ok(ui.find("Page 2 of 3"));
+  assert.ok(ui.find("Page unavailable"));
+  ui.data.error = null;
+  await ui.find("Next").onclick();
+  const title = ui.find("Job 3");
+  await ui.byTag("button").find(item => item.children[0]?.children.includes(title)).onclick();
+  assert.equal(ui.byTag("textarea")[0].value, "Preserve this letter");
+  ui.data.cards = ui.data.cards.filter(row => row.id <= 25);
+  await reload();
+  assert.deepEqual(requests().at(-1), {offset: 40, focusId: 3, initialId: 3});
+  assert.ok(ui.find("Page 2 of 2"));
+  assert.equal(ui.byTag("textarea")[0].value, "Preserve this letter");
+  ui.data.revision = "restored";
+  await reload();
+  assert.equal(ui.find("Apply"), undefined);
+  assert.equal(ui.byTag("textarea").length, 0);
+});
+
+test("applying on the last page returns to the preceding page and keeps the submitted documents visible", async t => {
+  const ui = fixture(t, () => true, 1);
+  ui.data.cards = Array.from({length: 21}, (_, id) => job(id + 1, 50, "Job " + (id + 1)));
+  await renderPreparedApplications(ui.context);
+  assert.ok(ui.find("Page 2 of 2"));
+  await ui.find("Apply").onclick();
+  assert.equal(ui.byTag("strong").length, 20);
+  assert.equal(ui.byTag("h2").at(-1).textContent, "Job 1");
+  assert.ok(ui.byTag("textarea").every(editor => editor.readOnly));
+  assert.equal(ui.find("Apply"), undefined);
+});
+
+test("a scheduled import during a page change refreshes the new page and keeps its active draft", async t => {
+  const ui = fixture(t);
+  ui.data.cards = Array.from({length: 25}, (_, id) => job(id + 1, 75, "Job " + (id + 1)));
+  const refresh = await renderPreparedApplications(ui.context);
+  const change = ui.find("Next").onclick();
+  ui.data.cards.push(job(26, 40, "Just imported"));
+  await refresh();
+  await change;
+  assert.ok(ui.find("Just imported"));
+  assert.equal(ui.byTag("h2").at(-1).textContent, "Job 5");
 });

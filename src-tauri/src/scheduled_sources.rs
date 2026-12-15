@@ -148,6 +148,10 @@ impl Cancellation {
         self.report_progress(CheckPhase::Analyzing, processed, total);
     }
 
+    pub(crate) fn report_companies(&self, processed: usize, total: usize) {
+        self.report_progress(CheckPhase::Fetching, processed, total);
+    }
+
     fn report_progress(&self, phase: CheckPhase, processed: usize, total: usize) {
         self.progress.send_replace(CheckProgress {
             phase,
@@ -485,7 +489,7 @@ async fn run_check(
             }
         };
         let import_without_ai =
-            provider.is_company_board() && app.state::<Runs>().retries()?.options.is_none();
+            provider.can_import_without_ai() && app.state::<Runs>().retries()?.options.is_none();
         let analysis_error = if options.is_some() || import_without_ai {
             import_queue(app, &entry, options, language, stop, &mut counts.imported).await?
         } else {

@@ -8,7 +8,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +100,8 @@ struct Skill {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Vacancy {
     id: i64,
+    #[serde(default)]
+    added_at: Option<i64>,
     title: String,
     company: String,
     skill_ids: Vec<i64>,
@@ -200,6 +202,12 @@ impl Backup {
             .collect();
         for vacancy in &self.vacancies {
             valid_id(vacancy.id, &mut vacancy_ids)?;
+            if vacancy
+                .added_at
+                .is_some_and(|time| !(1..=8640000000000).contains(&time))
+            {
+                return Err("Некорректная дата добавления вакансии.".into());
+            }
             valid_card(
                 &vacancy.title,
                 &vacancy.skill_ids,
@@ -362,11 +370,12 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
         "SELECT story_id,skill_id FROM story_skill ORDER BY story_id,skill_id",
     )?;
     let vacancies = tx
-        .prepare("SELECT id,title,company FROM vacancy ORDER BY id")?
+        .prepare("SELECT id,title,company,added_at FROM vacancy JOIN vacancy_age ON vacancy_id=id ORDER BY id")?
         .query_map([], |row| {
             let id = row.get(0)?;
             Ok(Vacancy {
                 id,
+                added_at: row.get(3)?,
                 title: row.get(1)?,
                 company: row.get(2)?,
                 skill_ids: vacancy_links.remove(&id).unwrap_or_default(),
@@ -460,6 +469,12 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
             "INSERT INTO vacancy(id,title,company) VALUES (?1,?2,?3)",
             params![vacancy.id, vacancy.title, vacancy.company],
         )?;
+        if let Some(time) = vacancy.added_at {
+            tx.execute(
+                "UPDATE vacancy_age SET added_at=?1 WHERE vacancy_id=?2",
+                [time, vacancy.id],
+            )?;
+        }
         for skill_id in &vacancy.skill_ids {
             tx.execute(
                 "INSERT INTO vacancy_skill(vacancy_id,skill_id) VALUES (?1,?2)",

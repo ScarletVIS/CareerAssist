@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {gmailSync, renderGmail} from "../../desktop/components/gmail.mjs";
+import {gmailSync, renderGmail, renderGmailSettings} from "../../desktop/components/gmail.mjs";
 
 test("Gmail timer and user check share one request and notify once, including after a failure", async () => {
   let calls = 0;
@@ -16,7 +16,7 @@ test("Gmail timer and user check share one request and notify once, including af
   assert.deepEqual(replies, [2]);
 });
 
-async function view(t, invoke, lang = "en") {
+async function view(t, invoke, lang = "en", manage = true) {
   class Element {
     children = [];
     append(...nodes) { this.children.push(...nodes); }
@@ -26,12 +26,44 @@ async function view(t, invoke, lang = "en") {
   globalThis.document = {createElement: () => new Element()};
   t.after(() => { globalThis.document = previous; });
   const content = new Element();
-  const refresh = await renderGmail({content, lang, toolbar: new Element(), invoke, isCurrent: () => true,
-    sync: gmailSync(invoke, () => {})});
-  const [account, , setup, actions, status, error] = content.children[0].children;
-  const [connect, check, tracker, disconnect] = actions.children;
-  return {account, setup, status, error, connect, check, tracker, disconnect, refresh};
+  const navigation = [];
+  const context = {content, lang, toolbar: new Element(), invoke, isCurrent: () => true,
+    sync: gmailSync(invoke, () => {}), openSettings: () => navigation.push("settings"),
+    openReplies: () => navigation.push("replies"), openTracker: () => navigation.push("tracker")};
+  if (manage) {
+    const refresh = await renderGmailSettings(context);
+    const [account, , setup, actions, status, error] = content.children;
+    const [connect, disconnect, replies] = actions.children;
+    return {account, setup, status, error, connect, disconnect, replies, refresh, navigation};
+  }
+  const refresh = await renderGmail(context);
+  const [account, , actions, status, error] = content.children[0].children;
+  const [check, tracker, settings] = actions.children;
+  return {account, status, error, actions, check, tracker, settings, refresh, navigation};
 }
+
+test("Gmail replies points to settings when disconnected and only offers checks and navigation when connected", async t => {
+  const calls = [];
+  const ui = await view(t, async command => {
+    calls.push(command);
+    return command === "gmail_state" ? {connected: false, signInAvailable: true}
+      : {connected: true, email: "test@example.org", lastSync: 100, matched: 2};
+  }, "en", false);
+  assert.equal(ui.account.textContent, "Mailbox disconnected");
+  assert.deepEqual(ui.actions.children.filter(el => !el.hidden).map(el => el.textContent), ["Connect Gmail in Settings"]);
+  ui.settings.onclick();
+  assert.deepEqual(ui.navigation, ["settings"]);
+  assert.deepEqual(calls, ["gmail_state"]);
+  ui.refresh({connected: true, email: "test@example.org", signInAvailable: true});
+  assert.deepEqual(ui.actions.children.map(el => el.textContent), ["Check now", "Open tracker", "Gmail settings"]);
+  assert.equal(ui.check.hidden, false);
+  await ui.check.onclick();
+  assert.match(ui.status.textContent, /New replies — 2/);
+  ui.tracker.onclick();
+  ui.settings.onclick();
+  assert.deepEqual(ui.navigation, ["settings", "tracker", "settings"]);
+  assert.deepEqual(calls, ["gmail_state", "gmail_sync"]);
+});
 
 test("Google sign-in opens the browser without file selection and starts one mailbox check", async t => {
   const calls = [];
@@ -41,19 +73,19 @@ test("Google sign-in opens the browser without file selection and starts one mai
     if (command === "gmail_state" || command === "gmail_disconnect") return {connected: false, signInAvailable: true};
     return {connected: true, signInAvailable: true, email: "test@example.org", matched: 0, hasMore: true};
   };
-  const {account, setup, status, connect, check, disconnect} = await view(t, invoke);
+  const {account, setup, status, connect, replies, disconnect} = await view(t, invoke);
   assert.equal(connect.textContent, "Sign in with Google");
   assert.equal(connect.disabled, false);
   assert.doesNotMatch(setup.textContent, /JSON|Google Cloud/);
   assert.deepEqual(calls, ["gmail_state"]);
-  assert.equal(check.hidden, true);
+  assert.equal(replies.hidden, true);
   await Promise.all([connect.onclick(), connect.onclick()]);
   assert.equal(account.textContent, "test@example.org");
   assert.equal(setup.hidden, true);
   assert.equal(connect.textContent, "Reconnect");
   assert.match(status.textContent, /partially checked/);
   await disconnect.onclick();
-  assert.equal(check.hidden, true);
+  assert.equal(replies.hidden, true);
   assert.equal(setup.hidden, false);
   assert.deepEqual(calls, ["gmail_state", "gmail_connect", "gmail_sync", "gmail_disconnect"]);
 });
@@ -67,7 +99,7 @@ test("an unconfigured build preserves an existing session and explains unavailab
   }, "ru");
   assert.equal(ui.connect.textContent, "Подключить заново");
   assert.equal(ui.connect.disabled, false);
-  assert.equal(ui.check.disabled, false);
+  assert.equal(ui.replies.disabled, false);
   assert.equal(ui.disconnect.disabled, false);
   await ui.disconnect.onclick();
   assert.equal(ui.connect.textContent, "Войти через Google");
@@ -88,22 +120,27 @@ test("declining Google consent leaves sign-in available without syncing", async 
   await ui.connect.onclick();
   assert.match(ui.error.textContent, /Sign-in cancelled/);
   assert.equal(ui.connect.disabled, false);
-  assert.equal(ui.check.hidden, true);
+  assert.equal(ui.replies.hidden, true);
   assert.deepEqual(calls, ["gmail_state", "gmail_connect"]);
 });
 
 test("a failed first mailbox check keeps the signed-in account and allows a retry", async t => {
   let checks = 0;
-  const ui = await view(t, async command => {
+  const invoke = async command => {
     if (command === "gmail_sync" && ++checks === 1) throw Error("Could not check Gmail.");
-    return {connected: command !== "gmail_state", email: "test@example.org", signInAvailable: true};
-  });
+    return {connected: command !== "gmail_state" || checks > 0, email: "test@example.org", signInAvailable: true};
+  };
+  const ui = await view(t, invoke);
   await ui.connect.onclick();
   assert.equal(ui.account.textContent, "test@example.org");
-  assert.equal(ui.check.hidden, false);
-  assert.equal(ui.check.disabled, false);
+  assert.equal(ui.replies.hidden, false);
+  assert.equal(ui.replies.disabled, false);
   assert.match(ui.error.textContent, /Could not check Gmail/);
-  await ui.check.onclick();
+  ui.replies.onclick();
+  assert.deepEqual(ui.navigation, ["replies"]);
+  const replies = await view(t, invoke, "en", false);
+  assert.equal(replies.check.hidden, false);
+  await replies.check.onclick();
   assert.equal(checks, 2);
-  assert.equal(ui.error.textContent, "");
+  assert.equal(replies.error.textContent, "");
 });

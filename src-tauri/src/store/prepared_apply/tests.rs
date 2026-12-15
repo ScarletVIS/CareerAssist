@@ -204,3 +204,49 @@ fn hidden_closed_and_url_less_jobs_cannot_launch_a_browser() {
     assert_eq!(candidates(&mut db).unwrap().cards[0].url, "");
     assert!(apply(&mut db, &request, |_| panic!("removed link")).is_err());
 }
+
+#[test]
+fn ranks_all_eligible_ids_before_paging_and_honors_archive_only_for_an_explicit_job() {
+    let (mut db, request) = setup(Path::new(":memory:"));
+    db.execute_batch(
+        "WITH RECURSIVE seq(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM seq WHERE n<46)
+         INSERT INTO vacancy(id,title,company) SELECT n,'Role '||n,'Example' FROM seq;
+         INSERT INTO skill(name,normalized) VALUES('SQL','sql'),('Kotlin','kotlin');
+         INSERT INTO profile_skill SELECT 1,id FROM skill WHERE normalized IN ('rust','sql');
+         INSERT INTO vacancy_skill SELECT 2,id FROM skill WHERE normalized IN ('rust','sql');
+         INSERT INTO vacancy_skill SELECT 3,id FROM skill WHERE normalized='rust';
+         INSERT INTO vacancy_skill SELECT 4,id FROM skill WHERE normalized='kotlin';
+         INSERT INTO vacancy_inbox(vacancy_id,provider,status) VALUES(46,'hh','hidden');
+         UPDATE vacancy_age SET added_at=unixepoch()-32*86400 WHERE vacancy_id=1;",
+    )
+    .unwrap();
+    let first = candidate_page(&mut db, 0, None, None).unwrap();
+    assert_eq!(first.total, 44);
+    assert_eq!(first.cards.len(), PAGE_SIZE);
+    assert_eq!(first.cards[0].card.id, 2); // Same 100% fit, more matched skills
+    assert_eq!(first.cards[1].card.id, 3);
+    assert_eq!(first.cards[2].card.id, 4); // Zero fit is ahead of unscored vacancies
+    assert_eq!(first.cards[3].card.id, 45);
+    let last = candidate_page(&mut db, usize::MAX, None, None).unwrap();
+    assert_eq!((last.total, last.offset, last.cards.len()), (44, 40, 4));
+    assert_eq!(last.cards.last().unwrap().card.id, 5);
+    let focus = candidate_page(&mut db, 0, Some(5), Some(5)).unwrap();
+    assert_eq!(focus.offset, 40);
+    assert_eq!(focus.cards.last().unwrap().card.id, 5);
+    let hidden = candidate_page(&mut db, 0, Some(46), Some(46)).unwrap();
+    assert_eq!(hidden.total, 44);
+    let deep = candidate_page(&mut db, 40, Some(request.id), Some(request.id)).unwrap();
+    assert_eq!((deep.total, deep.offset), (45, 0));
+    assert_eq!(deep.cards[2].card.id, request.id);
+    assert_eq!(deep.cards[2].url, APPLY);
+    let following = candidate_page(&mut db, 20, None, Some(request.id)).unwrap();
+    assert_eq!((following.total, following.offset), (45, 20));
+    assert_eq!(
+        following.cards[0].card.id,
+        deep.cards.last().unwrap().card.id - 1
+    );
+    apply(&mut db, &request, |_| Ok(())).unwrap();
+    let stale = candidate_page(&mut db, 0, Some(request.id), Some(request.id)).unwrap();
+    assert_eq!(stale.total, 44);
+    assert!(stale.cards.iter().all(|item| item.card.id != request.id));
+}

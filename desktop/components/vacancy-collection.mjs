@@ -73,18 +73,8 @@ export function createVacancyAddMenu({lang, add, paste, importFile, openCatalog}
   return {element, close};
 }
 
-function indexedVacancy(item, lang) {
-  const source = vacancySource(item, lang);
-  return {
-    item, source,
-    company: vacancySkillKey(item.company ?? ""),
-    format: formatWorkArrangement(item.workFormat, lang) ? item.workFormat : "",
-    skills: new Set(item.skills.map(vacancySkillKey)),
-    searchable: vacancySkillKey([item.title, item.company, item.location, ...item.skills].join(" ")),
-  };
-}
-
-export function createVacancyCollection({lang, layout, filters, open, onLayoutChange, viewState = {start: 0}}) {
+export function createVacancyCollection({lang, layout, filters, open, onLayoutChange, viewState = {start: 0},
+  invoke, isCurrent = () => true, onError}) {
   const t = key => text(lang, key);
   const tr = (ru, en) => lang === "en" ? en : ru;
   const collator = new Intl.Collator(lang);
@@ -99,10 +89,11 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   search.value = filters.query;
   search.oninput = () => {
     filters.query = search.value;
-    renderFirstPage();
+    return firstPage(true);
   };
   fields.append(field(tr("Поиск", "Search"), search));
 
+  const controls = node("div", null, "vacancy-view-controls");
   const selects = [
     ["company", tr("Компания", "Company"), tr("Все компании", "All companies")],
     ["source", t("vacancySource"), tr("Все источники", "All sources")],
@@ -110,16 +101,27 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     ["workLocation", t("vacancyWorkLocation"), tr("Все варианты", "All locations")],
     ["skill", tr("Навык", "Skill"), tr("Любой навык", "Any skill")],
     ["scoreAbove", t("vacancyFit"), tr("Не важно", "Any score")],
+    ["archive", tr("Показывать", "Show"), tr("Активные", "Active")],
   ].map(([key, label, defaultLabel]) => {
     const input = node("select");
     input.onchange = () => {
       filters[key] = input.value;
-      renderFirstPage();
+      return firstPage();
     };
-    fields.append(field(label, input));
+    const wrapper = field(label, input);
+    if (key === "archive") {
+      wrapper.className = "vacancy-archive";
+      controls.append(wrapper);
+    } else fields.append(wrapper);
     return {key, label, defaultLabel, input};
   });
   const skillFilter = selects.find(({key}) => key === "skill").input;
+  const archiveFilter = selects.find(({key}) => key === "archive").input;
+  const archiveNote = node("p", tr(
+    "Через 30 дней после добавления вакансии попадают в архив. Избранное и вакансии с откликами остаются активными.",
+    "Vacancies move to the archive 30 days after you add them. Favorites and tracked applications stay active.",
+  ), "vacancy-archive-note");
+  archiveNote.hidden = true;
   const reset = button(tr("Сбросить фильтры", "Clear filters"), () => {
     filters.query = search.value = "";
     for (const {key, input} of selects) {
@@ -127,11 +129,10 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       setSelectValue(input, "");
     }
     search.focus();
-    renderFirstPage();
+    return firstPage();
   }, "vacancy-reset");
   fields.append(reset);
 
-  const controls = node("div", null, "vacancy-view-controls");
   const count = node("p", null, "vacancy-result-count");
   count.setAttribute("role", "status");
   const legend = node("span", null, "vacancy-match-legend");
@@ -149,7 +150,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       if (layout === name) return;
       layout = name;
       onLayoutChange(name);
-      render();
+      if (snapshot && retry.hidden) render();
     });
     switcher.append(control);
     return {name, build, control};
@@ -174,35 +175,76 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   }
   const pagination = createPagination({
     lang, label: tr("Страницы вакансий", "Vacancy pages"),
-    onPageChange() {
-      render();
-      results.focus({preventScroll: true});
-      results.scrollIntoView?.({block: "start"});
-    },
+    onPageChange: start => load({start, scroll: true}),
   });
   const tools = node("div", null, "vacancy-browser-tools");
   tools.hidden = true;
   tools.append(fields, controls);
-  element.append(tools, results, pagination.element);
-  let vacancies = [];
-  let initialStart = viewState.start;
+  const retry = button(tr("Повторить загрузку", "Retry loading"));
+  retry.hidden = true;
+  element.append(tools, archiveNote, retry, results, pagination.element);
+  let snapshot;
+  let revision = 0;
+  let needsOptions = true;
 
-  function resetPagination() {
-    initialStart = undefined;
-    pagination.reset();
-  }
-
-  function renderFirstPage() {
-    resetPagination();
-    render();
+  function firstPage(debounce = false) {
+    viewState.start = 0;
+    return load({start: 0, debounce});
   }
 
   function onSkill(name) {
     const value = vacancySkillKey(name);
     filters.skill = filters.skill === value ? "" : value;
     setSelectValue(skillFilter, filters.skill);
-    renderFirstPage();
     focusSelect(skillFilter);
+    return firstPage();
+  }
+
+  function reload(returnFocusId) {
+    needsOptions = true;
+    const focus = returnFocusId == null ? document.activeElement?.id : `vacancy-open-${returnFocusId}`;
+    return load({start: viewState.start, focus});
+  }
+
+  async function load({start, focus, scroll, debounce}) {
+    const serial = ++revision;
+    const current = () => serial === revision && isCurrent();
+    const id = focus?.match(/^vacancy-(?:open|skill)-(-?\d+)(?:-|$)/)?.[1];
+    reset.disabled = !Object.values(filters).some(Boolean);
+    results.setAttribute("aria-busy", "true");
+    try {
+      if (debounce) await new Promise(resolve => setTimeout(resolve, 180));
+      if (!current()) return;
+      const request = {start, focusId: id == null ? null : Number(id), includeOptions: needsOptions,
+        filters: {...filters, query: vacancySkillKey(filters.query)}};
+      const page = await invoke("vacancy_page", {request});
+      if (!current()) return;
+      if (page.options) {
+        needsOptions = false;
+        // A refresh can remove the last vacancy with the selected company or skill.
+        if (updateOptions(page.options, page.total)) return firstPage();
+      }
+      snapshot = page;
+      viewState.start = page.start;
+      pagination.update(page.filtered, page.start);
+      if (!retry.hidden) onError?.("");
+      retry.hidden = true;
+      render();
+      if (id != null) document.getElementById(focus)?.focus();
+      if (scroll) {
+        results.focus({preventScroll: true});
+        results.scrollIntoView?.({block: "start"});
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (snapshot) pagination.update(snapshot.filtered, snapshot.start);
+      onError?.(error);
+      retry.hidden = false;
+      retry.onclick = () => load({start, focus, scroll});
+      results.replaceChildren();
+    } finally {
+      if (current()) results.setAttribute("aria-busy", "false");
+    }
   }
 
   function formatCount(amount) {
@@ -211,73 +253,65 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     return `${amount} ${word}`;
   }
 
-  function render(focusId) {
-    const query = vacancySkillKey(filters.query).split(" ").filter(Boolean);
-    const scoreAbove = Number(filters.scoreAbove);
-    const filtered = vacancies.filter(row =>
-      (!filters.company || row.company === filters.company) &&
-      (!filters.source || row.source.key === filters.source) &&
-      (!filters.format || row.format === filters.format) &&
-      (!filters.workLocation || row.item.workLocation === filters.workLocation) &&
-      (!filters.skill || row.skills.has(filters.skill)) &&
-      (!filters.scoreAbove || (row.item.score != null && row.item.score > scoreAbove)) &&
-      query.every(term => row.searchable.includes(term)));
-    const focusedVacancy = focusId?.match(/^vacancy-(?:open|skill)-(-?\d+)(?:-|$)/)?.[1];
-    const focusIndex = focusedVacancy == null ? -1 : filtered.findIndex(({item}) => String(item.id) === focusedVacancy);
-    const {start, end} = pagination.update(filtered.length, focusIndex < 0 ? initialStart : focusIndex);
-    viewState.start = start;
-    initialStart = undefined;
-    const total = vacancies.length;
-    const countText = filtered.length === total ? formatCount(total)
-      : tr(`${filtered.length} из ${total} ${plural.select(total) === "one" ? "вакансии" : "вакансий"}`,
-        `${filtered.length} of ${formatCount(total)}`);
+  function render() {
+    const {items, filtered, total} = snapshot;
+    const countText = filtered === total ? formatCount(total)
+      : tr(`${filtered} из ${total} ${plural.select(total) === "one" ? "вакансии" : "вакансий"}`,
+        `${filtered} of ${formatCount(total)}`);
     if (count.textContent !== countText) count.textContent = countText;
-    legend.hidden = !filtered.some(({item}) => item.matchedSkills?.length);
-    reset.disabled = !Object.values(filters).some(Boolean);
+    legend.hidden = !items.some(item => item.matchedSkills?.length);
     for (const mode of modes) mode.control.setAttribute("aria-pressed", String(mode.name === layout));
-    tools.hidden = !vacancies.length;
+    tools.hidden = !total;
+    archiveNote.hidden = !total || filters.archive !== "archived";
 
-    if (!filtered.length) {
+    if (!filtered) {
       const empty = node("section", null, "empty");
-      empty.append(node("h2", vacancies.length ? tr("Вакансии не найдены", "No matching vacancies") : t("firstJob")),
-        node("p", vacancies.length ? tr("Измените запрос или сбросьте фильтры.", "Change your search or clear the filters.") : t("firstJobHelp")));
+      if (total && !Object.values(filters).some(Boolean)) {
+        empty.append(node("h2", tr("Все вакансии в архиве", "All vacancies are archived")),
+          button(tr("Открыть архив", "View archive"), () => {
+            setSelectValue(archiveFilter, "archived");
+            return archiveFilter.onchange();
+          }));
+      } else {
+        empty.append(node("h2", total ? tr("Вакансии не найдены", "No matching vacancies") : t("firstJob")),
+          node("p", total ? tr("Измените запрос или сбросьте фильтры.", "Change your search or clear the filters.") : t("firstJobHelp")));
+      }
       results.replaceChildren(empty);
       return;
     }
     const mode = modes.find(mode => mode.name === layout);
-    const page = filtered.slice(start, end).map(row => row.item);
-    results.replaceChildren(mode.build(page, {lang, open, onSkill, selectedSkill: filters.skill}));
-    if (focusId) document.getElementById(focusId)?.focus();
+    results.replaceChildren(mode.build(items, {lang, open, onSkill, selectedSkill: filters.skill}));
   }
 
-  function update(items, returnFocusId) {
-    const focusId = returnFocusId == null ? document.activeElement?.id : `vacancy-open-${returnFocusId}`;
-    vacancies = items.map(item => indexedVacancy(item, lang));
-    const sources = new Map();
+  function updateOptions(data, total) {
     const companies = new Map();
-    const formats = new Map();
-    const skills = new Map();
-    for (const {item, source, format, company} of vacancies) {
-      if (company && !companies.has(company)) companies.set(company, item.company.trim().replace(/\s+/gu, " "));
-      sources.set(source.key, source.label);
-      if (format) formats.set(format, formatWorkArrangement(format, lang));
-      for (const name of item.skills) skills.set(vacancySkillKey(name), name);
+    for (const name of data.companies) {
+      const key = vacancySkillKey(name);
+      if (key && !companies.has(key)) companies.set(key, name.trim().replace(/\s+/gu, " "));
     }
+    const sources = new Map(data.sources.map(item => {
+      const {key, label} = vacancySource(item, lang);
+      return [key, label];
+    }));
+    const formats = new Map(data.formats.filter(Boolean).map(key => [key, formatWorkArrangement(key, lang)]));
+    const skills = new Map(data.skills.map(name => [vacancySkillKey(name), name]));
     const workLocations = new Map(workLocationStatuses.map(key => [key, formatWorkLocation(key, lang)]));
     const scoreAbove = new Map([50, 75].map(value => [String(value), tr(`Больше ${value}`, `Above ${value}`)]));
-    const choices = {company: companies, source: sources, format: formats, workLocation: workLocations, skill: skills, scoreAbove};
+    const archive = new Map([["archived", tr("В архиве", "Archived")], ["all", tr("Все вакансии", "All vacancies")]]);
+    const choices = {company: companies, source: sources, format: formats, workLocation: workLocations, skill: skills, scoreAbove, archive};
+    let changed = false;
     for (const {key, label, defaultLabel, input} of selects) {
       const list = choices[key];
-      if (vacancies.length && filters[key] && !list.has(filters[key])) {
+      if (total && filters[key] && !list.has(filters[key])) {
         filters[key] = "";
-        resetPagination();
+        changed = true;
       }
       const options = [...list];
-      if (key !== "workLocation" && key !== "scoreAbove") options.sort(([, left], [, right]) => collator.compare(left, right));
+      if (!["workLocation", "scoreAbove", "archive"].includes(key)) options.sort(([, left], [, right]) => collator.compare(left, right));
       setSelectOptions(input, [["", defaultLabel], ...options], {label, lang, value: filters[key] ?? ""});
     }
-    render(/^vacancy-(open|skill)-/.test(focusId) ? focusId : null);
+    return changed;
   }
 
-  return {element, update};
+  return {element, reload};
 }

@@ -1,3 +1,4 @@
+mod directory;
 mod feed;
 pub(crate) mod network;
 
@@ -16,7 +17,7 @@ const INVALID: &str =
 const FORMAT: &str = "Не удалось прочитать вакансии из ответа источника. / Could not read vacancies from the source response.";
 const LIMIT: &str = "Выберите от 1 до 100 вакансий. / Select 1 to 100 vacancies.";
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
     Ashby,
@@ -130,6 +131,7 @@ fn board(provider: Provider, input: &str) -> Result<Board, String> {
 struct ScheduledSelection<'a> {
     provider: SearchProvider,
     known: &'a HashSet<String>,
+    selected: Option<&'a HashSet<String>>,
 }
 
 fn posting_locations(provider: Provider, row: &Value) -> String {
@@ -194,7 +196,13 @@ fn listings(
             Provider::Lever => (field(row, "text"), field(row, "hostedUrl")),
             _ => continue,
         };
-        if title.trim().is_empty() || link.is_empty() {
+        if title.trim().is_empty()
+            || link.is_empty()
+            || scheduled
+                .as_ref()
+                .and_then(|s| s.selected)
+                .is_some_and(|seen| seen.contains(link))
+        {
             continue;
         }
         let known = scheduled
@@ -322,36 +330,88 @@ fn scheduled_board(provider: Provider, input: &str, limit: u32) -> Result<Board,
 }
 
 pub(crate) fn validate_search(provider: Provider, input: &str, limit: u32) -> Result<(), String> {
+    if input == directory::QUERY && !matches!(provider, Provider::Custom) {
+        return (1..=100)
+            .contains(&limit)
+            .then_some(())
+            .ok_or_else(|| LIMIT.into());
+    }
     scheduled_board(provider, input, limit).map(|_| ())
+}
+
+enum FetchError {
+    Company(String),
+    Interrupted(String),
+}
+
+async fn fetch_board(
+    app: &AppHandle,
+    provider: Provider,
+    endpoint: String,
+) -> Result<Vec<u8>, FetchError> {
+    let rate = match provider {
+        Provider::Greenhouse => &crate::source_requests::GREENHOUSE,
+        Provider::Lever => &crate::source_requests::LEVER,
+        Provider::Ashby => &crate::source_requests::ASHBY,
+        Provider::Custom => return Err(FetchError::Company(INVALID.into())),
+    };
+    let permit = rate.acquire().await.map_err(FetchError::Interrupted)?;
+    let response = network::request(&endpoint)
+        .await
+        .map_err(FetchError::Interrupted)?;
+    permit
+        .check(&response, app)
+        .map_err(FetchError::Interrupted)?;
+    let server_error = response.status().is_server_error();
+    network::checked_bytes(response).await.map_err(|message| {
+        if server_error || message == network::CONNECT {
+            FetchError::Interrupted(message)
+        } else {
+            FetchError::Company(message)
+        }
+    })
 }
 
 pub(crate) async fn scheduled_vacancies(
     app: &AppHandle,
     provider: Provider,
-    claim: &Claim,
-) -> Result<Vec<Listing>, String> {
+    claim: &mut Claim,
+    stop: Option<&crate::scheduled_sources::Cancellation>,
+) -> Result<(Vec<Listing>, Option<String>), String> {
+    if claim.input == directory::QUERY {
+        let batch = directory::batch(provider, &claim.catalog_cursor).await?;
+        return directory::scan(
+            provider,
+            claim,
+            batch,
+            |endpoint| fetch_board(app, provider, endpoint),
+            |done, total| {
+                if let Some(stop) = stop {
+                    stop.report_companies(done, total);
+                }
+            },
+        )
+        .await;
+    }
     let source = scheduled_board(provider, &claim.input, claim.limit)?;
-    let rate = match provider {
-        Provider::Greenhouse => &crate::source_requests::GREENHOUSE,
-        Provider::Lever => &crate::source_requests::LEVER,
-        Provider::Ashby => &crate::source_requests::ASHBY,
-        Provider::Custom => return Err(INVALID.into()),
-    };
-    let permit = rate.acquire().await?;
-    let response = network::request(&source.endpoint).await?;
-    permit.check(&response, app)?;
-    let bytes = network::checked_bytes(response).await?;
-    listings(
+    let bytes = fetch_board(app, provider, source.endpoint.clone())
+        .await
+        .map_err(|error| match error {
+            FetchError::Company(message) | FetchError::Interrupted(message) => message,
+        })?;
+    let rows = listings(
         provider,
         &source,
         &bytes,
         &claim.filter.trim().to_lowercase(),
         claim.limit as usize,
         Some(ScheduledSelection {
+            selected: None,
             provider: claim.provider,
             known: &claim.known,
         }),
-    )
+    )?;
+    Ok((rows, None))
 }
 
 #[tauri::command]
@@ -426,6 +486,10 @@ mod tests {
             (Provider::Lever, "https://jobs.eu.lever.co/example/"),
             (Provider::Ashby, "https://jobs.ashbyhq.com/example"),
         ] {
+            assert!(validate_search(provider, directory::QUERY, 100).is_ok());
+            assert!(validate_search(provider, directory::QUERY, 0).is_err());
+            assert!(validate_search(provider, directory::QUERY, 101).is_err());
+            assert!(board(provider, directory::QUERY).is_err());
             assert!(validate_search(provider, input, 100).is_ok());
             assert!(validate_search(provider, input, 0).is_err());
             assert!(validate_search(provider, input, 101).is_err());
@@ -480,6 +544,7 @@ mod tests {
             "berlin",
             2,
             Some(ScheduledSelection {
+                selected: None,
                 provider: SearchProvider::Greenhouse,
                 known: &known,
             }),
@@ -512,6 +577,7 @@ mod tests {
             "engineer",
             1,
             Some(ScheduledSelection {
+                selected: None,
                 provider: SearchProvider::Greenhouse,
                 known: &known,
             }),

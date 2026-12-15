@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import {renderAutoApply} from "../../desktop/components/auto-apply.mjs";
+
+class Element {
+  children = [];
+  attributes = {};
+  hidden = false;
+  constructor(tag) { this.tag = tag; }
+  append(...children) {
+    for (const child of children) child.parent = this;
+    this.children.push(...children);
+  }
+  before(child) { this.parent.children.splice(this.parent.children.indexOf(this), 0, child); }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  getAttribute(key) { return this.attributes[key]; }
+  removeAttribute(key) { delete this.attributes[key]; }
+  get selectedOptions() { return this.children.filter(child => child.value === this.value); }
+  focus() { document.activeElement = this; }
+  *walk(visibleOnly) {
+    if (visibleOnly && this.hidden) return;
+    yield this;
+    for (const child of this.children) yield* child.walk(visibleOnly);
+  }
+  find(predicate) { return [...this.walk(true)].find(predicate); }
+  button(label) { return this.find(item => item.tag === "button" && item.textContent === label); }
+  async next() {
+    const form = this.find(item => item.tag === "form");
+    assert.ok(form, "expected a visible form");
+    await form.onsubmit({preventDefault() {}});
+  }
+}
+
+const labels = {external: "Employer websites", telegram: "Telegram"};
+
+export async function setupAutoApply(t, {sources, resumes, handle, enabled = false} = {}) {
+  const previous = globalThis.document;
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { globalThis.document = previous; });
+  const content = new Element("main");
+  const rules = {
+    external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, name: "Demo", email: "demo@example.org", letter: ""},
+    telegram: {enabled: false, channelId: 17, resumeId: 3, dailyLimit: 5, message: ""},
+  };
+  const actions = [];
+  const refresh = await renderAutoApply({
+    lang: "en", content, toolbar: new Element("div"), isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources" && sources instanceof Error) throw sources;
+      if (command === "scheduled_sources") return sources ?? [
+        {provider: "hh", id: 4, mode: "active", name: "Engineering"},
+        {provider: "hh", id: 5, mode: "paused", name: "Paused search"},
+        {provider: "lever", id: 4, mode: "active", name: "Other site"},
+        {provider: "telegram", id: 17, mode: "active", name: "Hiring"},
+        {provider: "telegram", id: 18, mode: "paused", name: "Paused channel"},
+      ];
+      if (command === "resume_options") return resumes ? resumes(args)
+        : {items: [{id: 3, title: "Demo CV"}], more: false, selected: null};
+      const channel = command.split("_")[0];
+      if (command === channel + "_apply_state") return {rule: structuredClone(rules[channel]), history: []};
+      actions.push([command, args]);
+      if (handle) return handle(command, args);
+      if (command === channel + "_apply_save") rules[channel] = structuredClone(args.rule);
+      else if (command === channel + "_apply_pause") rules[channel].enabled = false;
+      else assert.fail("Unexpected command: " + command);
+    },
+  });
+  const byLabel = label => content.find(item => item.attributes["aria-label"] === label && item.tag === "button");
+  const pause = channel => byLabel("Pause submissions · " + labels[channel]);
+  const open = channel => {
+    const flow = [...content.walk()].find(item => item.id === "auto-apply-" + channel);
+    assert.equal(flow.hidden, true);
+    byLabel(labels[channel]).onclick();
+    assert.equal(flow.hidden, false);
+    return flow;
+  };
+  return {refresh, rules, actions, pause, open};
+}

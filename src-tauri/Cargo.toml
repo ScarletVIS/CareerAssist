@@ -1,6 +1,6 @@
 [package]
 name = "careerassist-desktop"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 description = "Личный рабочий стол для поиска работы"
 authors = ["CareerAssist contributors"]
@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 base64 = "0.23"
+unicode-normalization = "0.1"
 getrandom = "0.4"
 sha2 = "0.11"
 dom_query = "0.30"

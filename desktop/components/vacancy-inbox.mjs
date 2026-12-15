@@ -1,3 +1,4 @@
+import {createPagination} from "./pagination.mjs";
 import {providerError} from "./ai-draft.mjs";
 import {formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
 import {appliedBadge, vacancySkillKey} from "./vacancy-cards.mjs";
@@ -44,33 +45,47 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
   status.setAttribute("role", "status");
   const error = element("p", null, "workspace-error");
   error.setAttribute("role", "alert");
-  page.append(filters, status, error, results);
+  const pagination = createPagination({
+    lang, label: tr("Страницы новых вакансий", "Inbox pages"),
+    async onPageChange(start) {
+      await load(selected, start);
+      if (isCurrent()) filters.scrollIntoView?.({block: "start"});
+    },
+  });
+  page.append(filters, status, error, results, pagination.element);
   content.replaceChildren(page);
 
-  let selected = "new", loaded = false, working = false;
-  let rows = {vacancies: [], linkedin: []};
+  let selected = "new", loaded = false, working = false, refreshPending = false;
+  let items = [], offset = 0, counts = {new: 0, favorite: 0, hidden: 0};
   const drafts = new Map();
-  const modes = Object.keys(labels).map(mode => [mode, action(labels[mode], () => {
-    if (working) return;
-    selected = mode;
-    status.textContent = "";
-    error.textContent = "";
-    render();
-  })]);
+  const modes = Object.keys(labels).map(mode => [mode, action(labels[mode], () => load(mode, 0))]);
   for (const [, button] of modes) filters.append(button);
 
   function setWorking(value) {
-    working = refresh.disabled = results.inert = value;
+    working = refresh.disabled = results.inert = pagination.element.inert = value;
     for (const [, button] of modes) button.disabled = value;
   }
 
-  function render() {
-    const all = [...rows.linkedin, ...rows.vacancies];
+  async function finishWork() {
+    // A scheduled import can finish during triage. Coalesce those notifications
+    // so a last page without a refill still picks up new postings.
+    while (refreshPending && isCurrent()) {
+      refreshPending = false;
+      await readInbox();
+    }
+    setWorking(false);
+  }
+
+  function controls() {
     for (const [mode, button] of modes) {
-      button.textContent = `${labels[mode]} · ${all.filter(row => row.status === mode).length}`;
+      button.textContent = `${labels[mode]} · ${counts[mode]}`;
       button.setAttribute("aria-pressed", String(mode === selected));
     }
-    const items = all.filter(row => row.status === selected);
+    pagination.update(counts[selected], offset);
+  }
+
+  function render() {
+    controls();
     results.replaceChildren(...items.map(posting));
     if (loaded && !items.length) {
       const message = selected === "new"
@@ -87,30 +102,44 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
     }
   }
 
-  async function readInbox() {
+  async function readInbox(mode = selected, start = offset, refill = false) {
     error.textContent = "";
     status.textContent = tr("Загружаем вакансии…", "Loading vacancies…");
     try {
-      const inbox = await invoke("vacancy_inbox_list");
+      const inbox = await invoke("vacancy_inbox_list", {status: mode, offset: start});
       if (!isCurrent()) return;
-      rows = inbox;
+      const fresh = [...inbox.linkedin, ...inbox.vacancies];
+      selected = mode;
+      offset = inbox.offset;
+      counts = inbox.counts;
       loaded = true;
       status.textContent = "";
-      render();
+      // If a scheduled import changed the order while we were saving, reconcile
+      // the page instead of appending a duplicate or skipping a posting.
+      if (refill && items.length && items.every((row, i) => JSON.stringify(row) === JSON.stringify(fresh[i]))) {
+        const tail = fresh.slice(items.length);
+        items.push(...tail);
+        results.append(...tail.map(posting));
+        controls();
+      } else {
+        items = fresh;
+        render();
+      }
     } catch (cause) {
       if (!isCurrent()) return;
+      controls();
       status.textContent = "";
       error.textContent = providerError(cause, lang);
     }
   }
 
-  async function load() {
+  async function load(mode = selected, start = offset) {
     if (working || !isCurrent()) return;
     setWorking(true);
     try {
-      await readInbox();
+      await readInbox(mode, start);
     } finally {
-      setWorking(false);
+      await finishWork();
     }
   }
 
@@ -183,9 +212,14 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
         const target = saved ? {id: saved.id} : {url: row.url};
         await invoke("vacancy_inbox_set_status", {...target, status: next});
         if (!isCurrent()) return;
-        row.status = next;
-        render();
-        await readInbox();
+        items = items.filter(item => item !== row);
+        card.remove();
+        counts[selected]--;
+        counts[next]++;
+        controls();
+        if (offset + items.length < counts[selected] || (!items.length && offset)) {
+          await readInbox(selected, offset, true);
+        } else if (!items.length) render();
         if (!isCurrent()) return;
         changed = true;
         status.textContent = next === "favorite" ? tr("Добавлено в избранное.", "Added to favorites.")
@@ -194,9 +228,9 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
       } catch (cause) {
         if (isCurrent()) cardError.textContent = providerError(cause, lang);
       } finally {
-        setWorking(false);
+        await finishWork();
       }
-      if (changed) modes.find(([mode]) => mode === selected)?.[1].focus();
+      if (changed) modes.find(([mode]) => mode === selected)?.[1].focus({preventScroll: true});
     };
     if (row.status !== "hidden") {
       const favorite = row.status === "favorite";
@@ -247,7 +281,7 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
           if (saved) {
             row.card = {...saved, description: description.slice(0, 340)};
             row.linkedinUrl = undefined;
-          } else rows.linkedin = rows.linkedin.filter(item => item.url !== linkedinUrl);
+          } else items = items.filter(item => item !== row);
           await onChanged?.();
           if (!isCurrent()) return;
           render();
@@ -262,7 +296,7 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
             ) + " " + providerError(cause, lang);
           } else cardError.textContent = providerError(cause, lang);
         } finally {
-          setWorking(false);
+          await finishWork();
           if (persisted && isCurrent()) {
             status.textContent = tr("Вакансия сохранена.", "Vacancy saved.");
             heading.focus();
@@ -277,5 +311,8 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
 
   render();
   await load();
-  return load;
+  return () => {
+    if (working) refreshPending = true;
+    else return load();
+  };
 }

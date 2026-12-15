@@ -2,11 +2,7 @@ import {button, element, field, resumeCatalog} from "./application-fields.mjs";
 import {providerError} from "./ai-draft.mjs";
 import {composeDocument, suggestedCases} from "./documents.mjs";
 import {readingButton} from "./document-reading.mjs";
-
-function rank(cards) {
-  return cards.sort((a, b) => (b.score ?? -1) - (a.score ?? -1)
-    || b.coveredSkills - a.coveredSkills || b.id - a.id);
-}
+import {createPagination} from "./pagination.mjs";
 
 function prepare(job, profile, cases, base, lang) {
   const examples = suggestedCases(job, cases).filter(item => item.score > 0).slice(0, 3).map(item => item.story);
@@ -37,21 +33,40 @@ export async function renderPreparedApplications({
   const tr = (ru, en) => lang === "en" ? en : ru;
   toolbar.append(element("h1", tr("Готовые отклики", "Prepared applications")),
     button(tr("Поиск по расписанию", "Scheduled search"), openSources));
+  function candidates(offset, focusId) {
+    return invoke("prepared_candidates", {offset, focusId: focusId ?? null, initialId: initialId ?? null});
+  }
   const [snapshot, profile, library, bases] = await Promise.all([
-    invoke("prepared_candidates"), invoke("get_profile"), invoke("library"), resumeCatalog(invoke),
+    candidates(0, initialId),
+    invoke("get_profile"), invoke("library"), resumeCatalog(invoke),
   ]);
   if (!isCurrent()) return;
   const profileChoice = ["0", tr("Профиль и опыт", "Profile and experience")];
   const versions = new Map();
   let detailRequest = 0;
   let baseId = bases.latest;
-  let cards = rank(snapshot.cards);
+  let {cards, offset, total} = snapshot;
   let active = initialId == null ? cards[0] : cards.find(job => job.id === initialId);
   let unavailable = initialId != null && !active;
   let completed = false;
   let applying = false;
+  let navigating = false, refreshPending = false;
   let generation = 0;
-  let visible = Math.max(20, cards.indexOf(active) + 1);
+  const pagination = createPagination({
+    lang, label: tr("Страницы подборки", "Shortlist pages"),
+    async onPageChange(start) {
+      if (applying || navigating) return;
+      page.inert = navigating = true;
+      try {
+        await updateList(start, true);
+      } finally {
+        page.inert = navigating = false;
+        if (refreshPending) await refresh();
+      }
+    },
+  });
+  const listError = element("p", "", "workspace-error");
+  listError.setAttribute("role", "alert");
   const drafts = new Map();
   const selectedBases = new Map();
   const page = element("div", null, "prepared-applications");
@@ -62,6 +77,8 @@ export async function renderPreparedApplications({
 
   function showList() {
     shortlist.replaceChildren();
+    pagination.update(total, offset);
+    if (listError.textContent) shortlist.append(listError);
     if (!cards.length) {
       shortlist.append(element("h2", tr("Нет новых вакансий для отклика", "No new jobs to apply to")),
         element("p", tr("Здесь появятся вакансии из вашей коллекции, на которые вы ещё не откликались.",
@@ -70,10 +87,12 @@ export async function renderPreparedApplications({
     }
     shortlist.append(element("h2", tr("По соответствию профилю", "Best matches first")));
     const list = element("ol", null, "application-choices");
-    for (const job of cards.slice(0, visible)) {
+    list.start = offset + 1;
+    for (const job of cards) {
       const row = element("li");
       const choice = button("", () => {
         if (applying || active?.id === job.id) return;
+        generation++;
         active = job;
         unavailable = false;
         completed = false;
@@ -90,10 +109,7 @@ export async function renderPreparedApplications({
       list.append(row);
     }
     shortlist.append(list);
-    if (cards.length > visible) shortlist.append(button(tr("Показать ещё", "Show more"), () => {
-      visible += 20;
-      showList();
-    }));
+    if (!pagination.element.hidden) shortlist.append(pagination.element);
   }
 
   async function showDetail() {
@@ -178,9 +194,12 @@ export async function renderPreparedApplications({
           resume: draft.resume, letter: draft.letter, sources: draft.sources});
         completed = true;
         cards = cards.filter(item => item.id !== job.id);
+        total--;
         if (isCurrent()) {
           showList();
           showDetail();
+          // A handoff may also exclude other copies of this posting.
+          await updateList(offset);
         }
         await afterApplied(job.id);
       } catch (cause) {
@@ -189,6 +208,7 @@ export async function renderPreparedApplications({
         applying = false;
         page.inert = false;
         check();
+        if (refreshPending) await refresh();
       }
     }
     function editor(kind, label, rows) {
@@ -250,24 +270,56 @@ export async function renderPreparedApplications({
   showList();
   await showDetail();
   if (initialId != null) shortlist.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: "nearest"});
-  return async () => {
-    if (!isCurrent() || applying) return;
+  return refresh;
+
+  function refresh() {
+    refreshPending = applying || navigating;
+    if (!refreshPending) return updateList(offset);
+  }
+
+  async function updateList(start, navigate = false) {
+    if (!isCurrent()) return;
     const request = ++generation;
-    const next = await invoke("prepared_candidates");
-    if (!isCurrent() || applying || generation !== request || snapshot.revision !== next.revision) return;
-    cards = rank(next.cards);
-    if (!completed && active) {
-      const current = cards.find(job => job.id === active.id);
-      if (!current || current.url !== active.url || current.title !== active.title || current.company !== active.company) {
-        // Never replace the target behind an active application button during a background update.
-        unavailable = true;
+    const focusId = navigate || completed ? null : active?.id ?? null;
+    listError.textContent = "";
+    try {
+      const next = await candidates(start, focusId);
+      if (!isCurrent() || generation !== request) return;
+      if (snapshot.revision !== next.revision) {
+        // Never combine drafts with IDs from a restored collection.
         active = undefined;
+        unavailable = true;
+        cards = [];
+        total = offset = 0;
         showDetail();
+      } else {
+        ({cards, offset, total} = next);
+        if (navigate || (!active && !unavailable && cards.length)) {
+          active = cards[0];
+          unavailable = completed = false;
+          showDetail();
+        } else if (!completed && active) {
+          const current = cards.find(job => job.id === active.id);
+          if (!current || current.url !== active.url || current.title !== active.title || current.company !== active.company) {
+            // Never replace the application target during a background update.
+            unavailable = true;
+            active = undefined;
+            showDetail();
+          }
+        }
       }
-    } else if (!active && !unavailable && cards.length) {
-      active = cards[0];
-      showDetail();
+      showList();
+      if (navigate) {
+        page.inert = false;
+        shortlist.scrollTop = 0;
+        shortlist.querySelector("h2").tabIndex = -1;
+        shortlist.querySelector("h2").focus({preventScroll: true});
+      }
+    } catch (cause) {
+      if (!isCurrent() || generation !== request) return;
+      listError.textContent = providerError(cause, lang);
+      showList();
+      shortlist.scrollTop = 0;
     }
-    showList();
-  };
+  }
 }

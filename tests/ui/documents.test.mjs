@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {composeDocument, suggestedCases} from "../../desktop/components/documents.mjs";
+import {composeDocument, renderDocuments, suggestedCases} from "../../desktop/components/documents.mjs";
 import {createDocumentWorkspace} from "../../desktop/components/document-workspace.mjs";
 import {createRewriteState} from "../../desktop/components/ai-draft.mjs";
 
@@ -71,6 +71,79 @@ function memoryStorage() {
     removeItem: key => data.delete(key),
     key: index => [...data.keys()][index] ?? null,
   };
+}
+
+class Element extends EventTarget {
+  children = [];
+  style = {setProperty() {}};
+  classList = {add() {}, toggle() {}};
+  constructor(tagName) { super(); this.tagName = tagName; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  setAttribute() {}
+  focus() {}
+  *visible() {
+    if (this.hidden) return;
+    yield this;
+    for (const child of this.children) yield* child.visible();
+  }
+  button(label) {
+    return [...this.visible()].find(node => node.tagName === "button" && node.textContent === label);
+  }
+}
+
+for (const [lang, edit, improve, read, review, apply] of [
+  ["ru", "Править", "Улучшить с помощью ИИ", "Читать", "Посмотреть правку ИИ", "Применить к черновику"],
+  ["en", "Edit", "Improve with AI", "Read", "Review AI edit", "Apply to draft"],
+]) {
+  test(lang + " general résumé reader requests a single AI edit and waits for acceptance", async t => {
+    const previous = globalThis.document;
+    globalThis.document = {createElement: tag => new Element(tag)};
+    t.after(() => {
+      if (previous === undefined) delete globalThis.document;
+      else globalThis.document = previous;
+    });
+    const content = new Element("main");
+    const storage = memoryStorage();
+    const workspace = createDocumentWorkspace(storage);
+    const body = "Sam\nRust developer";
+    const suggestion = "Sam\nRust engineer";
+    workspace.open(null).editor = {step: "text", kind: "resume", body, sources: [], rewrite: createRewriteState(body)};
+    const calls = [];
+    await renderDocuments(null, {
+      lang, content, toolbar: new Element("header"), workspace, isCurrent: () => true,
+      library: {vacancies: [], cases: []}, aiPreferences: {provider: "codex"},
+      invoke(command, args) {
+        if (command === "list_documents") return [];
+        if (command === "get_profile") return profile;
+        calls.push([command, args]);
+        return suggestion;
+      },
+    });
+    const bar = () => [...content.visible()].find(node => node.className === "reading-bar");
+    assert.ok(bar().button(edit));
+    const request = bar().button(improve);
+    assert.ok(request);
+    assert.equal(request.type, "button");
+    assert.deepEqual(calls, []);
+    await request.onclick();
+    assert.deepEqual(calls, [["ai_rewrite", {provider: "codex", language: lang, model: null, apiKey: null, text: body}]]);
+    const draft = [...content.visible()].find(node => node.tagName === "textarea");
+    assert.equal(draft.value, body);
+    assert.ok([...content.visible()].some(node => node.textContent === suggestion));
+    const reopened = createDocumentWorkspace(storage).open(null).editor;
+    assert.equal(reopened.body, body);
+    assert.equal(reopened.rewrite.proposal, suggestion);
+    content.button(read).onclick();
+    assert.ok(bar().button(edit));
+    await bar().button(review).onclick();
+    assert.equal(calls.length, 1);
+    assert.ok([...content.visible()].some(node => node.textContent === suggestion));
+    content.button(apply).onclick();
+    assert.equal(draft.value, suggestion);
+    assert.equal(createDocumentWorkspace(storage).open(null).editor.body, suggestion);
+    assert.equal(calls.length, 1);
+  });
 }
 
 test("each vacancy reopens its own editor, draft and completed AI suggestion from storage", () => {

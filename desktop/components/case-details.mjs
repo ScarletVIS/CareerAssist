@@ -1,3 +1,5 @@
+import {setSelectOptions, setSelectValue, setSelectDisabled} from "./paged-select.mjs";
+
 export function editCaseDetails(context, reflection, snapshot, id, lang) {
   const t = (ru, en) => lang === "en" ? en : ru;
   const saved = snapshot.caseDetails[id] ?? {};
@@ -17,9 +19,7 @@ export function editCaseDetails(context, reflection, snapshot, id, lang) {
 
   function choice(label, key, options) {
     const input = field(context, label, "select", key);
-    input.add(new Option(t("Не указано", "Unspecified"), ""));
-    for (const [value, text] of options) input.add(new Option(text, String(value)));
-    input.value = String(saved[key] ?? "");
+    setSelectOptions(input, [["", t("Не указано", "Unspecified")], ...options], {lang, label, value: saved[key] ?? ""});
     return input;
   }
 
@@ -30,8 +30,8 @@ export function editCaseDetails(context, reflection, snapshot, id, lang) {
   const project = choice(t("Проект", "Project"), "projectId", projects.map(entry => [entry.id, entry.title]));
   function syncWorkplace() {
     const selected = projects.find(entry => entry.id === Number(project.value));
-    if (selected) workplace.value = String(selected.workplaceId ?? "");
-    workplace.disabled = Boolean(selected);
+    if (selected) setSelectValue(workplace, selected.workplaceId ?? "");
+    setSelectDisabled(workplace, Boolean(selected));
   }
   project.onchange = syncWorkplace;
   syncWorkplace();

@@ -1,6 +1,7 @@
 import {text} from "../i18n.mjs";
 import {formatWorkArrangement, formatWorkLocation, workLocationStatuses} from "./fit.mjs";
 import {createPagination} from "./pagination.mjs";
+import {focusSelect, setSelectOptions, setSelectValue} from "./paged-select.mjs";
 import {vacancyCards, vacancyList, vacancySkillKey, vacancySource} from "./vacancy-cards.mjs";
 
 function node(tag, copy, className) {
@@ -76,6 +77,7 @@ function indexedVacancy(item, lang) {
   const source = vacancySource(item, lang);
   return {
     item, source,
+    company: vacancySkillKey(item.company ?? ""),
     format: formatWorkArrangement(item.workFormat, lang) ? item.workFormat : "",
     skills: new Set(item.skills.map(vacancySkillKey)),
     searchable: vacancySkillKey([item.title, item.company, item.location, ...item.skills].join(" ")),
@@ -102,10 +104,12 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   fields.append(field(tr("Поиск", "Search"), search));
 
   const selects = [
+    ["company", tr("Компания", "Company"), tr("Все компании", "All companies")],
     ["source", t("vacancySource"), tr("Все источники", "All sources")],
     ["format", tr("Формат работы", "Work format"), tr("Любой формат", "Any format")],
     ["workLocation", t("vacancyWorkLocation"), tr("Все варианты", "All locations")],
     ["skill", tr("Навык", "Skill"), tr("Любой навык", "Any skill")],
+    ["scoreAbove", t("vacancyFit"), tr("Не важно", "Any score")],
   ].map(([key, label, defaultLabel]) => {
     const input = node("select");
     input.onchange = () => {
@@ -113,12 +117,15 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       renderFirstPage();
     };
     fields.append(field(label, input));
-    return {key, defaultLabel, input};
+    return {key, label, defaultLabel, input};
   });
   const skillFilter = selects.find(({key}) => key === "skill").input;
   const reset = button(tr("Сбросить фильтры", "Clear filters"), () => {
     filters.query = search.value = "";
-    for (const {key, input} of selects) filters[key] = input.value = "";
+    for (const {key, input} of selects) {
+      filters[key] = "";
+      setSelectValue(input, "");
+    }
     search.focus();
     renderFirstPage();
   }, "vacancy-reset");
@@ -193,9 +200,9 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   function onSkill(name) {
     const value = vacancySkillKey(name);
     filters.skill = filters.skill === value ? "" : value;
-    skillFilter.value = filters.skill;
+    setSelectValue(skillFilter, filters.skill);
     renderFirstPage();
-    skillFilter.focus();
+    focusSelect(skillFilter);
   }
 
   function formatCount(amount) {
@@ -206,11 +213,14 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
 
   function render(focusId) {
     const query = vacancySkillKey(filters.query).split(" ").filter(Boolean);
+    const scoreAbove = Number(filters.scoreAbove);
     const filtered = vacancies.filter(row =>
+      (!filters.company || row.company === filters.company) &&
       (!filters.source || row.source.key === filters.source) &&
       (!filters.format || row.format === filters.format) &&
       (!filters.workLocation || row.item.workLocation === filters.workLocation) &&
       (!filters.skill || row.skills.has(filters.skill)) &&
+      (!filters.scoreAbove || (row.item.score != null && row.item.score > scoreAbove)) &&
       query.every(term => row.searchable.includes(term)));
     const focusedVacancy = focusId?.match(/^vacancy-(?:open|skill)-(-?\d+)(?:-|$)/)?.[1];
     const focusIndex = focusedVacancy == null ? -1 : filtered.findIndex(({item}) => String(item.id) === focusedVacancy);
@@ -244,25 +254,27 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
     const focusId = returnFocusId == null ? document.activeElement?.id : `vacancy-open-${returnFocusId}`;
     vacancies = items.map(item => indexedVacancy(item, lang));
     const sources = new Map();
+    const companies = new Map();
     const formats = new Map();
     const skills = new Map();
-    for (const {item, source, format} of vacancies) {
+    for (const {item, source, format, company} of vacancies) {
+      if (company && !companies.has(company)) companies.set(company, item.company.trim().replace(/\s+/gu, " "));
       sources.set(source.key, source.label);
       if (format) formats.set(format, formatWorkArrangement(format, lang));
       for (const name of item.skills) skills.set(vacancySkillKey(name), name);
     }
     const workLocations = new Map(workLocationStatuses.map(key => [key, formatWorkLocation(key, lang)]));
-    const choices = {source: sources, format: formats, workLocation: workLocations, skill: skills};
-    for (const {key, defaultLabel, input} of selects) {
+    const scoreAbove = new Map([50, 75].map(value => [String(value), tr(`Больше ${value}`, `Above ${value}`)]));
+    const choices = {company: companies, source: sources, format: formats, workLocation: workLocations, skill: skills, scoreAbove};
+    for (const {key, label, defaultLabel, input} of selects) {
       const list = choices[key];
       if (vacancies.length && filters[key] && !list.has(filters[key])) {
         filters[key] = "";
         resetPagination();
       }
       const options = [...list];
-      if (key !== "workLocation") options.sort(([, left], [, right]) => collator.compare(left, right));
-      input.replaceChildren(new Option(defaultLabel, ""), ...options.map(([value, label]) => new Option(label, value)));
-      input.value = filters[key];
+      if (key !== "workLocation" && key !== "scoreAbove") options.sort(([, left], [, right]) => collator.compare(left, right));
+      setSelectOptions(input, [["", defaultLabel], ...options], {label, lang, value: filters[key] ?? ""});
     }
     render(/^vacancy-(open|skill)-/.test(focusId) ? focusId : null);
   }

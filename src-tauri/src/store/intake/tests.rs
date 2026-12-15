@@ -10,6 +10,8 @@ fn draft(url: &str) -> Draft {
         skills: vec!["Rust".into(), "SQL".into()],
         description: "Build local tools".into(),
         url: url.into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     }
 }
@@ -557,6 +559,7 @@ fn backup_checks_source_references_and_accepts_v3_without_intake() {
     let mut old = raw;
     old.as_object_mut().unwrap().remove("experience");
     old["version"] = json!(3);
+    old.as_object_mut().unwrap().remove("publicationHistory");
     old.as_object_mut().unwrap().remove("intakeSources");
     backup::restore(&mut db, &old.to_string()).unwrap();
     assert!(source(&db, id).unwrap().is_none());
@@ -585,6 +588,10 @@ fn reviewed_import_migrates_reopens_and_deduplicates_using_original_input() {
     let legacy_report = store::report(&mut db, legacy_id).unwrap();
     let mut legacy_backup: Value = serde_json::from_str(&backup::export(&mut db).unwrap()).unwrap();
     legacy_backup["version"] = json!(7);
+    legacy_backup
+        .as_object_mut()
+        .unwrap()
+        .remove("publicationHistory");
     drop_v10_tables(&db);
     db.execute_batch(
         "ALTER TABLE vacancy_intake DROP COLUMN analysis;
@@ -606,6 +613,8 @@ fn reviewed_import_migrates_reopens_and_deduplicates_using_original_input() {
         skills: vec!["Rust".into()],
         description: format!("Reviewed text\n{}", "Details. ".repeat(300)),
         url: "https://jobs.example/corrected".into(),
+        application_url: None,
+        published_at: None,
         metadata: Some(Metadata {
             location: "Tomsk".into(),
             work_format: "hybrid".into(),
@@ -708,5 +717,27 @@ fn invalid_requirements_or_oversized_analysis_roll_back_reviewed_import() {
     ] {
         assert!(save_review(&mut db, &item, review).is_err());
         assert_eq!(backup::export(&mut db).unwrap(), before);
+    }
+}
+
+#[test]
+fn numbered_positions_in_one_telegram_post_keep_their_own_histories() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let original = Draft {
+        description: POSTING.into(),
+        ..draft("https://t.me/example_jobs/42")
+    };
+    let first = save(&mut db, &original).unwrap().id;
+    let mut second = original.clone();
+    second.url.push_str("?n=2");
+    let other = save(&mut db, &second).unwrap().id;
+    assert_ne!(first, other);
+    second.url.push_str("&single");
+    assert_eq!(save(&mut db, &second).unwrap().id, other);
+    for id in [first, other] {
+        assert_eq!(
+            store::publications::history(&db, Some(id)).unwrap().len(),
+            1
+        );
     }
 }

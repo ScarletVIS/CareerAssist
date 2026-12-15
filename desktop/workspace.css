@@ -120,3 +120,25 @@
   .settings-appearance>.workspace-form,.settings-whisper-path{grid-template-columns:minmax(0,1fr)}
   .settings-whisper-path>button{justify-self:start}
 }
+
+/* Google Identity light button. Official icon from developers.google.com/static/identity/images/g-logo.png. */
+.workspace-form button.gmail-google-sign-in {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid #747775;
+  border-radius: 4px;
+  background: #fff;
+  color: #1f1f1f;
+  font: 500 14px/1.4 Roboto, Arial, sans-serif;
+}
+.workspace-form button.gmail-google-sign-in::before {
+  content: "";
+  flex: 0 0 20px;
+  height: 20px;
+  background: url("google-g.png") center / contain no-repeat;
+}
+.workspace-form button.gmail-google-sign-in:enabled:hover { box-shadow: 0 1px 3px #3c40434d; }

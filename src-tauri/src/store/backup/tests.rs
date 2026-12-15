@@ -243,6 +243,8 @@ fn channels_and_repeated_analysis_round_trip_with_the_original_vacancy_id() {
         skills: Vec::new(),
         description: "Maintain the Rust release tools used by the platform team.".into(),
         url: "https://t.me/example_jobs/40".into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     };
     telegram_channels::complete(&mut source, &check, 1001, Ok(std::slice::from_ref(&post)))
@@ -293,6 +295,8 @@ fn telegram_schedule_round_trip_preserves_stop_and_retry_state_and_accepts_v9() 
         skills: Vec::new(),
         description: "Maintain the Rust release tools used by the platform team.".into(),
         url: "https://t.me/example_jobs/40".into(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     };
     telegram_channels::complete(&mut source, &check, 1001, Ok(std::slice::from_ref(&post)))
@@ -466,6 +470,7 @@ fn v4_restores_imported_vacancy_without_skills_and_replaces_new_experience() {
     intake::save(&mut db, &draft).unwrap();
     let mut old: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
     old["version"] = json!(4);
+    old.as_object_mut().unwrap().remove("publicationHistory");
     old.as_object_mut().unwrap().remove("experience");
 
     experience::save(

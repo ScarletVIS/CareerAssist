@@ -1,4 +1,5 @@
 import {providerError} from "./ai-draft.mjs";
+import {setSelectOptions, setSelectValue, setSelectDisabled, focusSelect} from "./paged-select.mjs";
 import {buildImportReview} from "./cv-import.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {text as uiText} from "../i18n.mjs";
@@ -41,7 +42,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   confirmReset.setAttribute("aria-labelledby", resetPrompt.id);
   const cancelReset = button(null, () => {
     confirmReset.hidden = true;
-    (switchToId == null ? restart : historySelect).focus();
+    if (switchToId == null) restart.focus(); else focusSelect(historySelect);
   });
   const confirm = button(null, () => openChat(switchToId, switchDraft), "primary");
   confirmReset.append(resetPrompt, cancelReset, confirm);
@@ -106,19 +107,13 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   let switchToId, switchDraft, proposal, reviewMatches, reviewEdited = false, pendingReply;
   let operation = "", mayReload = false;
   function renderHistory() {
-    const placeholder = node("option", chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet"));
-    placeholder.value = "";
-    placeholder.disabled = true;
-    historySelect.replaceChildren(placeholder, ...chats.map(({id, title}) => {
-      const option = node("option", title);
-      option.value = String(id);
-      return option;
-    }));
-    syncHistorySelection();
+    const placeholder = chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet");
+    setSelectOptions(historySelect, [["", placeholder, true], ...chats.map(({id, title}) => [id, title])],
+      {lang, label:tr("История чатов", "Chat history"), value:mayReload ? "" : id ?? ""});
   }
 
   function syncHistorySelection() {
-    historySelect.value = !mayReload && chats.some(item => item.id === id) ? String(id) : "";
+    setSelectValue(historySelect, !mayReload && chats.some(item => item.id === id) ? id : "");
   }
 
   function setChatList(list) {
@@ -149,7 +144,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     empty.hidden = Boolean(chat || operation === "reply" || operation === "write");
     restart.hidden = !chat && !input.value.trim() && operation !== "reply" && operation !== "write";
     restart.disabled = busy;
-    historySelect.disabled = busy || !chats.length;
+    setSelectDisabled(historySelect, busy || !chats.length);
     form.hidden = reviewing || Boolean(chat?.saved);
     providerBar.hidden = form.hidden;
     input.readOnly = busy;

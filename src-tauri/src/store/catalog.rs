@@ -1,8 +1,34 @@
+mod exchange;
+pub(super) use exchange::{backfill_exchange_keys, matching_posting, reindex};
+pub(crate) use exchange::{existing_id, pending_id, shared_id};
+
 use super::{Job, Result, write_job};
 use crate::catalog::normalized_site;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+// Queue queries use alias p. LinkedIn and hh.ru collectors already emit canonical
+// posting URLs. Compare only complete URL keys, never a description prefix.
+pub(super) const NOT_IMPORTED: &str = "NOT EXISTS(
+    SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url
+) AND NOT EXISTS(
+    SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url
+) AND NOT (
+    (p.url GLOB 'https://www.linkedin.com/jobs/view/[0-9]*'
+     OR p.url GLOB 'https://hh.ru/vacancy/[0-9]*'
+     OR p.url GLOB 'https://t.me/*/[0-9]*'
+     OR p.url GLOB 'https://jobs.lever.co/*/????????-????-????-????-????????????'
+     OR p.url GLOB 'https://jobs.eu.lever.co/*/????????-????-????-????-????????????'
+     OR p.url GLOB 'https://jobs.ashbyhq.com/*/????????-????-????-????-????????????'
+     OR p.url GLOB 'https://boards.greenhouse.io/*/jobs/[0-9]*'
+     OR p.url GLOB 'https://job-boards.greenhouse.io/*/jobs/[0-9]*'
+     OR p.url GLOB 'https://job-boards.eu.greenhouse.io/*/jobs/[0-9]*')
+    AND EXISTS(
+        SELECT 1 FROM vacancy_exchange_key k WHERE k.kind='url' AND k.value=p.url
+        UNION ALL SELECT 1 FROM vacancy_publication h WHERE h.source=p.url
+    )
+)";
 
 #[derive(Serialize)]
 pub(crate) struct Imported {
@@ -41,15 +67,16 @@ impl Source {
         Ok(())
     }
 
-    fn insert(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    fn insert(&self, tx: &Transaction<'_>) -> Result<()> {
         tx.execute(
             "INSERT INTO catalog_vacancy(site,remote_id,vacancy_id,description,url) VALUES(?1,?2,?3,?4,?5)",
             params![self.site, self.remote_id, self.vacancy_id, self.description, self.url],
         )?;
-        Ok(())
+        exchange::index_source(tx, self.vacancy_id, &self.description, self.url.as_deref())
     }
 }
 
+#[cfg(test)]
 pub(crate) fn import(
     conn: &mut Connection,
     site: &str,
@@ -58,42 +85,71 @@ pub(crate) fn import(
     description: &str,
     url: Option<&str>,
 ) -> Result<Imported> {
+    import_dated(conn, site, remote_id, job, description, url, None)
+}
+
+pub(crate) fn import_dated(
+    conn: &mut Connection,
+    site: &str,
+    remote_id: i64,
+    job: Job,
+    description: &str,
+    url: Option<&str>,
+    published: Option<&str>,
+) -> Result<Imported> {
     let site = normalized_site(site)?;
     if !(1..=super::MAX_SAFE_ID).contains(&remote_id) || job.id.is_some() {
         return Err("Недопустимый ID вакансии каталога. / Invalid catalog vacancy ID.".into());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let existing = tx
-        .query_row(
-            "SELECT vacancy_id FROM catalog_vacancy WHERE site=?1 AND remote_id=?2",
-            params![site, remote_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?;
-    let imported = match existing {
-        Some(id) => Imported { id, existing: true },
-        None => {
-            let id = write_job(&tx, &job, false)?;
-            let source = Source {
-                site,
-                remote_id,
-                vacancy_id: id,
-                description: description.to_owned(),
-                url: url
-                    .map(str::trim)
-                    .filter(|url| !url.is_empty())
-                    .map(str::to_owned),
-            };
-            source.check()?;
-            source.insert(&tx)?;
-            Imported {
-                id,
-                existing: false,
-            }
-        }
+    let url = url.map(str::trim).filter(|url| !url.is_empty());
+    let existing = existing_id(
+        &tx,
+        &site,
+        remote_id,
+        &job.title,
+        &job.company,
+        description,
+        url,
+    )?;
+    let id = match existing {
+        Some(id) => id,
+        None => write_job(&tx, &job, false)?,
     };
+    // Preserve the first mapping on a site even if it serves the same posting
+    // under another ID. Import is never an acknowledgement of a pending POST.
+    if !reserved(&tx, &site, id)? {
+        super::publications::record(&tx, id, url, published, Some((&site, remote_id)))?;
+        let source = Source {
+            site,
+            remote_id,
+            vacancy_id: id,
+            description: description.to_owned(),
+            url: url.map(str::to_owned),
+        };
+        source.check()?;
+        source.insert(&tx)?;
+    } else if linked_id(&tx, &site, id)?.is_some() {
+        super::publications::record(&tx, id, url, published, Some((&site, remote_id)))?;
+    }
+    if let Some(url) = url {
+        super::vacancy_searches::record_pending_days(&tx, id, url)?;
+    }
     tx.commit()?;
-    Ok(imported)
+    Ok(Imported {
+        id,
+        existing: existing.is_some(),
+    })
+}
+
+pub(crate) fn reserved(conn: &Connection, site: &str, id: i64) -> Result<bool> {
+    let site = normalized_site(site)?;
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_vacancy WHERE site=?1 AND vacancy_id=?2)
+             OR EXISTS(SELECT 1 FROM publication_pending WHERE site=?1 AND vacancy_id=?2)",
+        params![site, id],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn linked_id(conn: &Connection, site: &str, local_id: i64) -> Result<Option<i64>> {
@@ -107,6 +163,7 @@ pub(crate) fn linked_id(conn: &Connection, site: &str, local_id: i64) -> Result<
         .optional()?)
 }
 
+#[cfg(test)]
 pub(crate) fn link_snapshot(
     conn: &mut Connection,
     site: &str,
@@ -115,10 +172,36 @@ pub(crate) fn link_snapshot(
     description: &str,
     url: Option<&str>,
 ) -> Result<()> {
+    link_verified(
+        conn,
+        site,
+        local_id,
+        remote_id,
+        Snapshot {
+            description,
+            url,
+            published: None,
+        },
+    )
+}
+
+pub(crate) fn link_verified(
+    conn: &mut Connection,
+    site: &str,
+    local_id: i64,
+    remote_id: i64,
+    snapshot: Snapshot<'_>,
+) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    link_in(&tx, site, local_id, remote_id, description, url)?;
+    link_in(&tx, site, local_id, remote_id, snapshot)?;
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) struct Snapshot<'a> {
+    pub description: &'a str,
+    pub url: Option<&'a str>,
+    pub published: Option<&'a str>,
 }
 
 pub(crate) fn link_claim(
@@ -127,8 +210,7 @@ pub(crate) fn link_claim(
     local_id: i64,
     remote_id: i64,
     claim: &str,
-    description: &str,
-    url: Option<&str>,
+    snapshot: Snapshot<'_>,
 ) -> Result<()> {
     let site = normalized_site(site)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -141,7 +223,7 @@ pub(crate) fn link_claim(
     if !active {
         return Err("Локальная операция публикации изменилась. Сверьте результат с сайтом. / Publication changed locally. Check the catalog.".into());
     }
-    link_in(&tx, &site, local_id, remote_id, description, url)?;
+    link_in(&tx, &site, local_id, remote_id, snapshot)?;
     tx.commit()?;
     Ok(())
 }
@@ -151,9 +233,13 @@ fn link_in(
     site: &str,
     local_id: i64,
     remote_id: i64,
-    description: &str,
-    url: Option<&str>,
+    snapshot: Snapshot<'_>,
 ) -> Result<()> {
+    let Snapshot {
+        description,
+        url,
+        published,
+    } = snapshot;
     let source = Source {
         site: normalized_site(site)?,
         remote_id,
@@ -167,10 +253,32 @@ fn link_in(
     source.check()?;
     match linked_id(tx, &source.site, local_id)? {
         Some(previous) if previous == remote_id => {
+            // A corrected catalog link supersedes an unconfirmed observation
+            // made from that snapshot alone. Preserve dated and local evidence.
+            let old_url: Option<String> = tx.query_row(
+                "SELECT url FROM catalog_vacancy WHERE site=?1 AND vacancy_id=?2",
+                params![source.site, local_id],
+                |r| r.get(0),
+            )?;
+            if let Some(key) = old_url
+                .as_deref()
+                .and_then(crate::catalog_identity::url_key)
+                && Some(&key) != url.and_then(crate::catalog_identity::url_key).as_ref()
+            {
+                tx.execute(
+                    "DELETE FROM vacancy_publication WHERE vacancy_id=?1
+                    AND source=?2 AND confirmed=0 AND NOT EXISTS (
+                        SELECT 1 FROM vacancy_intake WHERE vacancy_id=?1
+                        UNION ALL SELECT 1 FROM catalog_vacancy WHERE vacancy_id=?1 AND site<>?3
+                    )",
+                    params![local_id, key, source.site],
+                )?;
+            }
             tx.execute(
                 "UPDATE catalog_vacancy SET description=?1,url=?2 WHERE site=?3 AND vacancy_id=?4",
                 params![source.description, source.url, source.site, local_id],
             )?;
+            exchange::reindex(tx, local_id)?;
         }
         Some(_) => return Err(
             "У вакансии уже есть другой ID на этом сайте. / Vacancy has another ID on this site."
@@ -178,6 +286,13 @@ fn link_in(
         ),
         None => source.insert(tx)?,
     }
+    super::publications::record(
+        tx,
+        local_id,
+        source.url.as_deref(),
+        published,
+        Some((&source.site, remote_id)),
+    )?;
     tx.execute(
         "DELETE FROM publication_pending WHERE site=?1 AND vacancy_id=?2",
         params![source.site, local_id],

@@ -153,6 +153,15 @@ pub(crate) async fn verify_code(site: &str, email: &str, code: &str) -> Result<S
     access_token(&bytes)
 }
 
+pub(crate) async fn logout(site: &str, token: &str) -> Result<(), String> {
+    let request = token_header(client()?.post(endpoint(site, "auth/logout")?), token)?;
+    match send(request).await {
+        Ok(_) => Ok(()),
+        Err(reason) if reason == AUTH => Ok(()),
+        Err(reason) => Err(reason),
+    }
+}
+
 fn access_token(bytes: &[u8]) -> Result<String, String> {
     let reply: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_DATA)?;
     match reply["result"].as_str() {
@@ -178,6 +187,9 @@ pub(crate) struct CatalogPage {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CatalogEntry {
+    pub published_at: Option<String>,
+    pub local_id: Option<i64>,
+    pub linked: bool,
     pub id: i64,
     pub title: String,
     pub company: String,
@@ -188,6 +200,8 @@ pub(crate) struct CatalogEntry {
 
 #[derive(Deserialize)]
 struct VacancyResource {
+    #[serde(rename = "publishedAt")]
+    published_at: Option<String>,
     id: i64,
     title: String,
     company: Option<String>,
@@ -213,6 +227,12 @@ impl VacancyResource {
             }
         }
         Ok(CatalogEntry {
+            published_at: self
+                .published_at
+                .as_deref()
+                .and_then(crate::store::publications::date),
+            local_id: None,
+            linked: false,
             id: self.id,
             title: self.title,
             company: self.company.unwrap_or_default(),
@@ -284,9 +304,34 @@ pub(crate) async fn detail(site: &str, token: &str, id: i64) -> Result<CatalogEn
     }
     let url = endpoint(site, &format!("vacancies/{id}"))?;
     let bytes = send(token_header(client()?.get(url), token)?).await?;
-    let mut reply: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_DATA)?;
-    public_entry(reply["data"].take())?
-        .filter(|e| e.id == id)
+    let entry = read_detail(&bytes)?;
+    if entry.id != id {
+        return Err(INVALID_DATA.into());
+    }
+    Ok(entry)
+}
+
+fn detail_resource(bytes: &[u8]) -> Result<Value, String> {
+    let mut root: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_DATA)?;
+    Ok(root.get_mut("data").map(Value::take).unwrap_or(root))
+}
+
+// A newly published record may be hidden from its author if they have a private
+// copy. Only accept this as a receipt for their own POST, never for listing/import.
+pub(crate) fn publication_receipt(bytes: &[u8]) -> Result<CatalogEntry, String> {
+    let row = detail_resource(bytes)?;
+    if row["isPrivate"] != false
+        || !(row["isHidden"] == false || (row["isHidden"] == true && row["isMine"] == true))
+    {
+        return Err(INVALID_DATA.into());
+    }
+    serde_json::from_value::<VacancyResource>(row)
+        .map_err(|_| INVALID_DATA)?
+        .into_entry()
+}
+
+fn read_detail(bytes: &[u8]) -> Result<CatalogEntry, String> {
+    public_entry(detail_resource(bytes)?)?
         .ok_or_else(|| "Общая вакансия недоступна. / This shared vacancy is unavailable.".into())
 }
 

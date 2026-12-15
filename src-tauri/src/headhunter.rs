@@ -260,6 +260,12 @@ struct Status {
 #[serde(rename_all = "camelCase")]
 struct Vacancy {
     vacancy_id: u64,
+    #[serde(default)]
+    publication_time: serde_json::Value,
+    #[serde(default)]
+    publication_date: serde_json::Value,
+    #[serde(default, alias = "published_at")]
+    published_at: serde_json::Value,
     name: String,
     company: Option<Name>,
     area: Option<Name>,
@@ -274,6 +280,8 @@ struct Vacancy {
     #[serde(default)]
     closed_for_applicants: bool,
     status: Option<Status>,
+    #[serde(alias = "response_url", alias = "respondUrl")]
+    response_url: Option<String>,
     description: Option<String>,
     snippet: Option<Snippet>,
     #[serde(default)]
@@ -336,6 +344,34 @@ impl Vacancy {
             return None;
         }
         let metadata = self.metadata();
+        let published_at = [
+            &self.publication_time,
+            &self.publication_date,
+            &self.published_at,
+        ]
+        .into_iter()
+        .find_map(|value| {
+            crate::boards::publication_day(value)
+                .or_else(|| crate::boards::publication_day(&value["@date"]))
+                .or_else(|| crate::boards::publication_day(&value["@timestamp"]))
+        });
+        let raw_description = self
+            .description
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| {
+                let snippet = self.snippet.as_ref();
+                std::borrow::Cow::Owned(format!(
+                    "{}\n{}",
+                    snippet.and_then(|s| s.req.as_deref()).unwrap_or_default(),
+                    snippet.and_then(|s| s.resp.as_deref()).unwrap_or_default()
+                ))
+            });
+        let application_url = crate::external_apply::destination::from_posting(
+            self.response_url.as_deref(),
+            &raw_description,
+            &self.name,
+        );
         let description = match self.description {
             Some(full) => plain(&full),
             None => {
@@ -355,6 +391,8 @@ impl Vacancy {
             description,
             url: vacancy_url(self.vacancy_id),
             skills: self.key_skills,
+            application_url,
+            published_at,
             metadata,
         })
     }

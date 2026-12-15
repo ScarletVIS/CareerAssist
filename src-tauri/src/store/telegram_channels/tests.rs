@@ -11,6 +11,8 @@ fn listing(channel: &str, post_id: i64, description: &str) -> Draft {
         url: format!("https://t.me/{channel}/{post_id}"),
         company: String::new(),
         skills: Vec::new(),
+        application_url: None,
+        published_at: None,
         metadata: None,
     }
 }
@@ -135,6 +137,12 @@ fn one_copy_enters_the_inbox_across_channels_and_manual_import_resolves_it() {
     assert_eq!(pending(&conn, "platform_jobs").unwrap(), [unrelated]);
     let import = intake::save(&mut conn, &mirror).unwrap();
     assert!(!import.existing);
+    assert_eq!(
+        store::publications::history(&conn, Some(import.id))
+            .unwrap()
+            .len(),
+        2
+    );
     assert!(pending(&conn, "engineering_jobs").unwrap().is_empty());
     assert_eq!(list(&conn).unwrap()[0].pending, 0);
     assert!(intake::save(&mut conn, &original).unwrap().existing);
@@ -210,7 +218,8 @@ fn backup_preserves_pending_and_dismissed_url_markers() {
     let channel = "engineering_jobs";
     save(&conn, channel, 5, "", true).unwrap();
     let check = begin(&conn, channel, 23, true).unwrap().unwrap();
-    let kept = listing(channel, 13, LONG);
+    let mut kept = listing(channel, 13, LONG);
+    kept.published_at = Some("2026-12-01".into());
     let dismissed = listing(channel, 12, "Platform intern");
     let copy = listing(channel, 14, LONG);
     let drafts = [kept.clone(), dismissed.clone(), copy];
@@ -308,4 +317,122 @@ fn automatic_post_outcomes_persist_and_only_unfinished_posts_retry() {
     save(&conn, channel, 15, "", true).unwrap();
     assert!(finish_post(&mut conn, &retry, &unfinished, None).is_err());
     assert_eq!(pending(&conn, channel).unwrap(), [unfinished]);
+}
+
+#[test]
+fn copies_seen_before_import_keep_their_publication_days_after_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("channels.sqlite3");
+    let mut conn = store::open(&path).unwrap();
+    let mut first = listing("engineering_jobs", 11, LONG);
+    first.published_at = Some("2026-12-01".into());
+    let mut repeat = listing("engineering_jobs", 12, LONG);
+    repeat.published_at = Some("2026-12-02T21:05:00+07:00".into());
+    let mut mirror = listing("platform_jobs", 20, &LONG.to_uppercase());
+    mirror.published_at = Some("2026-12-03".into());
+    for (channel, batch) in [
+        ("engineering_jobs", vec![first.clone(), repeat]),
+        ("platform_jobs", vec![mirror.clone()]),
+    ] {
+        save(&conn, channel, 5, "", true).unwrap();
+        let check = begin(&conn, channel, 10, true).unwrap().unwrap();
+        complete(&mut conn, &check, 11, Ok(&batch)).unwrap();
+    }
+    drop(conn);
+    let mut conn = store::open(&path).unwrap();
+    let backup = store::backup::export(&mut conn).unwrap();
+    let mut restored = open();
+    store::backup::restore(&mut restored, &backup).unwrap();
+    assert_eq!(
+        pending(&restored, "engineering_jobs").unwrap(),
+        [first.clone()]
+    );
+    assert!(pending(&restored, "platform_jobs").unwrap().is_empty());
+
+    restored
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_copy BEFORE INSERT ON vacancy_publication
+         WHEN NEW.source='https://t.me/platform_jobs/20' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    assert!(intake::save(&mut restored, &first).is_err());
+    assert_eq!(store::backup::export(&mut restored).unwrap(), backup);
+    restored.execute_batch("DROP TRIGGER reject_copy").unwrap();
+    let id = intake::save(&mut restored, &first).unwrap().id;
+    assert!(pending(&restored, "engineering_jobs").unwrap().is_empty());
+    let history = store::publications::history(&restored, Some(id)).unwrap();
+    let events = serde_json::to_value(&history).unwrap();
+    assert_eq!(
+        events,
+        serde_json::json!([
+            {"vacancyId":id,"source":mirror.url,"day":"2026-12-03","confirmed":true},
+            {"vacancyId":id,"source":"https://t.me/engineering_jobs/12","day":"2026-12-02","confirmed":true},
+            {"vacancyId":id,"source":first.url,"day":"2026-12-01","confirmed":true}
+        ])
+    );
+    assert!(intake::save(&mut restored, &mirror).unwrap().existing);
+    assert_eq!(
+        store::publications::history(&restored, Some(id)).unwrap(),
+        history
+    );
+}
+
+#[test]
+fn repeated_telegram_posts_extend_the_history_without_reopening_the_vacancy() {
+    let mut conn = open();
+    let channel = "engineering_jobs";
+    save(&conn, channel, 5, "", true).unwrap();
+    let mut first = listing(channel, 11, LONG);
+    first.published_at = Some("2026-12-01".into());
+    let id = intake::save(&mut conn, &first).unwrap().id;
+    let mut next = listing(channel, 12, LONG);
+    next.published_at = Some("2026-12-02".into());
+    for now in [10, 20] {
+        let check = begin(&conn, channel, now, true).unwrap().unwrap();
+        let counts = complete(&mut conn, &check, now, Ok(std::slice::from_ref(&next))).unwrap();
+        assert_eq!(
+            counts,
+            ScanResult {
+                added: 0,
+                existing: 1
+            }
+        );
+    }
+    assert_eq!(
+        store::publications::history(&conn, Some(id)).unwrap().len(),
+        2
+    );
+    assert!(pending(&conn, channel).unwrap().is_empty());
+    assert!(store::vacancy_inbox::snapshot(&conn).unwrap().is_empty());
+}
+
+#[test]
+fn an_unrelated_review_link_cannot_claim_a_pending_post_as_a_republication() {
+    let mut db = open();
+    let channel = "engineering_jobs";
+    save(&db, channel, 5, "", true).unwrap();
+    let check = begin(&db, channel, 5, true).unwrap().unwrap();
+    let first = listing(channel, 42, LONG);
+    let other = listing(channel, 43, "A completely separate role");
+    let id = intake::save(&mut db, &first).unwrap().id;
+    complete(&mut db, &check, 6, Ok(std::slice::from_ref(&other))).unwrap();
+    let duplicate = intake::save_review(
+        &mut db,
+        &Draft {
+            url: other.url.clone(),
+            ..first.clone()
+        },
+        Review {
+            original: Some(&first),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(duplicate.id, id);
+    assert_eq!(
+        store::publications::history(&db, Some(id)).unwrap().len(),
+        1
+    );
+    assert_eq!(find_duplicate(&db, &other).unwrap(), None);
+    assert!(is_pending(&db, &check, &other.url).unwrap());
 }

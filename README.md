@@ -45,8 +45,13 @@ In **Vacancies**, switch between **List** and **Cards**. Search and filters work
 ### Profile, job fit, and backups
 
 - **Profile** stores your name, professional headline, experience, job preferences, target roles and levels, contacts, languages and certificates, and education. Open **Profile → General résumé** and select **Compose general résumé** to draft one from your profile. You can include selected cases, edit the text, and save a version.
+- **Reading by section.** Hover over a mark to the left of a document to preview a section or click to jump to it. Use A− and A+ to adjust the font size. In a draft, select **Edit** to change the original text and **Read** to return to the formatted view.
 - **CV import** is available from Profile and Experience. Choose a searchable PDF, DOCX, TXT, or Markdown file up to 5 MB, or paste the text. **Analyze CV** sends the displayed text to the configured AI provider. Review the proposed fields, edit them, and select what to save. The import fills blank profile fields and adds skills, workplaces, projects, cases, and achievements to their respective sections. For a scan, extract the text first and paste it into the import dialog.
 - **Add experience with AI.** Open AI chat in the sidebar and describe your work in your own words. AI can ask about your role, actions, or results and draft experience records. Review and edit those records, then select what to save.
+- **Ready to apply.** Under **Applications → Ready to apply**, review jobs ranked by fit, edit the tailored résumé and cover letter, copy them or save DOCX files. **Apply** opens the posting and immediately marks the application in your tracker. Complete submission on the employer’s site.
+- **Gmail replies.** Under **Applications → Gmail**, select **Sign in with Google**, choose an account in your browser and allow read access to Gmail. CareerAssist checks incoming headers every ten minutes and marks matching applications as having a reply. Sign-in requires a build with a [configured Google client](docs/blueprints/components.md#ответы-из-gmail).
+- **Automatic applications.** In **Applications → Automatic applications**, choose an active hh.ru search and a saved general résumé, set your contact details and daily limit, then enable submissions. While the app is running, it checks employer forms linked from new postings and logs each outcome. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
+- **Telegram applications.** Set a public channel, text filter, and interval in **Scheduled search**. In **Applications → Telegram applications**, connect your personal account, choose the channel, a saved general résumé, and a daily limit, then enable submissions. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
 - **Job fit** uses your profile and case skills, experience, languages, location and work arrangement, compensation, and seniority. Enter experience in months and use gross pay, currency, and pay period for compensation comparisons. The report takes your city and preferred work arrangement from your profile.
 - **JSON import** accepts jobAssist v2 [vacancy](examples/vacancy.json) and [experience](examples/experience.json) files. Review the records and skills before importing. Workplaces and projects are imported as cases. The desktop report uses required skills. Experience requirements, alternatives, and preferred skills appear in the preview for you to review. Exact duplicates are skipped.
 - **Backups** export your collection to a portable JSON file. Check the record counts before restoring a backup, which replaces the entire local collection, including your profile, preferences, applications, history, document versions, vacancy chats, and catalog links. To add records to your current collection, use the jobAssist import.
@@ -75,10 +80,16 @@ CareerAssist sends posting text to your configured AI provider, extracts skills 
 
 ### jobAssist catalog
 
-1. In **Vacancies → + → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. The connection lasts while the catalog screen is open. Reports and documents are available without a site account.
+1. In **Vacancies → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. You can switch sections and stay signed in until you sign out, close the app, or the token expires. Reports and documents are available without a site account.
 2. Select **View vacancy** to check the description, source, and required skills. Add any missing skill and select **Add to my vacancies**. For multiple pages, select **Import from all pages** and confirm your selection. Import vacancies with no recognized required skills individually. Previously imported vacancies retain local edits.
 3. To share a vacancy, open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
 4. If the connection drops after publishing, check the catalog. You can link an existing catalog entry to your local record by its ID. If you cannot find the entry, you can explicitly confirm a retry. [Catalog sharing (in Russian)](docs/blueprints/sharing.md)
+
+### Reposts and filters
+
+Use **Company** to narrow your collection alongside other filters. You can search long lists and scroll to load more options.
+
+Open a vacancy to see **Publication history**. A recognized repost adds evidence to the timeline while keeping the original position, edits and application status. “First seen” marks when CareerAssist discovered a link with no publication date. Scanning the same link again adds no entry unless the source supplies a new publication day. History covers known observations only. Reposts alone cannot establish whether a vacancy is genuine.
 
 ## Optional AI assistance
 

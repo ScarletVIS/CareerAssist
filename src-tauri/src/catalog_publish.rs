@@ -1,11 +1,12 @@
 //! Publish a previewed snapshot through the site's shared-vacancy API.
-use crate::{Db, catalog, store, with_db};
+use crate::{Db, catalog, catalog_identity, store, with_db};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 static PUBLISH: Mutex<()> = Mutex::const_new(());
 const BUSY: &str = "Публикация уже выполняется. / Publication already in progress.";
+const DUPLICATE: &str = "Сайт обнаружил дубликат. Сверьте вакансию в каталоге. Повторная публикация не выполнена. / The site found a duplicate. Check the vacancy in the catalog. No new vacancy was posted.";
 const UNCERTAIN: &str = "Сайт мог сохранить вакансию. Сверьте каталог перед повторной отправкой. / The site may have saved the vacancy. Check the catalog before retrying.";
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -29,11 +30,8 @@ pub(crate) struct Preview {
 
 fn draft(conn: &Connection, job: store::Job) -> store::Result<PublicDraft> {
     let id = job.id.ok_or("Missing vacancy ID")?;
-    let sources = crate::intake::sources(conn, id)?;
-    let source = sources
-        .iter()
-        .find(|s| !s.description.trim().is_empty())
-        .or_else(|| sources.iter().find(|s| s.url.is_some()));
+    let source = crate::intake::publication_source(conn, id)?;
+    let source = source.as_ref();
     let url = source.and_then(|s| s.url.clone());
     let description = source
         .filter(|s| !s.description.trim().is_empty())
@@ -54,6 +52,39 @@ fn draft(conn: &Connection, job: store::Job) -> store::Result<PublicDraft> {
     })
 }
 
+impl PublicDraft {
+    fn shared_id(&self, conn: &Connection, site: &str) -> store::Result<Option<i64>> {
+        if let Some(id) = store::catalog::linked_id(conn, site, self.id)? {
+            return Ok(Some(id));
+        }
+        store::catalog::shared_id(
+            conn,
+            site,
+            &self.title,
+            &self.company,
+            &self.description,
+            self.url.as_deref(),
+        )
+    }
+
+    fn matches(&self, other: &catalog::CatalogEntry) -> bool {
+        catalog_identity::matches(
+            (
+                &self.title,
+                &self.company,
+                &self.description,
+                self.url.as_deref(),
+            ),
+            (
+                &other.title,
+                &other.company,
+                &other.description,
+                other.url.as_deref(),
+            ),
+        )
+    }
+}
+
 #[tauri::command]
 pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Preview>, String> {
     let site = catalog::normalized_site(&site)?;
@@ -62,7 +93,6 @@ pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Previe
         let mut previews = Vec::with_capacity(jobs.len());
         for job in jobs {
             let mut draft = draft(conn, job)?;
-            let remote_id = store::catalog::linked_id(conn, &site, draft.id)?;
             let pending_text: Option<String> = conn
                 .query_row(
                     "SELECT description FROM publication_pending WHERE site=? AND vacancy_id=?",
@@ -74,6 +104,7 @@ pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Previe
             if let Some(text) = pending_text.filter(|value| !value.is_empty()) {
                 draft.description = text;
             }
+            let remote_id = draft.shared_id(conn, &site)?;
             previews.push(Preview {
                 draft,
                 remote_id,
@@ -96,7 +127,7 @@ fn claim(
     retry: bool,
 ) -> store::Result<Claim> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if let Some(id) = store::catalog::linked_id(&tx, site, item.id)? {
+    if let Some(id) = item.shared_id(&tx, site)? {
         return Ok(Claim::Linked(id));
     }
     if item.title.trim().is_empty()
@@ -106,6 +137,33 @@ fn claim(
         || item.description.chars().count() > 20_000
     {
         return Err("Проверьте название (1–200), компанию (до 200) и описание (50–20 000 символов). / Check title, company and description lengths.".into());
+    }
+    if let Some(url) = &item.url {
+        let valid = reqwest::Url::parse(url).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        });
+        if !valid || url.chars().count() > 500 || url.chars().any(char::is_control) {
+            return Err("Проверьте ссылку на вакансию (до 500 символов). / Check the vacancy URL (up to 500 characters).".into());
+        }
+    }
+    // A second local copy must not bypass an unresolved POST from this collection.
+    if store::catalog::pending_id(
+        &tx,
+        site,
+        (
+            &item.title,
+            &item.company,
+            &item.description,
+            item.url.as_deref(),
+        ),
+        Some(item.id),
+    )?
+    .is_some()
+    {
+        return Err("Такая вакансия уже ожидает сверки с каталогом. / A matching vacancy is already awaiting verification.".into());
     }
     let inserted = tx.execute(
         "INSERT INTO publication_pending(site,vacancy_id,description) VALUES(?,?,?)
@@ -127,6 +185,53 @@ fn claim(
     Ok(Claim::Send(nonce))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Publication {
+    remote_id: i64,
+    existing: bool,
+}
+
+fn conflict_ids(body: &[u8]) -> Vec<i64> {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let details = &root["details"];
+    let valid = |id: &serde_json::Value| {
+        id.as_i64()
+            .filter(|id| (1..=9_007_199_254_740_991).contains(id))
+    };
+    if let Some(id) = valid(&details["id"]) {
+        return vec![id];
+    }
+    details["similar"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| row["isPrivate"] == false)
+        .filter_map(|row| valid(&row["id"]))
+        .take(5)
+        .collect()
+}
+
+// A similarity score by itself is never proof. Do not override the server's duplicate check.
+async fn verified_duplicate(
+    site: &str,
+    token: &str,
+    item: &PublicDraft,
+    body: &[u8],
+) -> Option<catalog::CatalogEntry> {
+    for id in conflict_ids(body) {
+        let Ok(entry) = catalog::detail(site, token, id).await else {
+            continue;
+        };
+        if item.matches(&entry) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub(crate) async fn publish_vacancy(
     db: Db<'_>,
@@ -134,7 +239,7 @@ pub(crate) async fn publish_vacancy(
     token: String,
     item: PublicDraft,
     retry: bool,
-) -> Result<i64, String> {
+) -> Result<Publication, String> {
     let _guard = PUBLISH.try_lock().map_err(|_| BUSY)?;
     let site = catalog::normalized_site(&site)?;
     let req = catalog::vacancy_post(&site, &token)?.json(&serde_json::json!({
@@ -142,12 +247,41 @@ pub(crate) async fn publish_vacancy(
         "isPrivate":false,"source":"manual"
     }));
     let nonce = match with_db(db.clone(), |conn| claim(conn, &site, &item, retry))? {
-        Claim::Linked(id) => return Ok(id),
+        Claim::Linked(remote_id) => {
+            return Ok(Publication {
+                remote_id,
+                existing: true,
+            });
+        }
         Claim::Send(nonce) => nonce,
     };
     let response = req.send().await.map_err(|_| UNCERTAIN)?;
     let status = response.status();
     if status.is_client_error() && status.as_u16() != 408 {
+        if status == reqwest::StatusCode::CONFLICT
+            && let Ok(bytes) = catalog::response_bytes(response).await
+            && let Some(entry) = verified_duplicate(&site, &token, &item, &bytes).await
+        {
+            return with_db(db, |conn| {
+                store::catalog::link_claim(
+                    conn,
+                    &site,
+                    item.id,
+                    entry.id,
+                    &nonce,
+                    store::catalog::Snapshot {
+                        description: &entry.description,
+                        url: entry.url.as_deref(),
+                        published: entry.published_at.as_deref(),
+                    },
+                )?;
+                Ok(Publication {
+                    remote_id: entry.id,
+                    existing: true,
+                })
+            })
+            .map_err(|_| UNCERTAIN.to_owned());
+        }
         with_db(db, |conn| {
             conn.execute(
                 "DELETE FROM publication_pending WHERE site=? AND vacancy_id=? AND claim=?",
@@ -156,11 +290,11 @@ pub(crate) async fn publish_vacancy(
             Ok(())
         })?;
         return Err(match status.as_u16() {
-            401|403=>"Нужен повторный вход на сайт. / Sign in to the site again.".into(),
-            409=>"Сайт обнаружил дубликат. Проверьте существующую вакансию в каталоге. / The site found a duplicate. Check the existing vacancy.".into(),
-            422=>"Сайт отклонил поля вакансии. / The site rejected the vacancy fields.".into(),
-            429=>"Достигнут лимит запросов сайта. / The site rate limit was reached.".into(),
-            n=>format!("Отклонено сайтом / Site rejected the request (HTTP {n})."),
+            401 | 403 => "Нужен повторный вход на сайт. / Sign in to the site again.".into(),
+            409 => DUPLICATE.into(),
+            422 => "Сайт отклонил поля вакансии. / The site rejected the vacancy fields.".into(),
+            429 => "Достигнут лимит запросов сайта. / The site rate limit was reached.".into(),
+            n => format!("Отклонено сайтом / Site rejected the request (HTTP {n})."),
         });
     }
     if !status.is_success() {
@@ -169,13 +303,8 @@ pub(crate) async fn publish_vacancy(
     let body = catalog::response_bytes(response)
         .await
         .map_err(|_| UNCERTAIN)?;
-    let root: serde_json::Value = serde_json::from_slice(&body).map_err(|_| UNCERTAIN)?;
-    let resource = root.get("data").unwrap_or(&root);
-    let id = resource["id"]
-        .as_i64()
-        .filter(|id| (1..=9_007_199_254_740_991).contains(id))
-        .ok_or(UNCERTAIN)?;
-    if resource["isPrivate"] != false || resource["title"].as_str() != Some(item.title.trim()) {
+    let entry = catalog::publication_receipt(&body).map_err(|_| UNCERTAIN)?;
+    if !same_preview(&item, &entry) {
         return Err(UNCERTAIN.into());
     }
     with_db(db, |conn| {
@@ -183,14 +312,27 @@ pub(crate) async fn publish_vacancy(
             conn,
             &site,
             item.id,
-            id,
+            entry.id,
             &nonce,
-            &item.description,
-            item.url.as_deref(),
+            store::catalog::Snapshot {
+                description: &entry.description,
+                url: entry.url.as_deref(),
+                published: entry.published_at.as_deref(),
+            },
         )?;
-        Ok(id)
+        Ok(Publication {
+            remote_id: entry.id,
+            existing: false,
+        })
     })
-    .map_err(|_| UNCERTAIN.to_string())
+    .map_err(|_| UNCERTAIN.to_owned())
+}
+
+fn same_preview(item: &PublicDraft, entry: &catalog::CatalogEntry) -> bool {
+    entry.title.trim() == item.title.trim()
+        && entry.company.trim() == item.company.trim()
+        && entry.description.trim() == item.description.trim()
+        && entry.url == item.url
 }
 
 /// Recover an existing publication by verifying the public record before linking it.
@@ -205,22 +347,20 @@ pub(crate) async fn resolve_publication(
     let _guard = PUBLISH.try_lock().map_err(|_| BUSY)?;
     let site = catalog::normalized_site(&site)?;
     let existing = catalog::detail(&site, &token, remote_id).await?;
-    if existing.id != remote_id
-        || existing.title.trim() != item.title.trim()
-        || existing.company.trim() != item.company.trim()
-        || existing.description.trim() != item.description.trim()
-        || existing.url.as_deref() != item.url.as_deref()
-    {
+    if !same_preview(&item, &existing) {
         return Err("Содержимое общей вакансии отличается от предпросмотра. / The public vacancy differs from the preview.".into());
     }
     with_db(db, |conn| {
-        store::catalog::link_snapshot(
+        store::catalog::link_verified(
             conn,
             &site,
             item.id,
             remote_id,
-            &item.description,
-            item.url.as_deref(),
+            store::catalog::Snapshot {
+                description: &existing.description,
+                url: existing.url.as_deref(),
+                published: existing.published_at.as_deref(),
+            },
         )?;
         Ok(remote_id)
     })
@@ -229,6 +369,74 @@ pub(crate) async fn resolve_publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_ids_skip_private_malformed_and_out_of_range_candidates() {
+        assert_eq!(conflict_ids(br#"{"details":{"id":8}}"#), [8]);
+        assert_eq!(
+            conflict_ids(
+                br#"{"details":{"similar":[
+            {"id":1,"isPrivate":true},{"id":2},{"id":-3,"isPrivate":false},
+            {"id":4,"isPrivate":false},{"id":9007199254740992,"isPrivate":false}
+        ]}}"#
+            ),
+            [4]
+        );
+        assert!(conflict_ids(b"not json").is_empty());
+    }
+
+    #[test]
+    fn duplicate_local_cards_cannot_bypass_a_pending_or_confirmed_publication() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut add = || {
+            store::save_job(
+                &mut db,
+                store::Job {
+                    id: None,
+                    title: "Platform".into(),
+                    company: "Demo".into(),
+                    skills: vec!["SQL".into()],
+                },
+            )
+            .unwrap()
+        };
+        let (first, second) = (add(), add());
+        let site = "https://jobs.example";
+        let mut item = PublicDraft {
+            id: first,
+            title: "Platform".into(),
+            company: "Demo".into(),
+            description: "Develop and operate the production database platform with PostgreSQL."
+                .into(),
+            url: None,
+        };
+        let Claim::Send(nonce) = claim(&mut db, site, &item, false).unwrap() else {
+            panic!()
+        };
+        item.id = second;
+        assert!(claim(&mut db, site, &item, true).is_err());
+        store::catalog::link_claim(
+            &mut db,
+            site,
+            first,
+            42,
+            &nonce,
+            store::catalog::Snapshot {
+                description: &item.description,
+                url: None,
+                published: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            claim(&mut db, site, &item, false).unwrap(),
+            Claim::Linked(42)
+        ));
+        assert!(matches!(
+            claim(&mut db, "https://other.example", &item, false).unwrap(),
+            Claim::Send(_)
+        ));
+    }
 
     #[test]
     fn uncertain_publication_retries_with_a_new_claim_and_keeps_the_confirmed_preview() {
@@ -280,8 +488,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pending, item.description);
-        assert!(store::catalog::link_claim(&mut db, site, id, 10, &first, &pending, None).is_err());
-        store::catalog::link_claim(&mut db, site, id, 11, &retry, &pending, None).unwrap();
+        assert!(
+            store::catalog::link_claim(
+                &mut db,
+                site,
+                id,
+                10,
+                &first,
+                store::catalog::Snapshot {
+                    description: &pending,
+                    url: None,
+                    published: None
+                }
+            )
+            .is_err()
+        );
+        store::catalog::link_claim(
+            &mut db,
+            site,
+            id,
+            11,
+            &retry,
+            store::catalog::Snapshot {
+                description: &pending,
+                url: None,
+                published: None,
+            },
+        )
+        .unwrap();
         assert!(matches!(
             claim(&mut db, site, &item, false).unwrap(),
             Claim::Linked(11)

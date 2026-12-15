@@ -7,11 +7,15 @@ import {renderDocuments} from "./components/documents.mjs";
 import {createDocumentWorkspace} from "./components/document-workspace.mjs";
 import {createInterviewGeneration, renderInterview} from "./components/interview.mjs";
 import {providerError} from "./components/ai-draft.mjs";
+import {renderPreparedApplications} from "./components/prepared-applications.mjs";
+import {gmailSync, renderGmail} from "./components/gmail.mjs";
 import {renderApplicationSummary} from "./components/application-summary.mjs";
+import {renderTelegramApply} from "./components/telegram-apply.mjs";
+import {renderExternalApply} from "./components/external-apply.mjs";
 import {renderExperienceGaps} from "./components/experience-gaps.mjs";
 import {renderVacancyInbox} from "./components/vacancy-inbox.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
-import {createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
+import {appliedBadge, createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
 import {createVacancyAnalysis, vacancyAnalysisOptions} from "./components/vacancy-analysis.mjs";
 import {refreshApplicationAgenda, renderWorkspace, stopApplicationAgenda} from "./components/workspace.mjs";
@@ -49,7 +53,7 @@ const vacancyFields = byId("vacancy-fields");
 const leaveInterview = byId("leave-interview-dialog");
 let library = {vacancies: [], cases: [], skills: []};
 let libraryRequest = 0;
-const vacancyFilters = {query: "", source: "", format: "", workLocation: "", skill: ""};
+const vacancyFilters = {query: "", company: "", source: "", format: "", workLocation: "", skill: "", scoreAbove: ""};
 const vacancyCollectionView = {start: 0};
 const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
 const gapSelection = {ids: null};
@@ -57,11 +61,15 @@ const applicationView = {id: null};
 let reloadVacancyCollection;
 let closeVacancyAddMenu;
 let closeScheduledSources;
+let refreshAutoApplyView;
+let refreshPrepared;
+let refreshGmail;
+let refreshInbox;
 let documentsView;
 let experienceChat;
 let page = "vacancies", activeId = null, activeVersion = null, generation = 0, noticeTimer;
 const vacancyViews = ["vacancy", "report", "documents", "chat", "interview"];
-let vacancyOrigin = "vacancies", inboxLetter = false;
+let vacancyOrigin = "vacancies";
 let interviewDraftPending = false;
 let screeningWritePending = false, callRecordingPending = false;
 let editKind, editId, readDetails, saving = false;
@@ -211,10 +219,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   const returnFocusKey = next === "scheduled-search" && page === "linkedin-inbox" && activeId != null
     ? `linkedin-${activeId}` : undefined;
   if (inVacancy && !wasInVacancy) {
-    vacancyOrigin = ["applications", "vacancy-inbox", "onboarding"].includes(page) ? page : "vacancies";
-  }
-  if (next !== "documents" || page !== "documents") {
-    inboxLetter = next === "documents" && page === "vacancy-inbox";
+    vacancyOrigin = ["applications", "prepared", "vacancy-inbox", "onboarding", "catalog"].includes(page) ? page : "vacancies";
   }
   page = next;
   activeId = id;
@@ -224,6 +229,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   closeVacancyAddMenu = undefined;
   closeScheduledSources?.();
   closeScheduledSources = undefined;
+  refreshAutoApplyView = undefined;
+  refreshPrepared = undefined;
+  refreshGmail = undefined;
+  refreshInbox = undefined;
   documentsView?.abort();
   documentsView = undefined;
   stopApplicationAgenda();
@@ -253,10 +262,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   if (["catalog", "intake", "vacancy-inbox", "experience-gaps"].includes(page)) owner = "vacancies";
   const onboardingIntake = page === "intake" && id === "onboarding";
   if (page === "onboarding-sample" || onboardingIntake) owner = "onboarding";
-  if (page === "application-summary") owner = "applications";
+  if (["application-summary", "external-apply", "telegram-apply", "prepared", "gmail"].includes(page)) owner = "applications";
   if (page === "saved-feeds" || page === "linkedin-inbox") owner = "scheduled-search";
   if (page === "documents" && id == null) owner = "profile";
-  if (owner === "vacancy-inbox") owner = "vacancies";
+  if (owner === "vacancy-inbox" || owner === "catalog") owner = "vacancies";
   for (const [tab, target] of Object.entries(pages)) {
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
@@ -270,15 +279,15 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     await initialLibrary.catch(() => {});
     if (isCurrent()) return render({...context, library});
   };
-  const originBack = () => navigate(vacancyOrigin);
+  const originBack = () => navigate(vacancyOrigin, vacancyOrigin === "prepared" ? id : null);
   const backToApplications = () => navigate("applications");
   const openApplication = vacancyId => {
     applicationView.id = vacancyId;
     backToApplications();
   };
-  const backLabelFor = origin => t({
+  const backLabelFor = origin => origin === "prepared" ? (lang === "en" ? "← Back to shortlist" : "← К подборке") : t({
     vacancy: "backToVacancy", applications: "backToApplications", "vacancy-inbox": "backToVacancyInbox",
-    onboarding: "backToOnboarding",
+    onboarding: "backToOnboarding", catalog: "catalog",
   }[origin] ?? "backToJobs");
   if (inVacancy) {
     context.back = originBack;
@@ -341,12 +350,12 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
           if (!library.vacancies.some(item => item.id === vacancyId)) await refresh();
           if (!isCurrent()) return;
           if (!library.vacancies.some(item => item.id === vacancyId)) throw new Error(t("vacancyNotFound"));
-          navigate("documents", vacancyId);
+          navigate("prepared", vacancyId);
         } catch (error) { showError(error); }
       },
       onChanged: refresh,
       openScheduled: () => navigate("scheduled-search"),
-    }).catch(showError);
+    }).then(reload => { if (isCurrent()) refreshInbox = reload; }).catch(showError);
   } else if (page === "experience-gaps") {
     withLibrary(async view => {
       const favoriteIds = await invoke("vacancy_inbox_favorite_ids");
@@ -361,6 +370,24 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
           if (prompt && !experienceChat.startWith(prompt)) notice(t("waitExperienceChat"));
         },
       });
+    }).catch(showError);
+  } else if (page === "prepared") {
+    renderPreparedApplications({...context, initialId: id,
+      openVacancy: vacancyId => navigate("vacancy", vacancyId),
+      openResumes: () => navigate("documents"), openSources: () => navigate("scheduled-search"),
+      async afterApplied(vacancyId) {
+        applicationView.id = vacancyId;
+        await Promise.all([refresh().catch(showError), refreshReminders()]);
+      },
+    }).then(reload => { if (isCurrent()) refreshPrepared = reload; }).catch(showError);
+  } else if (page === "gmail") {
+    renderGmail({...context, sync: syncGmail, openTracker: backToApplications})
+      .then(reload => { if (isCurrent()) refreshGmail = reload; }).catch(showError);
+  } else if (page === "external-apply" || page === "telegram-apply") {
+    const render = page === "telegram-apply" ? renderTelegramApply : renderExternalApply;
+    render({...context, openSources: () => navigate("scheduled-search"),
+      openResumes: () => navigate("documents")}).then(refreshView => {
+      if (isCurrent()) refreshAutoApplyView = refreshView;
     }).catch(showError);
   } else if (page === "application-summary") {
     renderApplicationSummary({...context, back: null, openApplication})
@@ -479,7 +506,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   else if (page === "report") showReport(context, id).catch(showError);
   else if (page === "documents") {
     documentsView = new AbortController();
-    renderDocuments(id, {...context, openVersionId: versionId, createKind: inboxLetter ? "letter" : null,
+    renderDocuments(id, {...context, openVersionId: versionId,
       workspace: documentWorkspace, signal: documentsView.signal, notice,
       back: id == null ? () => navigate("profile") : originBack})
       .catch(showError);
@@ -534,16 +561,21 @@ function renderSectionNavigation(view, vacancyId) {
       ["report", t("vacancyReport")], ["documents", t("documents")],
       ["chat", t("vacancyChat")], ["interview", t("interview")],
     ];
-  } else if (["vacancies", "vacancy-inbox", "experience-gaps"].includes(view)) {
+  } else if (["vacancies", "vacancy-inbox", "experience-gaps", "catalog"].includes(view)) {
     label = t("vacancies");
     sections = [
       ["vacancies", lang === "en" ? "Collection" : "Коллекция"],
       ["vacancy-inbox", t("newVacancyInbox")], ["experience-gaps", t("experienceGaps")],
+      ["catalog", t("catalog")],
     ];
-  } else if (["applications", "application-summary"].includes(view)) {
+  } else if (["applications", "application-summary", "external-apply", "telegram-apply", "prepared", "gmail"].includes(view)) {
     label = t("applications");
     sections = [
       ["applications", lang === "en" ? "Tracker" : "Трекер"],
+      ["prepared", lang === "en" ? "Ready to apply" : "Готовые отклики"],
+      ["external-apply", lang === "en" ? "Automatic applications" : "Автоотклики"],
+      ["telegram-apply", lang === "en" ? "Telegram applications" : "Автоотклики Telegram"],
+      ["gmail", "Gmail"],
       ["application-summary", lang === "en" ? "Weekly summary" : "Недельная сводка"],
     ];
   } else return;
@@ -580,7 +612,8 @@ function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
       loaded = true;
     } catch (error) {
       if (!isCurrent() || serial !== request) return;
-      if (!loaded && library.vacancies.length && !vacancyFilters.source && !vacancyFilters.format && !vacancyFilters.workLocation) {
+      if (!loaded && library.vacancies.length && !vacancyFilters.company && !vacancyFilters.source && !vacancyFilters.format &&
+          !vacancyFilters.workLocation && !vacancyFilters.scoreAbove) {
         collection.update(library.vacancies, focusId);
       }
       throw error;
@@ -591,6 +624,8 @@ function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
 async function refreshScheduledVacancies() {
   await refresh();
   if (page === "vacancies") await reloadVacancyCollection?.();
+  if (page === "prepared") await refreshPrepared?.();
+  if (page === "vacancy-inbox") await refreshInbox?.();
 }
 async function refreshImportedVacancies() {
   vacancyCollectionView.start = 0;
@@ -620,10 +655,11 @@ async function syncScheduledSources() {
 async function showVacancy(context, id) {
   const {content, toolbar, lang, isCurrent, back, backLabel} = context;
   toolbar.append(button(backLabel, back, "section-back"));
-  const [[item], sources, analysis] = await Promise.all([
+  const [[item], sources, analysis, history] = await Promise.all([
     invoke("vacancy_cards", {id}),
     invoke("vacancy_sources", {id}),
-    invoke("vacancy_analysis", {id})
+    invoke("vacancy_analysis", {id}),
+    invoke("publication_history", {id})
   ]);
   if (!isCurrent()) return;
   if (!item) throw new Error(t("vacancyNotFound"));
@@ -644,6 +680,11 @@ async function showVacancy(context, id) {
     button(t("edit"), () => edit("vacancies", item)),
     removal.trigger
   );
+  if (!item.applied) {
+    const prepare = button(lang === "en" ? "Prepare application" : "Подготовить отклик", () => navigate("prepared", id));
+    prepare.id = "prepare-current";
+    actions.prepend(prepare);
+  }
   const heading = vacancyHeading(item, lang);
   toolbar.append(heading, actions);
   const analysisPanel = createVacancyAnalysis({...context, item, sources, analysis,
@@ -651,7 +692,7 @@ async function showVacancy(context, id) {
       await refresh();
       if (isCurrent()) navigate("vacancy", id);
     }});
-  content.append(vacancyDetail(item, sources, lang, analysisPanel), removal.dialog);
+  content.append(vacancyDetail({...item, publicationHistory: history}, sources, lang, analysisPanel), removal.dialog);
   if (!byId("section-navigation").contains(document.activeElement)) heading.querySelector("h1").focus();
 }
 async function loadReport(id, lang) {
@@ -832,6 +873,66 @@ updates.checkInBackground();
 setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
 syncScheduledSources();
 setInterval(syncScheduledSources, 30_000);
+
+function refreshOpenTracker() {
+  if (page === "applications" && !document.querySelector(".application-editor:not([hidden]), [data-reply-action]:disabled")) {
+    navigate("applications");
+  }
+}
+
+const syncGmail = gmailSync(invoke, count => {
+  taskNotifications.push({title: ["Ответы из Gmail", "Replies from Gmail"],
+    detail: [`Новых ответов — ${count}`, `New replies — ${count}`], open: () => navigate("applications")});
+  refreshOpenTracker();
+});
+
+async function checkGmail() {
+  try {
+    const result = await syncGmail();
+    refreshGmail?.(result);
+  } catch (error) {
+    if (refreshGmail) refreshGmail(null, error);
+    else taskNotifications.push({title: ["Не удалось проверить Gmail", "Could not check Gmail"],
+      detail: [providerError(error, "ru"), providerError(error, "en")], open: () => navigate("gmail")});
+  }
+}
+checkGmail();
+setInterval(checkGmail, 10 * 60 * 1000);
+
+function startApplicationScheduler(view, command) {
+  let running = false;
+  async function tick() {
+    if (running) return;
+    running = true;
+    try {
+      const sent = await invoke(command);
+      if (sent > 0) {
+        await Promise.all([refreshScheduledVacancies(), refreshReminders()]);
+        refreshOpenTracker();
+        if (page === "vacancy") {
+          const [item] = await invoke("vacancy_cards", {id: activeId});
+          if (page === "vacancy" && item?.id === activeId && item.applied) {
+            const identity = byId("toolbar").querySelector(".vacancy-identity");
+            if (identity && !identity.querySelector(".vacancy-applied")) {
+              identity.append(appliedBadge(lang));
+              byId("prepare-current")?.remove();
+            }
+          }
+        }
+      }
+      if (page === view) await refreshAutoApplyView?.();
+    } catch (cause) {
+      if (page === view) message("error", providerError(cause, lang));
+      else console.error(cause);
+    } finally {
+      running = false;
+    }
+  }
+  tick();
+  setInterval(tick, 30_000);
+}
+startApplicationScheduler("external-apply", "external_apply_tick");
+startApplicationScheduler("telegram-apply", "telegram_apply_tick");
 
 bindBackupDialog({
   byId, invoke, notice, t,

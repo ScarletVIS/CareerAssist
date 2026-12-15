@@ -53,6 +53,14 @@ pub(crate) fn sources(conn: &Connection, id: i64) -> store::Result<Vec<Original>
     Ok(rows)
 }
 
+pub(crate) fn publication_source(conn: &Connection, id: i64) -> store::Result<Option<Original>> {
+    let rows = sources(conn, id)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| !row.description.trim().is_empty() || row.url.is_some())
+        .min_by_key(|row| row.description.trim().is_empty()))
+}
+
 #[tauri::command]
 pub(crate) fn vacancy_sources(db: Db<'_>, id: i64) -> Result<Vec<Original>, String> {
     with_db(db, |conn| sources(conn, id))

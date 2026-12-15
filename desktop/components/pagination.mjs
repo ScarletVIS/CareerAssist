@@ -1,3 +1,5 @@
+import {setSelectOptions, setSelectValue} from "./paged-select.mjs";
+
 const pageSize = 20;
 
 export function createPagination({lang, label, onPageChange}) {
@@ -48,12 +50,8 @@ export function createPagination({lang, label, onPageChange}) {
       const count = Math.max(1, Math.ceil(totalItems / pageSize));
       if (pageCount !== count) {
         pageCount = count;
-        select.replaceChildren();
-        for (let number = 1; number <= pageCount; number++) {
-          const option = document.createElement("option");
-          option.textContent = option.value = String(number);
-          select.append(option);
-        }
+        const pages = Array.from({length:pageCount}, (_, i) => [i + 1, String(i + 1)]);
+        setSelectOptions(select, pages, {lang, label:tr("Перейти на страницу", "Go to page"), value:page});
         total.textContent = tr(`из ${pageCount}`, `of ${pageCount}`);
       }
       if (preferredIndex >= 0) {
@@ -63,7 +61,7 @@ export function createPagination({lang, label, onPageChange}) {
       element.hidden = pageCount === 1;
       first.disabled = previous.disabled = page === 1;
       next.disabled = last.disabled = page === pageCount;
-      select.value = String(page);
+      setSelectValue(select, page);
       const pageStatus = tr(`Страница ${page} из ${pageCount}`, `Page ${page} of ${pageCount}`);
       if (status.textContent !== pageStatus) status.textContent = pageStatus;
 

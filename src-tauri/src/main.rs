@@ -3,13 +3,18 @@ mod ai;
 mod ai_preferences;
 mod backup_files;
 mod boards;
+mod browser_link;
 mod catalog;
 mod catalog_commands;
+mod catalog_identity;
 mod catalog_publish;
 mod cv_file;
 mod experience_chat;
 mod experience_commands;
 mod experience_gaps;
+mod external_apply;
+mod external_form;
+mod gmail;
 mod headhunter;
 mod intake;
 mod interview;
@@ -17,11 +22,16 @@ mod job_boards;
 mod linkedin;
 mod linkedin_searches;
 mod onboarding;
+mod prepared_apply;
+mod prepared_export;
+mod resume_options;
 mod scheduled_sources;
 mod source_requests;
 mod store;
 mod telegram;
+mod telegram_apply;
 mod telegram_channels;
+mod telegram_sender;
 mod tray;
 mod updates;
 mod vacancy_chat;
@@ -51,6 +61,10 @@ fn library(db: Db<'_>) -> Result<Library, String> {
 #[tauri::command]
 fn vacancy_cards(db: Db<'_>, id: Option<i64>) -> Result<Vec<store::vacancy_cards::Card>, String> {
     with_db(db, |conn| store::vacancy_cards::list(conn, id))
+}
+#[tauri::command]
+fn publication_history(db: Db<'_>, id: i64) -> Result<Vec<store::publications::Event>, String> {
+    with_db(db, |conn| store::publications::history(conn, Some(id)))
 }
 #[tauri::command]
 fn save_vacancy(
@@ -219,6 +233,8 @@ fn main() {
         .manage(linkedin_searches::Runs::default())
         .manage(vacancy_searches::Runs::default())
         .manage(scheduled_sources::Runs::default())
+        .manage(external_apply::Runner::default())
+        .manage(telegram_apply::Runner::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && window.label() == "main"
@@ -263,6 +279,7 @@ fn main() {
             catalog_commands::catalog_detail,
             catalog_commands::catalog_request_code,
             catalog_commands::catalog_verify_code,
+            catalog_commands::catalog_logout,
             catalog_commands::catalog_import,
             catalog_commands::catalog_sources,
             catalog_publish::publication_preview,
@@ -295,6 +312,11 @@ fn main() {
             vacancy_inbox::vacancy_inbox_paste_linkedin,
             boards::board_vacancies,
             headhunter::headhunter_vacancies,
+            external_apply::external_apply_state,
+            external_apply::external_apply_save,
+            external_apply::external_apply_pause,
+            external_apply::external_apply_open_hh,
+            external_apply::external_apply_tick,
             job_boards::job_board_vacancies,
             telegram::telegram_vacancies,
             linkedin_searches::linkedin_vacancies,
@@ -320,6 +342,13 @@ fn main() {
             intake::vacancy_analysis,
             intake::save_vacancy_analysis,
             intake::vacancy_sources,
+            telegram_apply::telegram_apply_account,
+            telegram_apply::telegram_apply_state,
+            telegram_apply::telegram_apply_save,
+            telegram_apply::telegram_apply_pause,
+            telegram_apply::telegram_apply_tick,
+            telegram_apply::telegram_apply_open_post,
+            telegram_apply::telegram_apply_export_login,
             telegram_channels::telegram_channels,
             telegram_channels::save_telegram_channel,
             telegram_channels::remove_telegram_channel,
@@ -341,6 +370,13 @@ fn main() {
             get_profile,
             get_profile_conditions,
             save_profile,
+            prepared_apply::prepared_candidates,
+            prepared_apply::prepared_apply,
+            prepared_export::prepared_export,
+            gmail::gmail_state,
+            gmail::gmail_connect,
+            gmail::gmail_sync,
+            gmail::gmail_disconnect,
             list_applications,
             save_application,
             due_counts,
@@ -350,6 +386,9 @@ fn main() {
             save_tracked_application,
             sent_versions,
             list_documents,
+            resume_options::resume_options,
+            resume_options::resume_version,
+            publication_history,
             save_document,
             delete_document,
             mark_document_sent,

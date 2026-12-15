@@ -1,0 +1,248 @@
+use super::*;
+use crate::store::{self, backup, telegram_channels as channels, workspace};
+use std::path::Path;
+
+const ACCOUNT: &str = "42111";
+const TARGET: &str = "RecruiterExample";
+
+fn save(db: &mut Connection, rule: &Rule, account_id: &str) -> Result<()> {
+    let expected = revision(db)?;
+    super::save(db, rule, account_id, &expected)
+}
+
+#[test]
+fn account_check_cannot_overwrite_a_pause_newer_rule_or_restored_collection() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut db = store::open(&path).unwrap();
+    let mut other = store::open(&path).unwrap();
+    let mut rule = settings(&db);
+    let before_pause = revision(&db).unwrap();
+    pause(&mut other).unwrap();
+    assert!(super::save(&mut db, &rule, ACCOUNT, &before_pause).is_err());
+    assert!(!load(&db).unwrap().enabled);
+
+    let before_save = revision(&db).unwrap();
+    save(&mut other, &rule, ACCOUNT).unwrap();
+    rule.message = "Stale update".into();
+    assert!(super::save(&mut db, &rule, ACCOUNT, &before_save).is_err());
+    assert_eq!(load(&db).unwrap().message, "Test");
+
+    let before_restore = revision(&db).unwrap();
+    let portable = backup::export(&mut other).unwrap();
+    backup::restore(&mut other, &portable).unwrap();
+    let after_restore = revision(&db).unwrap();
+    assert_ne!(before_restore.collection, after_restore.collection);
+    assert!(super::save(&mut db, &rule, ACCOUNT, &before_restore).is_err());
+    assert!(!load(&db).unwrap().enabled);
+    // Even matching rule counters on two different collections do not grant consent.
+    let wrong_collection = Revision {
+        rule: after_restore.rule,
+        ..before_restore
+    };
+    assert!(super::save(&mut db, &rule, ACCOUNT, &wrong_collection).is_err());
+}
+
+fn settings(db: &Connection) -> Rule {
+    channels::save(db, "fixture_jobs", 10, "Rust", true).unwrap();
+    db.execute(
+        "INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Fixture résumé')",
+        [],
+    )
+    .unwrap();
+    Rule {
+        enabled: true,
+        channel_id: 1,
+        resume_id: 1,
+        daily_limit: 1,
+        message: "Test".into(),
+    }
+}
+fn receive(db: &mut Connection, id: u32, body: &str) {
+    let check = channels::begin(db, "fixture_jobs", 100, true)
+        .unwrap()
+        .unwrap();
+    let draft = intake::Draft {
+        url: format!("https://t.me/fixture_jobs/{id}"),
+        title: format!("Job {id}"),
+        company: String::new(),
+        description: body.into(),
+        skills: vec![],
+        application_url: None,
+        published_at: None,
+        metadata: None,
+    };
+    channels::complete(db, &check, 101, Ok(&[draft])).unwrap();
+}
+
+#[test]
+fn filtered_new_posts_only_and_confirmed_resume_survives_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut db = store::open(&path).unwrap();
+    let rule = settings(&db);
+    receive(&mut db, 10, "Rust, old opportunity");
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 11, "Unrelated role");
+    assert!(next(&mut db).unwrap().is_none());
+    receive(&mut db, 12, "Rust role, applications to @RecruiterExample");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(work.post_url.ends_with("/12"));
+    assert_eq!(work.account_id, ACCOUNT);
+    assert_eq!(work.resume, "Fixture résumé");
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    receive(&mut db, 13, "Rust next job");
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    finish(&mut db, &work, &Delivery::Sent).unwrap();
+    finish(&mut db, &work, &Delivery::Sent).unwrap();
+    let applications = workspace::list_applications(&db).unwrap();
+    assert_eq!(applications.len(), 1);
+    assert_eq!(applications[0].status, workspace::Status::Applied);
+    let card = store::vacancy_cards::list(&mut db, Some(applications[0].vacancy_id)).unwrap();
+    assert!(card[0].applied);
+    assert!(
+        store::prepared_apply::candidates(&mut db)
+            .unwrap()
+            .cards
+            .is_empty()
+    );
+    let sent = documents::list(&db, Some(applications[0].vacancy_id)).unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body, "Fixture résumé");
+    assert!(sent[0].sent_at.is_some());
+    let last = history(&db).unwrap().remove(0);
+    assert_eq!(last.status, "sent");
+    assert_eq!(last.recipient, "recruiterexample");
+    db.execute(
+        "UPDATE telegram_apply_job SET attempted_at=unixepoch('now','-2 days') WHERE status='sent'",
+        [],
+    )
+    .unwrap();
+    let next_day = next(&mut db).unwrap().unwrap();
+    let portable = backup::export(&mut db).unwrap();
+    assert!(!portable.contains(ACCOUNT));
+    backup::restore(&mut db, &portable).unwrap();
+    assert!(!load(&db).unwrap().enabled);
+    assert!(!reserve(&mut db, &next_day, TARGET).unwrap());
+    assert_eq!(documents::sent_versions(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn paused_or_edited_rules_and_skipped_or_manually_applied_jobs_never_send() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 20, "Rust first");
+    let first = next(&mut db).unwrap().unwrap();
+    channels::save(&db, "fixture_jobs", 10, "next", true).unwrap();
+    assert!(!reserve(&mut db, &first, TARGET).unwrap());
+    receive(&mut db, 21, "next role");
+    let work = next(&mut db).unwrap().unwrap();
+    let check = channels::begin(&db, "fixture_jobs", 110, true)
+        .unwrap()
+        .unwrap();
+    channels::finish_post(&mut db, &check, &work.draft(), None).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    assert_eq!(history(&db).unwrap()[0].status, "skipped");
+    receive(&mut db, 22, "next role some");
+    let work = next(&mut db).unwrap().unwrap();
+    let vacancy_id = intake::save(&mut db, &work.draft()).unwrap().id;
+    workspace::save_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id,
+            status: workspace::Status::Applied,
+            next_action: "".into(),
+        },
+    )
+    .unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    receive(&mut db, 23, "next different");
+    let work = next(&mut db).unwrap().unwrap();
+    rule.message = "New message".into();
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    pause(&mut db).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+}
+
+#[test]
+fn ambiguous_delivery_blocks_reposts_and_a_provider_limit_pauses_the_account() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    rule.daily_limit = 10;
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 30, "Rust developer. Apply to @RecruiterExample");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+    finish(
+        &mut db,
+        &work,
+        &Delivery::Uncertain("Lost acknowledgement".into()),
+    )
+    .unwrap();
+    receive(&mut db, 31, "rust Developer. APPLY   TO @recruiterexample");
+    let copy = next(&mut db).unwrap().unwrap();
+    assert!(!reserve(&mut db, &copy, "@RecruiterExample").unwrap());
+    receive(&mut db, 32, "Rust other position");
+    let other = next(&mut db).unwrap().unwrap();
+    assert!(reserve(&mut db, &other, TARGET).unwrap());
+    finish(
+        &mut db,
+        &other,
+        &Delivery::Pause("Telegram rate limit".into()),
+    )
+    .unwrap();
+    assert!(!load(&db).unwrap().enabled);
+    assert_eq!(history(&db).unwrap()[0].status, "paused");
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(documents::sent_versions(&db).unwrap().is_empty());
+}
+
+#[test]
+fn tracker_failure_after_send_never_releases_the_reservation() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = settings(&db);
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 33, "Rust role");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+    db.execute_batch("CREATE TRIGGER fail_sent BEFORE INSERT ON document_version BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+    assert!(finish(&mut db, &work, &Delivery::Sent).is_err());
+    assert_eq!(history(&db).unwrap()[0].status, "pending");
+    assert!(workspace::list_applications(&db).unwrap().is_empty());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+}
+
+#[test]
+fn v23_migration_preserves_collection_and_enables_no_telegram_rule() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut db = store::open_v20_fixture(&path);
+    db.execute_batch(include_str!("../../schema-v21.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../../schema-v22.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../../schema-v23.sql"))
+        .unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy(id,title,company) VALUES(1,'Test engineer','Acme');
+        INSERT INTO story(id,title,action,result) VALUES(1,'Fixture','Built','Shipped');
+        UPDATE external_apply_rule SET daily_limit=42;",
+    )
+    .unwrap();
+    let report = store::report(&mut db, 1).unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert_eq!(store::report(&mut db, 1).unwrap(), report);
+    assert_eq!(
+        super::super::external_apply::load(&db).unwrap().daily_limit,
+        42
+    );
+    assert!(!load(&db).unwrap().enabled);
+}

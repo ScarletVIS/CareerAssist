@@ -1,3 +1,6 @@
+import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+import {readingButton} from "./document-reading.mjs";
+
 const labels = {
   ru: {
     title: "Предложить правку с ИИ", provider: "Провайдер", model: "Имя модели",
@@ -79,10 +82,9 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     const models = availableModels ?? [];
     const saved = names.codex;
     const missing = saved && !models.some(item => item.id === saved);
-    const choices = [new Option(t.automatic, ""), ...models.map(({id, displayName}) => new Option(displayName, id))];
-    if (missing) choices.push(new Option(saved, saved));
-    codexModel.select.replaceChildren(...choices);
-    codexModel.select.value = saved;
+    const choices = [["", t.automatic], ...models.map(({id, displayName}) => [id, displayName])];
+    if (missing) choices.push([saved, saved]);
+    setSelectOptions(codexModel.select, choices, {lang, value: saved, label: t.codexModel});
     if (availableModels) modelStatus(missing ? t.modelNotListed : "");
   }
 
@@ -156,7 +158,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
 
   function setBusy(busy) {
     for (const control of [request, provider, model, key, login, logout]) control.disabled = busy;
-    if (codexModel) codexModel.select.disabled = busy;
+    if (codexModel) setSelectDisabled(codexModel.select, busy);
     onBusy?.(busy);
   }
   async function authenticate(command, waiting, complete) {
@@ -298,7 +300,9 @@ export function createAiDraft(draft, ctx, state) {
   dismiss.type = "button";
   const resultActions = el("div");
   resultActions.className = "actions";
-  resultActions.append(apply, dismiss);
+  resultActions.append(apply, dismiss, readingButton(() => state.proposal, {
+    kind: ctx.kind ?? "text", lang, title: t.response, sources: ctx.sources,
+  }));
   result.append(el("h3", t.response), proposal, resultActions);
 
   function render() {

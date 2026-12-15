@@ -1,15 +1,13 @@
+use super::catalog::NOT_IMPORTED;
 use super::{Result, intake::Draft};
 use reqwest::Url;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const NOT_FOUND: &str = "Сохранённый поиск не найден. / Saved search not found.";
 const INBOX_LIMIT: usize = 100;
 const KNOWN_LIMIT: usize = 200;
-const PENDING: &str = "p.draft IS NOT NULL
-    AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
-    AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url)";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -98,12 +96,55 @@ pub(crate) struct Claim {
     revision: i64,
 }
 
+// Dates can arrive while a posting is awaiting review. Keep the extra days
+// local to the queue, so neither the IPC draft nor the application payload changes.
+#[derive(Deserialize, Serialize)]
+struct QueuedPost {
+    #[serde(
+        default,
+        rename = "previousPublicationDays",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    previous: Vec<String>,
+    #[serde(flatten)]
+    draft: Draft,
+}
+
+pub(super) fn queued_draft(json: &str) -> Result<Draft> {
+    Ok(serde_json::from_str::<QueuedPost>(json)?.draft)
+}
+
+pub(super) fn record_pending_days(tx: &Transaction<'_>, id: i64, url: &str) -> Result<()> {
+    if url.is_empty() {
+        return Ok(());
+    }
+    // The same URL can be pending in more than one search. Probe the unique
+    // (search_id, url) index, including for an older preview open in the UI.
+    let mut query = tx.prepare_cached(
+        "SELECT json_extract(p.draft, '$.publishedAt'), json_extract(p.draft, '$.previousPublicationDays')
+         FROM vacancy_search s CROSS JOIN vacancy_search_post p
+         WHERE p.search_id=s.id AND p.url=?1 AND p.draft IS NOT NULL",
+    )?;
+    let mut rows = query.query([url])?;
+    let mut days = HashSet::new();
+    while let Some(row) = rows.next()? {
+        days.extend(row.get::<_, Option<String>>(0)?);
+        if let Some(previous) = row.get::<_, Option<String>>(1)? {
+            days.extend(serde_json::from_str::<Vec<String>>(&previous)?);
+        }
+    }
+    for day in days {
+        super::publications::record(tx, id, Some(url), Some(&day), None)?;
+    }
+    Ok(())
+}
+
 fn search_sql(predicate: &str) -> String {
     format!(
         "SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
                 CASE WHEN s.enabled=1 THEN MAX(s.next_at,c.blocked_until) ELSE s.next_at END,
                 s.last_error,
-                (SELECT count(*) FROM vacancy_search_post p WHERE p.search_id=s.id AND {PENDING})
+                (SELECT count(*) FROM vacancy_search_post p WHERE p.search_id=s.id AND p.draft IS NOT NULL AND {NOT_IMPORTED})
          FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
          WHERE {predicate} ORDER BY s.id"
     )
@@ -276,6 +317,16 @@ pub(crate) fn finish(
             "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(?1,?2,?3)
              ON CONFLICT(search_id,url) DO NOTHING",
         )?;
+        let mut previous = tx.prepare(
+            "SELECT draft FROM vacancy_search_post WHERE search_id=?1 AND url=?2
+             AND draft IS NOT NULL AND json_extract(draft,'$.publishedAt') IS NOT ?3",
+        )?;
+        let mut update = tx.prepare(
+            "UPDATE vacancy_search_post SET draft=?3 WHERE search_id=?1 AND url=?2 AND draft IS NOT NULL",
+        )?;
+        let mut observed = tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM vacancy_publication WHERE source=?1 AND day=?2 AND confirmed=1)",
+        )?;
         for draft in rows.iter().rev() {
             if draft.title.trim().is_empty()
                 || !Url::parse(&draft.url).is_ok_and(|url| claim.provider.accepts_url(&url))
@@ -284,7 +335,39 @@ pub(crate) fn finish(
                     "Некорректная карточка источника. / Invalid posting from the source.".into(),
                 );
             }
-            insert.execute(params![claim.id, draft.url, serde_json::to_string(draft)?])?;
+            let known = claim.known.contains(&draft.url);
+            let day = draft
+                .published_at
+                .as_deref()
+                .and_then(super::publications::date);
+            if known
+                && let Some(day) = &day
+                && observed.query_row(params![draft.url, day], |row| row.get::<_, bool>(0))?
+            {
+                continue;
+            }
+            super::publications::observe_known(&tx, draft)?;
+            if !known
+                && insert.execute(params![claim.id, draft.url, serde_json::to_string(draft)?])? != 0
+            {
+                continue;
+            }
+            if let Some(day) = day
+                && let Some(json) = previous
+                    .query_row(params![claim.id, draft.url, day], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+            {
+                let mut post: QueuedPost = serde_json::from_str(&json)?;
+                if post.previous.contains(&day) {
+                    continue;
+                }
+                if let Some(old) = post.draft.published_at.replace(day) {
+                    post.previous.push(old);
+                }
+                update.execute(params![claim.id, draft.url, serde_json::to_string(&post)?])?;
+            }
         }
     }
     let saved = search(&tx, claim.id)?;
@@ -294,11 +377,11 @@ pub(crate) fn finish(
 
 pub(crate) fn inbox(conn: &Connection, id: i64) -> Result<Vec<Draft>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.draft FROM vacancy_search_post p WHERE p.search_id=?1 AND {PENDING}
+        "SELECT p.draft FROM vacancy_search_post p WHERE p.search_id=?1 AND p.draft IS NOT NULL AND {NOT_IMPORTED}
          ORDER BY p.id DESC LIMIT ?2"
     ))?;
     stmt.query_map(params![id, INBOX_LIMIT], |row| row.get::<_, String>(0))?
-        .map(|draft| Ok(serde_json::from_str(&draft?)?))
+        .map(|draft| queued_draft(&draft?))
         .collect()
 }
 

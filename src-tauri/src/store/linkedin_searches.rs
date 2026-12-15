@@ -1,3 +1,4 @@
+use super::catalog::NOT_IMPORTED;
 use super::{Result, intake::Draft};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -6,8 +7,6 @@ use std::collections::HashSet;
 const NOT_FOUND: &str = "Поиск LinkedIn не найден. / LinkedIn search not found.";
 const CHECKPOINT_LIMIT: usize = 200;
 const INBOX_LIMIT: usize = 100;
-const NOT_IMPORTED: &str = "NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.url<>'' AND i.url=p.url)
-    AND NOT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.reviewed_url<>'' AND i.reviewed_url=p.url)";
 
 fn list_query() -> String {
     format!("SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
@@ -252,6 +251,7 @@ pub(crate) fn pending_descriptions(conn: &Connection, id: i64, limit: u32) -> Re
 
 pub(crate) struct Scan<'a> {
     pub(crate) rows: &'a [Draft],
+    pub(crate) observed: &'a [Draft],
     pub(crate) detail_attempts: &'a [Draft],
     pub(crate) complete: bool,
     pub(crate) error: Option<&'a str>,
@@ -277,6 +277,7 @@ pub(crate) fn finish(
         now,
         Scan {
             rows,
+            observed: &[],
             detail_attempts: &[],
             complete,
             error,
@@ -291,6 +292,7 @@ pub(crate) fn finish_scan(
     now: i64,
     Scan {
         rows,
+        observed,
         detail_attempts,
         complete,
         error,
@@ -305,6 +307,9 @@ pub(crate) fn finish_scan(
     {
         return Ok(None);
     }
+    for row in observed.iter().chain(detail_attempts) {
+        super::publications::observe_known(&tx, row)?;
+    }
     let mut new_urls = Vec::new();
     for draft in rows.iter().rev() {
         let canonical = draft
@@ -316,6 +321,7 @@ pub(crate) fn finish_scan(
         if !canonical || draft.title.trim().is_empty() {
             return Err("Некорректная карточка LinkedIn. / Invalid LinkedIn posting.".into());
         }
+        super::publications::observe_known(&tx, draft)?;
         let description = !draft.description.trim().is_empty();
         let encoded = serde_json::to_string(draft)?;
         let inserted = tx.execute(

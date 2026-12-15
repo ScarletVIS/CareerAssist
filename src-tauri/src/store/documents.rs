@@ -54,6 +54,92 @@ pub(crate) struct SentVersion {
     pub sent_at: i64,
 }
 
+fn mark_applied(tx: &Transaction<'_>, vacancy_id: i64) -> Result<()> {
+    let app: Option<(String, String)> = tx
+        .query_row(
+            "SELECT status,next_action FROM application WHERE vacancy_id=?",
+            [vacancy_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if app.as_ref().is_none_or(|(status, _)| status == "planned") {
+        workspace::record_application(
+            tx,
+            &workspace::Application {
+                vacancy_id,
+                status: workspace::Status::Applied,
+                next_action: app.map(|(_, action)| action).unwrap_or_default(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn sources_for(tx: &Transaction<'_>, case_ids: &[i64]) -> Result<Vec<Source>> {
+    let mut sources = Vec::new();
+    for &id in case_ids {
+        let title = tx
+            .query_row("SELECT title FROM story WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or("Выбранный кейс отсутствует.")?;
+        sources.push(Source { id, title });
+    }
+    Ok(sources)
+}
+
+/// Manual browser handoff saves the exact pair the applicant reviewed.
+pub(super) fn record_prepared(
+    tx: &Transaction<'_>,
+    vacancy_id: i64,
+    resume: &str,
+    letter: &str,
+    cases: &[i64],
+    letter_cases: &[i64],
+) -> Result<()> {
+    mark_applied(tx, vacancy_id)?;
+    let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+    for (kind, body, ids) in [
+        (Kind::Resume, resume, cases),
+        (Kind::Letter, letter, letter_cases),
+    ] {
+        insert(
+            tx,
+            &Document {
+                id: 0,
+                vacancy_id: Some(vacancy_id),
+                kind,
+                body: body.to_owned(),
+                sources: sources_for(tx, ids)?,
+                sent_at: Some(now),
+            },
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Capture exactly the résumé body delivered and advance only a planned application.
+pub(super) fn record_sent_resume(
+    tx: &Transaction<'_>,
+    vacancy_id: i64,
+    general_id: i64,
+    body: &str,
+) -> Result<()> {
+    mark_applied(tx, vacancy_id)?;
+    let document_id: i64 = tx.query_row(
+        "INSERT INTO document_version(vacancy_id,kind,body,sent_at)
+            VALUES(?1,'resume',?2,unixepoch()) RETURNING id",
+        params![vacancy_id, body],
+        |r| r.get(0),
+    )?;
+    tx.execute(
+        "INSERT INTO document_source(document_id,position,story_id,title)
+        SELECT ?1,position,story_id,title FROM document_source WHERE document_id=?2",
+        params![document_id, general_id],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn sent_versions(conn: &Connection) -> Result<Vec<SentVersion>> {
     let mut stmt = conn.prepare(
         "SELECT id,vacancy_id,kind,sent_at FROM document_version WHERE sent_at IS NOT NULL ORDER BY id",
@@ -153,14 +239,7 @@ pub(crate) fn save(conn: &mut Connection, draft: Draft) -> Result<Document> {
         return Err("Добавьте текст документа и выберите хотя бы один кейс.".into());
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut sources = Vec::new();
-    for id in draft.case_ids {
-        let title = tx
-            .query_row("SELECT title FROM story WHERE id=?1", [id], |r| r.get(0))
-            .optional()?
-            .ok_or("Выбранный кейс отсутствует.")?;
-        sources.push(Source { id, title });
-    }
+    let sources = sources_for(&tx, &draft.case_ids)?;
     let mut doc = Document {
         id: 0,
         vacancy_id: draft.vacancy_id,
@@ -192,26 +271,7 @@ pub(crate) fn mark_sent(conn: &mut Connection, vacancy_id: i64, id: i64) -> Resu
         .find(|d| d.id == id)
         .ok_or("Версия документа для этой вакансии не найдена.")?;
     if doc.sent_at.is_none() {
-        let application: Option<(String, String)> = tx
-            .query_row(
-                "SELECT status,next_action FROM application WHERE vacancy_id=?1",
-                [vacancy_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if application
-            .as_ref()
-            .is_none_or(|(status, _)| status == "planned")
-        {
-            workspace::record_application(
-                &tx,
-                &workspace::Application {
-                    vacancy_id,
-                    status: workspace::Status::Applied,
-                    next_action: application.map(|(_, action)| action).unwrap_or_default(),
-                },
-            )?;
-        }
+        mark_applied(&tx, vacancy_id)?;
         doc.sent_at = Some(tx.query_row(
             "UPDATE document_version SET sent_at=unixepoch() WHERE id=?1 RETURNING sent_at",
             [id],
@@ -235,7 +295,7 @@ pub(crate) fn validate(
             || doc.vacancy_id.is_some_and(|id| !vacancies.contains(&id))
             || (doc.vacancy_id.is_none() && doc.kind != Kind::Resume)
             || doc.body.trim().is_empty()
-            || (doc.vacancy_id.is_some() && doc.sources.is_empty())
+            || (doc.vacancy_id.is_some() && doc.sources.is_empty() && doc.sent_at.is_none())
         {
             return Err("Недопустимая версия документа в резервной копии.".into());
         }

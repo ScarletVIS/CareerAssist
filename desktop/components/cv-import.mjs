@@ -1,4 +1,5 @@
 import {providerError} from "./ai-draft.mjs";
+import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -87,12 +88,6 @@ function choice(text, checked = true) {
   return {control, checkbox};
 }
 
-function addOption(select, value, title) {
-  const option = node("option", title);
-  option.value = value;
-  select.append(option);
-}
-
 function group(parent, title) {
   const section = node("fieldset", null, "profile-section");
   section.append(node("legend", title));
@@ -117,13 +112,6 @@ function field(parent, key, value, tr, links = [], compact = false) {
       : () => input.value.trim();
   } else if (type === "link" || options[type]) {
     input = node("select");
-    addOption(input, "", tr("Не указано", "Unspecified"));
-    if (type === "link") {
-      for (const item of links) addOption(input, item.key, recordName(item));
-    } else {
-      for (const [id, ru, en = ru] of options[type]) addOption(input, id, tr(ru, en));
-    }
-    input.value = value ?? "";
     read = () => input.value;
   } else {
     input = node("input");
@@ -152,6 +140,12 @@ function field(parent, key, value, tr, links = [], compact = false) {
   } else {
     parent.append(label(tr(ru, en), input));
   }
+  if (type === "link" || options[type]) {
+    const entries = type === "link" ? links.map(item => [item.key, recordName(item)])
+      : options[type].map(([id, ru, en = ru]) => [id, tr(ru, en)]);
+    setSelectOptions(input, [["", tr("Не указано", "Unspecified")], ...entries],
+      {label:tr(ru, en), lang:tr("ru", "en"), value:value ?? ""});
+  }
   return {name, input, read};
 }
 
@@ -171,7 +165,7 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
   for (const binding of inputs) binding.input.required = required.includes(binding.name);
   const project = inputs.find(({name}) => name === "projectKey")?.input;
   const workplace = inputs.find(({name}) => name === "workplaceKey")?.input;
-  const syncLink = project && workplace ? () => { workplace.disabled = projectSelected(project.value); } : undefined;
+  const syncLink = project && workplace ? () => setSelectDisabled(workplace, projectSelected(project.value)) : undefined;
   if (syncLink) project.onchange = syncLink;
   container.append(details);
   return {

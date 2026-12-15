@@ -50,7 +50,7 @@
 }
 .vacancy-filters {
   display: grid;
-  grid-template-columns: minmax(11rem, 1.6fr) repeat(2, minmax(6.5rem, 1fr)) minmax(12rem, 1.5fr) minmax(6.5rem, 1fr) auto;
+  grid-template-columns: minmax(11rem, 1.6fr) minmax(8rem, 1.3fr) repeat(2, minmax(0, 1fr)) minmax(11rem, 1.5fr) repeat(2, minmax(0, 1fr)) auto;
   gap: .45rem .55rem;
   align-items: end;
   margin-bottom: 1rem;
@@ -82,15 +82,12 @@
 .vacancy-result-count, .vacancy-match-legend { color: var(--sub); font-size: .8rem; }
 .vacancy-match-legend span:first-child { margin-inline-end: .3rem; color: var(--vacancy-match-ink); }
 .vacancy-result-count { margin-inline-end: auto; color: var(--ink); font-weight: 650; }
-@container (max-width: 57rem) {
-  .vacancy-filters { grid-template-columns: 1fr 1fr minmax(12rem, 1.5fr) 1fr; }
-  .vacancy-filters label:first-child { grid-column: 1 / -2; }
-  .vacancy-reset { grid-area: 1 / -2; justify-self: end; }
+@container (max-width: 84rem) {
+  .vacancy-filters { grid-template-columns: minmax(12rem, 1.4fr) repeat(3, minmax(0, 1fr)); }
 }
 
-@container (max-width: 34rem) {
+@container (max-width: 44rem) {
   .vacancy-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .vacancy-filters label:first-child { grid-column: 1 / -1; }
-  .vacancy-reset { grid-area: auto; justify-self: start; }
-
+  .vacancy-reset { justify-self: start; }
 }

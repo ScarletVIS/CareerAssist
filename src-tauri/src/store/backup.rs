@@ -8,12 +8,18 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Backup {
     version: u32,
+    #[serde(
+        default,
+        rename = "publicationHistory",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    publication_history: Vec<super::publications::Event>,
     skills: Vec<Skill>,
     vacancies: Vec<Vacancy>,
     cases: Vec<Case>,
@@ -141,6 +147,7 @@ impl Backup {
         let backup = match header.version {
             1 => serde_json::from_str::<LegacyBackup>(json).map(|old| Self {
                 version: VERSION,
+                publication_history: Vec::new(),
                 skills: old.skills,
                 vacancies: old.vacancies,
                 cases: old.cases,
@@ -200,6 +207,10 @@ impl Backup {
                 self.version >= 4 && intake_ids.contains(&vacancy.id),
             )?;
         }
+        if self.version < 14 && !self.publication_history.is_empty() {
+            return Err("publicationHistory requires backup v14".into());
+        }
+        super::publications::validate(&self.publication_history, &vacancy_ids)?;
         let mut tracked = HashSet::new();
         for application in &self.applications {
             if !vacancy_ids.contains(&application.vacancy_id)
@@ -382,6 +393,7 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
     let tracker = workspace::tracker_details(&tx)?;
     let fit = fit::snapshot(&tx)?;
     let experience = Some(experience::snapshot(&tx)?);
+    let publication_history = super::publications::history(&tx, None)?;
     let catalog_sources = Some(catalog::snapshot(&tx)?);
     let pending_publications = Some(catalog::pending(&tx)?);
     let chat_turns = Some(chat::snapshot(&tx)?);
@@ -392,6 +404,7 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
     tx.commit()?;
     let backup = Backup {
         version: VERSION,
+        publication_history,
         skills,
         vacancies,
         cases,
@@ -423,6 +436,8 @@ pub(crate) fn inspect(json: &str) -> Result<Summary> {
 pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     let backup = Backup::parse(json)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::telegram_apply::reset_collection(&tx)?;
+    super::external_apply::reset_collection(&tx)?;
     experience::clear(&tx)?;
     tx.execute_batch(
         "DELETE FROM document_version;
@@ -491,6 +506,7 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     if let Some(entries) = &backup.intake_sources {
         intake::restore(&tx, entries)?;
     }
+    super::publications::restore(&tx, &backup.publication_history)?;
     vacancy_analysis::restore(&tx, &backup.vacancy_analyses)?;
     telegram_channels::restore(
         &tx,

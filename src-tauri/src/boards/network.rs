@@ -2,11 +2,11 @@ use reqwest::{Client, Url, redirect};
 use std::{net::IpAddr, time::Duration};
 
 const ADDRESS: &str = "Введите публичный HTTPS-адрес источника без данных входа. / Enter a public HTTPS source URL without credentials.";
-const CONNECT: &str = "Источник недоступен. Проверьте сеть и адрес. / Source unavailable. Check the connection and URL.";
+pub(crate) const CONNECT: &str = "Источник недоступен. Проверьте сеть и адрес. / Source unavailable. Check the connection and URL.";
 const LARGE: &str = "Ответ источника слишком большой. / Source response is too large.";
 const MAX_BYTES: usize = 12 * 1024 * 1024;
 
-pub(super) fn public_url(input: &str) -> Result<Url, String> {
+pub(crate) fn public_url(input: &str) -> Result<Url, String> {
     let url = Url::parse(input.trim()).map_err(|_| ADDRESS)?;
     if url.scheme() != "https"
         || url.domain().is_none()
@@ -50,6 +50,11 @@ pub(crate) async fn get(input: &str) -> Result<Vec<u8>, String> {
 
 pub(super) async fn request(input: &str) -> Result<reqwest::Response, String> {
     let url = public_url(input)?;
+    let client = public_client(&url).await?.build().map_err(|_| CONNECT)?;
+    client.get(url).send().await.map_err(|_| CONNECT.into())
+}
+
+pub(crate) async fn public_client(url: &Url) -> Result<reqwest::ClientBuilder, String> {
     let host = url.domain().ok_or(ADDRESS)?;
     let timeout = Duration::from_secs(8);
     let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, 443)))
@@ -61,16 +66,13 @@ pub(super) async fn request(input: &str) -> Result<reqwest::Response, String> {
         return Err(ADDRESS.into());
     }
     // Connect to the validated addresses while preserving the original TLS hostname.
-    let client = Client::builder()
+    Ok(Client::builder()
         .no_proxy()
         .redirect(redirect::Policy::none())
         .resolve_to_addrs(host, &addrs)
         .user_agent(concat!("CareerAssist/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(timeout)
-        .timeout(Duration::from_secs(35))
-        .build()
-        .map_err(|_| CONNECT)?;
-    client.get(url).send().await.map_err(|_| CONNECT.into())
+        .timeout(Duration::from_secs(35)))
 }
 
 pub(super) async fn checked_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {

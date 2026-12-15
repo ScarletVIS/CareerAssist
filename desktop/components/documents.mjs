@@ -1,8 +1,9 @@
 import {createAiDraft, createRewriteState} from "./ai-draft.mjs";
+import {readingView, readingButton} from "./document-reading.mjs";
 
 const copy = {
   ru: {
-    documents: "Документы", back: "К вакансиям", backProfile: "К профилю",
+    edit: "Править", read: "Читать", documents: "Документы", back: "К вакансиям", backProfile: "К профилю",
     general: "Общее резюме", generalAction: "Составить общее резюме", tailoredAction: "Резюме под вакансию",
     letterAction: "Текст отклика", suggested: "Предложены по навыкам", remaining: "Остальные кейсы",
     profileHelp: "Заполните профиль или добавьте кейс, чтобы составить резюме.", skills: "Навыки",
@@ -23,7 +24,7 @@ const copy = {
     storageError: "Не удалось сохранить состояние на диск. Оно доступно до закрытия приложения.",
   },
   en: {
-    documents: "Documents", back: "Back to vacancies", backProfile: "Back to profile",
+    edit: "Edit", read: "Read", documents: "Documents", back: "Back to vacancies", backProfile: "Back to profile",
     general: "General résumé", generalAction: "Compose general résumé", tailoredAction: "Tailor résumé",
     letterAction: "Write application message", suggested: "Suggested by matching skills", remaining: "Other cases",
     profileHelp: "Complete your profile or add a case to compose a résumé.", skills: "Skills",
@@ -211,7 +212,7 @@ export async function renderDocuments(vacancyId, ctx) {
     showEditor(true);
   }
 
-  function showEditor(focus) {
+  function showEditor(focus, editCopy = false) {
     editorView?.abort();
     editorView = new AbortController();
     state.showDraft = true;
@@ -219,7 +220,7 @@ export async function renderDocuments(vacancyId, ctx) {
     choices.hidden = resume.hidden = history.hidden = true;
     const record = state.editor;
     if (record.step === "cases") chooseCases(record, focus);
-    else editText(record, focus);
+    else editText(record, focus, editCopy);
   }
 
   function discardEditor() {
@@ -275,7 +276,7 @@ export async function renderDocuments(vacancyId, ctx) {
     if (focus) form.querySelector("input, button")?.focus();
   }
 
-  function editText(record, focus) {
+  function editText(record, focus, editCopy) {
     const {kind, sources} = record;
     const form = el("form", null, "card workspace-form document-edit");
     const text = el("textarea");
@@ -286,7 +287,7 @@ export async function renderDocuments(vacancyId, ctx) {
     bodyField.className = "document-draft-field";
     const panels = el("div", null, "document-edit-panels");
     const {signal} = editorView;
-    const rewrite = createAiDraft(text, {...ctx, signal, isCurrent: () => ctx.isCurrent() && !signal.aborted,
+    const rewrite = createAiDraft(text, {...ctx, kind, sources, signal, isCurrent: () => ctx.isCurrent() && !signal.aborted,
       onInput(value) { if (state.editor === record) record.body = value; },
       onChange() { if (state.editor === record) persist(); },
       onPreview(visible) { panels.classList.toggle("has-proposal", visible); },
@@ -301,7 +302,33 @@ export async function renderDocuments(vacancyId, ctx) {
     const remove = button(t.deleteDraft, () => confirm(remove, t.deleteDraftQuestion, t.deleteDraftHelp, t.deleteDraft,
       () => discardEditor), "document-delete");
     actions.append(save, button(t.history, () => showHistory(true)), remove);
-    form.append(el("h2", `${t.draft} · ${t[kind]}`), panels);
+    const title = `${t.draft} · ${t[kind]}`;
+    const options = {title, lang: ctx.lang, kind, sources};
+    const header = el("div", null, "document-edit-header");
+    const preview = el("div", null, "document-preview");
+    const edit = button(t.edit, () => setEditing(true, true));
+    const read = button(t.read, () => setEditing(false, true));
+    function syncDraftControls() {
+      read.disabled = !text.value.trim();
+      edit.textContent = record.rewrite.proposal ? (ctx.lang === "en" ? "Review AI edit" : "Посмотреть правку ИИ") : t.edit;
+    }
+    record.rewrite.events.addEventListener("change", syncDraftControls, {signal});
+    syncDraftControls();
+    header.append(el("h2", title), read);
+    form.append(header, panels, preview);
+    function setEditing(editing, focusControl) {
+      editing ||= !text.value.trim();
+      panels.hidden = header.hidden = !editing;
+      preview.hidden = editing;
+      text.required = editing;
+      if (editing) {
+        preview.replaceChildren();
+        if (focusControl) text.focus();
+      } else {
+        preview.replaceChildren(readingView(text.value, options, [edit]));
+        if (focusControl) edit.focus({preventScroll: true});
+      }
+    }
     if (sources.length) form.append(sourceDetails(sources));
     form.append(error, actions);
     form.onsubmit = async event => {
@@ -332,7 +359,7 @@ export async function renderDocuments(vacancyId, ctx) {
       finally { save.disabled = false; form.inert = false; }
     };
     editor.replaceChildren(form);
-    if (focus) text.focus();
+    setEditing(Boolean(editCopy || record.rewrite.proposal || record.rewrite.pending), focus);
   }
 
   function showHistory(focus) {
@@ -376,13 +403,14 @@ export async function renderDocuments(vacancyId, ctx) {
     }
     const reader = el("article", null, "document-reader");
     const readerHeading = el("header", null, "document-reader-header");
-    readerHeading.append(el("h3", t[selected.kind]), el("small", `${t.version} #${selected.id} · ${status(selected)}`));
-    reader.append(readerHeading, el("div", selected.body, "document-prose"));
+    const options = {title: t[selected.kind], lang: ctx.lang, kind: selected.kind, sources: selected.sources};
+    readerHeading.append(el("small", `${t.version} #${selected.id} · ${status(selected)}`));
+    reader.append(readerHeading, readingView(selected.body, options));
     if (selected.sources.length) reader.append(sourceDetails(selected.sources));
     const error = el("p", null, "workspace-error");
     error.setAttribute("role", "alert");
     const actions = el("div", null, "actions");
-    actions.append(button(t.copyText, async () => {
+    actions.append(readingButton(() => selected.body, options), button(t.copyText, async () => {
       error.textContent = "";
       try {
         await navigator.clipboard.writeText(selected.body);
@@ -392,7 +420,7 @@ export async function renderDocuments(vacancyId, ctx) {
     if (!state.editor) actions.append(button(t.copyVersion, () => {
       state.editor = {step: "text", kind: selected.kind, sources: selected.sources, body: selected.body,
         rewrite: createRewriteState(selected.body)};
-      showEditor(true);
+      showEditor(true, true);
     }));
     if (!general && selected.sentAt == null) {
       const mark = button(t.mark, async () => {

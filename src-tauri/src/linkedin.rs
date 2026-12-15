@@ -38,7 +38,7 @@ const PARTIAL: &str = "Показаны полученные вакансии. �
 const CONTINUE: &str = "Найдено больше вакансий, чем задано на одну проверку. Поиск продолжится при следующей проверке. / There are more vacancies than the per-check limit. The search will continue on the next check.";
 const POSTING_UNAVAILABLE: &str = "Полное описание вакансии недоступно в публичной версии LinkedIn. Откройте вакансию, разверните описание и вставьте текст в CareerAssist. / The full description is unavailable on public LinkedIn. Open the posting, expand the description, and paste the text into CareerAssist.";
 
-fn linkedin_url(url: &Url) -> bool {
+pub(crate) fn linkedin_url(url: &Url) -> bool {
     url.domain().is_some_and(|name| {
         matches!(name, "linkedin.com" | "www.linkedin.com")
             || name.strip_suffix(".linkedin.com").is_some_and(|country| {
@@ -94,7 +94,7 @@ pub(crate) fn search_url(input: &str, limit: u32) -> Result<Url, &'static str> {
     Ok(search)
 }
 
-fn job_id(url: &Url) -> Option<&str> {
+pub(crate) fn job_id(url: &Url) -> Option<&str> {
     let slug = url
         .path()
         .trim_end_matches('/')
@@ -234,6 +234,8 @@ struct SearchPage {
 #[derive(Debug, Serialize)]
 pub(crate) struct SearchResult {
     pub(crate) rows: Vec<Listing>,
+    #[serde(skip)]
+    pub(crate) observed: Vec<Listing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<String>,
     #[serde(skip)]
@@ -282,6 +284,11 @@ fn search_page(url: &Url, bytes: &[u8], first: bool) -> Result<SearchPage, &'sta
                 url: canonical,
                 description: plain(&node.select(".show-more-less-html__markup").html()),
                 skills: vec![],
+                application_url: None,
+                published_at: node
+                    .select("time[datetime]")
+                    .attr("datetime")
+                    .and_then(|date| crate::store::publications::date(&date)),
                 metadata: metadata(
                     node.select(".job-search-card__location")
                         .formatted_text()
@@ -302,11 +309,12 @@ fn search_page(url: &Url, bytes: &[u8], first: bool) -> Result<SearchPage, &'sta
             };
             let Some(id) = job_id(&address) else { continue };
             let canonical = canonical_posting(id);
-            if let Some(card) = cards
-                .iter_mut()
-                .find(|card| card.url == canonical && card.description.is_empty())
-            {
-                apply_details(card, posting);
+            if let Some(card) = cards.iter_mut().find(|card| card.url == canonical) {
+                if card.description.is_empty() {
+                    apply_details(card, posting);
+                } else if card.published_at.is_none() {
+                    card.published_at = posting.published_at;
+                }
             }
         }
     }
@@ -399,11 +407,20 @@ fn read_posting(url: &Url, bytes: &[u8]) -> Option<Listing> {
         description,
         skills: vec![],
         url: canonical_posting(id),
+        application_url: None,
+        published_at: doc
+            .select(".top-card-layout time[datetime], .posted-time-ago__text[datetime]")
+            .attr("datetime")
+            .and_then(|date| crate::store::publications::date(&date)),
         metadata: metadata(location.trim(), employment.as_deref().map(str::trim)),
     };
-    if (posting.description.is_empty() || posting.title.is_empty() || posting.company.is_empty())
+    if (posting.description.is_empty()
+        || posting.title.is_empty()
+        || posting.company.is_empty()
+        || posting.published_at.is_none())
         && let Some(data) = structured()
     {
+        posting.published_at = posting.published_at.or(data.published_at);
         if posting.description.is_empty() {
             posting.description = data.description;
         }
@@ -452,6 +469,7 @@ async fn load_posting(
                 posting.skills = other.skills;
             }
             posting.metadata = posting.metadata.or(other.metadata);
+            posting.published_at = posting.published_at.or(other.published_at);
             Some(posting)
         }
         (primary, secondary) => primary.or(secondary),
@@ -460,6 +478,9 @@ async fn load_posting(
 }
 
 fn apply_details(card: &mut Listing, posting: Listing) {
+    if card.published_at.is_none() {
+        card.published_at = posting.published_at;
+    }
     card.description = posting.description;
     card.skills = posting.skills;
     if let Some(mut details) = posting.metadata {
@@ -547,6 +568,7 @@ async fn collect(
     mut fetch: impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
 ) -> Result<SearchResult, SearchError> {
     let mut items = Vec::new();
+    let mut observed = Vec::new();
     let mut seen = HashSet::new();
     let mut offset = 0;
     let mut duplicate_pages = 0;
@@ -596,7 +618,13 @@ async fn collect(
         let mut overflow = false;
         for card in results.cards {
             let url = &card.url;
-            if !seen.insert(url.clone()) || checkpoint.contains(url) || staged.contains(url) {
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            if checkpoint.contains(url) || staged.contains(url) {
+                if card.published_at.is_some() {
+                    observed.push(card);
+                }
                 continue;
             }
             if items.len() == limit {
@@ -632,6 +660,7 @@ async fn collect(
     }
     Ok(SearchResult {
         rows: items,
+        observed,
         message,
         complete,
         retry_at: cooldown,
@@ -660,6 +689,7 @@ async fn single_posting(
     match load_posting(&url, true, fetch).await {
         Ok(Some(posting)) => Ok(SearchResult {
             rows: vec![posting],
+            observed: Vec::new(),
             message: None,
             complete: true,
             retry_at: None,
@@ -803,7 +833,7 @@ mod tests {
                 return Err(LoadError::Missing);
             } else {
                 br#"<script type="application/ld+json">
-                {"@type":"JobPosting","title":"Software developer",
+                {"@type":"JobPosting","title":"Software developer","datePosted":"2026-12-03T10:30:00+01:00",
                  "description":"<p>Design software.</p><p>Maintain it.</p>",
                  "hiringOrganization":{"name":"Example"}}</script>"#
                     .to_vec()
@@ -816,6 +846,7 @@ mod tests {
             ["/jobs/view/123", "/jobs-guest/jobs/api/jobPosting/123"]
         );
         assert!(result.rows[0].description.contains("Maintain it."));
+        assert_eq!(result.rows[0].published_at.as_deref(), Some("2026-12-03"));
         assert_eq!(result.rows[0].company, "Example");
         let mut calls = 0;
         let result = single_posting(url, &mut async |_| {
@@ -1120,7 +1151,8 @@ mod tests {
                 "/jobs/search/" => Ok(format!(
                     "{}{}{}<button class='infinite-scroller__show-more-button'></button>",
                     card(1, "New"),
-                    card(2, "Seen"),
+                    card(2, "Seen")
+                        .replace("</h4>", "</h4><time datetime='2026-12-03'>Today</time>"),
                     card(3, "Another new card"),
                 )
                 .into_bytes()),
@@ -1130,6 +1162,11 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(result.observed.len(), 1);
+        assert_eq!(
+            result.observed[0].published_at.as_deref(),
+            Some("2026-12-03")
+        );
         assert!(result.complete);
         assert_eq!(
             result

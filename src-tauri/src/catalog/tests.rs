@@ -93,3 +93,17 @@ fn previously_private_detail_is_never_imported() {
     assert!(public_entry(private).unwrap().is_none());
     assert!(public_entry(json!({"id":3,"title":"status omitted"})).is_err());
 }
+
+#[test]
+fn only_the_authors_public_receipt_may_be_hidden_and_it_never_enters_the_feed() {
+    let mut receipt = json!({"data":{"id":42,"title":"Engineer","company":"Demo",
+        "description":"Build tools","isPrivate":false,"isHidden":true,"isMine":true}});
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    assert_eq!(publication_receipt(&bytes).unwrap().id, 42);
+    assert!(read_detail(&bytes).is_err());
+    receipt["data"]["isMine"] = json!(false);
+    assert!(publication_receipt(&serde_json::to_vec(&receipt).unwrap()).is_err());
+    receipt["data"]["isMine"] = json!(true);
+    receipt["data"]["isPrivate"] = json!(true);
+    assert!(publication_receipt(&serde_json::to_vec(&receipt).unwrap()).is_err());
+}

@@ -46,3 +46,26 @@ test("вставка списка навыков заменяет выделен
   assert.equal(prevented, true);
   assert.deepEqual(picker.commit(), ["Rust", "PostgreSQL", "SQL tuning"]);
 });
+
+test("подсказки навыков подгружаются при прокрутке и ищут по всему справочнику", () => {
+  const input = {value:""};
+  const suggestions = {
+    children:[], clientHeight:100, scrollHeight:210,
+    replaceChildren() { this.children = []; }, append(node) { this.children.push(node); }
+  };
+  const picker = createSkillPicker({
+    input, addButton:{}, chips:{replaceChildren() {}, append() {}}, suggestions,
+    createButton: (name, onclick) => ({name, onclick, setAttribute() {}}), onChange() {}, removeLabel:name => name,
+  });
+  picker.reset(["Skill 1"], Array.from({length:1000}, (_, i) => "Skill " + (i+1)));
+  assert.equal(suggestions.children.length, 12);
+  assert.equal(suggestions.children[0].name, "Skill 2");
+  suggestions.scrollTop = 110;
+  suggestions.onscroll();
+  assert.equal(suggestions.children.length, 24);
+  input.value = "SKILL 1000";
+  input.oninput();
+  assert.equal(suggestions.children.length, 1);
+  suggestions.children[0].onclick();
+  assert.deepEqual(picker.names, ["Skill 1", "Skill 1000"]);
+});

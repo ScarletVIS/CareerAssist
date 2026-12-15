@@ -1,5 +1,5 @@
 mod feed;
-mod network;
+pub(crate) mod network;
 
 pub(crate) use crate::store::intake::Draft as Listing;
 use crate::store::vacancy_searches::{Claim, Provider as SearchProvider};
@@ -27,6 +27,46 @@ pub(crate) enum Provider {
 
 fn field<'a>(row: &'a Value, key: &str) -> &'a str {
     row[key].as_str().unwrap_or_default()
+}
+
+// Keep the publisher's calendar day. RSS also uses RFC 822 month names.
+fn feed_date(input: &str) -> Option<String> {
+    if let Some(date) = crate::store::publications::date(input) {
+        return Some(date);
+    }
+    let mut parts = input
+        .split_whitespace()
+        .skip_while(|part| part.ends_with(','));
+    let day = parts.next()?.parse::<u8>().ok()?;
+    let name = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| m.eq_ignore_ascii_case(name))?
+        + 1;
+    let year = parts.next()?.parse::<u16>().ok()?;
+    crate::store::publications::date(&format!("{year:04}-{month:02}-{day:02}"))
+}
+
+pub(crate) fn publication_day(value: &Value) -> Option<String> {
+    let timestamp = if let Some(text) = value.as_str() {
+        if let Some(day) = crate::store::publications::date(text) {
+            return Some(day);
+        }
+        text.trim().parse::<u64>().ok()?
+    } else {
+        value.as_u64()?
+    };
+    // Lever publishes its timestamps as Unix milliseconds. Other feeds may use seconds.
+    let seconds = match timestamp {
+        millis @ 1_000_000_000_000..=9_999_999_999_999 => millis / 1000,
+        seconds @ 1_000_000_000..=9_999_999_999 => seconds,
+        _ => return None,
+    };
+    feed_date(&httpdate::fmt_http_date(
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
+    ))
 }
 
 pub(crate) fn plain(html: &str) -> String {
@@ -144,6 +184,7 @@ fn listings(
     .ok_or(FORMAT)?;
     let mut result = Vec::new();
     let mut selected_urls = HashSet::new();
+    let mut dated_repeats = Vec::new();
     for row in rows {
         let (title, link) = match provider {
             Provider::Ashby if row["isListed"] == true => {
@@ -156,8 +197,20 @@ fn listings(
         if title.trim().is_empty() || link.is_empty() {
             continue;
         }
+        let known = scheduled
+            .as_ref()
+            .is_some_and(|selection| selection.known.contains(link));
+        if !known && result.len() == limit {
+            continue;
+        }
+        let published_at = match provider {
+            Provider::Ashby => publication_day(&row["publishedAt"]),
+            Provider::Greenhouse => publication_day(&row["first_published"]),
+            Provider::Lever => publication_day(&row["createdAt"]),
+            Provider::Custom => None,
+        };
         if let Some(selection) = &scheduled {
-            if selection.known.contains(link)
+            if (known && published_at.is_none())
                 || !Url::parse(link).is_ok_and(|url| selection.provider.accepts_url(&url))
             {
                 continue;
@@ -179,7 +232,20 @@ fn listings(
                 continue;
             }
         }
+        let location = scheduled.as_ref().map(|_| posting_locations(provider, row));
         let description = match provider {
+            // Existing postings are only used for their URL and day. Decode
+            // the full body only if the active search needs it for filtering.
+            _ if known
+                && matches_scheduled_filter(
+                    title,
+                    "",
+                    location.as_deref().unwrap_or(""),
+                    filter,
+                ) =>
+            {
+                String::new()
+            }
             Provider::Greenhouse => {
                 let content = field(row, "content");
                 let decoded = plain(content);
@@ -202,8 +268,7 @@ fn listings(
             _ => field(row, "descriptionPlain").to_owned(),
         };
         let mut metadata = None;
-        if scheduled.is_some() {
-            let location = posting_locations(provider, row);
+        if let Some(location) = location {
             if !matches_scheduled_filter(title, &description, &location, filter) {
                 continue;
             }
@@ -217,18 +282,31 @@ fn listings(
                 });
             }
         }
-        result.push(Listing {
+        let listing = Listing {
             title: title.into(),
             url: link.into(),
             company: board.company.clone(),
             description,
             skills: vec![],
+            application_url: None,
+            published_at,
             metadata,
-        });
-        if result.len() == limit {
+        };
+        if known {
+            // Existing URLs are observations only. They never take a new posting's slot.
+            dated_repeats.push(listing);
+            continue;
+        }
+        result.push(listing);
+        if result.len() == limit
+            && scheduled
+                .as_ref()
+                .is_none_or(|selection| selection.known.is_empty())
+        {
             break;
         }
     }
+    result.extend(dated_repeats);
     Ok(result)
 }
 
@@ -307,17 +385,17 @@ mod tests {
             (
                 Provider::Ashby,
                 "https://jobs.ashbyhq.com/Example/b",
-                r#"{"jobs":[{"title":"Hidden","isListed":false},{"title":"Rust","descriptionPlain":"Work here","isListed":true,"jobUrl":"https://jobs.ashbyhq.com/Example/b"}]}"#,
+                r#"{"jobs":[{"title":"Hidden","isListed":false},{"title":"Rust","publishedAt":"2024-01-01T00:30:00+03:00","descriptionPlain":"Work here","isListed":true,"jobUrl":"https://jobs.ashbyhq.com/Example/b"}]}"#,
             ),
             (
                 Provider::Lever,
                 "https://jobs.eu.lever.co/Example/b",
-                r#"[{"id":"b","text":"Rust","hostedUrl":"https://jobs.eu.lever.co/Example/b","lists":[{"text":"About","content":"<li>Work here</li>"}]}]"#,
+                r#"[{"id":"b","text":"Rust","createdAt":1704067200000,"hostedUrl":"https://jobs.eu.lever.co/Example/b","lists":[{"text":"About","content":"<li>Work here</li>"}]}]"#,
             ),
             (
                 Provider::Greenhouse,
                 "https://job-boards.greenhouse.io/Example/jobs/42",
-                r#"{"jobs":[{"id":42,"title":"Rust","absolute_url":"https://jobs.example.org/rust","content":"&lt;p&gt;Work here&lt;/p&gt;"}]}"#,
+                r#"{"jobs":[{"id":42,"title":"Rust","first_published":"2024-01-01","updated_at":"2025-01-02","absolute_url":"https://jobs.example.org/rust","content":"&lt;p&gt;Work here&lt;/p&gt;"}]}"#,
             ),
         ];
         for (provider, input, response) in cases {
@@ -328,6 +406,7 @@ mod tests {
             assert!(jobs[0].description.contains("Work here"));
             assert!(!jobs[0].description.contains('<'));
             assert_eq!(jobs[0].title, "Rust");
+            assert_eq!(jobs[0].published_at.as_deref(), Some("2024-01-01"));
             assert!(
                 listings(provider, &source, response.as_bytes(), "other", 1, None)
                     .unwrap()
@@ -417,10 +496,40 @@ mod tests {
     }
 
     #[test]
+    fn known_postings_after_the_new_job_limit_only_need_their_date_and_link() {
+        let board =
+            scheduled_board(Provider::Greenhouse, "https://boards.greenhouse.io/team", 1).unwrap();
+        let bytes = br#"{"jobs":[
+            {"title":"Engineer","absolute_url":"https://careers.example/new","content":"<b>New</b>"},
+            {"title":"Engineer","absolute_url":"https://careers.example/another"},
+            {"title":"Engineer","absolute_url":"https://careers.example/old","first_published":"2026-12-02","content":"<b>Old</b>"}
+        ]}"#;
+        let known = HashSet::from(["https://careers.example/old".to_owned()]);
+        let jobs = listings(
+            Provider::Greenhouse,
+            &board,
+            bytes,
+            "engineer",
+            1,
+            Some(ScheduledSelection {
+                provider: SearchProvider::Greenhouse,
+                known: &known,
+            }),
+        )
+        .unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].description, "New");
+        assert_eq!(jobs[1].url, "https://careers.example/old");
+        assert_eq!(jobs[1].published_at.as_deref(), Some("2026-12-02"));
+        assert!(jobs[1].description.is_empty());
+    }
+
+    #[test]
     fn custom_feeds_and_link_identity() {
         let base = Url::parse("https://work.example/jobs").unwrap();
-        let rss = r#"<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item><title>Rust</title><media:content url="/logo.png"/><link>/one</link><description><![CDATA[<p>Build tools</p>]]></description></item></channel></rss>"#;
+        let rss = r#"<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item><title>Rust</title><pubDate>Tue, 2 Jan 2024 23:00:00 GMT</pubDate><media:content url="/logo.png"/><link>/one</link><description><![CDATA[<p>Build tools</p>]]></description></item></channel></rss>"#;
         let jobs = feed::read(&base, rss.as_bytes(), "", 10).unwrap();
+        assert_eq!(jobs[0].published_at.as_deref(), Some("2024-01-02"));
         assert_eq!(
             (&jobs[0].description, &jobs[0].url),
             (
@@ -428,7 +537,12 @@ mod tests {
                 &String::from("https://work.example/one")
             )
         );
-        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Role</title><link rel="self" href="/atom"/><link href="/role"/><summary>Details</summary></entry></feed>"#;
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>Role</title><updated>2024-01-02</updated><link rel="self" href="/atom"/><link href="/role"/><summary>Details</summary></entry></feed>"#;
+        assert!(
+            feed::read(&base, atom.as_bytes(), "role", 10).unwrap()[0]
+                .published_at
+                .is_none()
+        );
         assert_eq!(
             feed::read(&base, atom.as_bytes(), "role", 10).unwrap()[0].url,
             "https://work.example/role"

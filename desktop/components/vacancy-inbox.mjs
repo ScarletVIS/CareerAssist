@@ -1,6 +1,6 @@
 import {providerError} from "./ai-draft.mjs";
 import {formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
-import {vacancySkillKey} from "./vacancy-cards.mjs";
+import {appliedBadge, vacancySkillKey} from "./vacancy-cards.mjs";
 import {scheduledProviderNames} from "./vacancy-providers.mjs";
 
 const maxDescription = 32_000;
@@ -160,6 +160,7 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
     if (saved) title.append(action(item.title, () => openVacancy(saved.id), "vacancy-open"));
     const source = scheduledProviderNames[row.provider ?? "linkedin"];
     identity.append(title, element("p", [item.company, source].filter(Boolean).join(" · "), "vacancy-muted"));
+    if (saved?.applied) identity.append(appliedBadge(lang));
     header.append(identity);
     if (linkedinUrl && !item.description?.trim()) {
       const badge = element("span", tr("Нужно описание", "Description needed"), "vacancy-inbox-missing");
@@ -204,7 +205,7 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
           () => change(favorite ? "new" : "favorite")),
         action(tr("Скрыть", "Hide"), () => change("hidden")),
       );
-      if (saved && prepareApplication) {
+      if (saved && !saved.applied && prepareApplication) {
         actions.append(action(tr("Подготовить отклик", "Prepare application"),
           () => prepareApplication(saved.id), "primary"));
       }
@@ -276,4 +277,5 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
 
   render();
   await load();
+  return load;
 }

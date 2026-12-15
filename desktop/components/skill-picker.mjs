@@ -22,9 +22,22 @@ export class SkillSelection {
     this.#names = this.#names.filter(selected => selected !== name);
   }
 
-  suggestions(catalog, query) {
+  *matching(catalog, query) {
     const term = normalize(query).toLowerCase();
-    return catalog.filter(name => name.toLowerCase().includes(term) && !this.#includes(name)).slice(0, 12);
+    const excluded = new Set(this.#names.map(name => name.toLowerCase()));
+    for (const name of catalog) {
+      const key = name.toLowerCase();
+      if (key.includes(term) && !excluded.has(key)) yield name;
+    }
+  }
+
+  suggestions(catalog, query) {
+    const result = [];
+    for (const name of this.matching(catalog, query)) {
+      result.push(name);
+      if (result.length === 12) break;
+    }
+    return result;
   }
 
   #includes(name) {
@@ -46,10 +59,34 @@ export function createSkillPicker({input, addButton, chips, suggestions, createB
       chip.setAttribute("aria-label", removeLabel(name));
       chips.append(chip);
     }
+    renderSuggestions();
+  }
+
+  function renderSuggestions() {
+    const matches = draft.matching(catalog, input.value);
     suggestions.replaceChildren();
-    for (const name of draft.suggestions(catalog, input.value)) {
-      suggestions.append(createButton(name, () => add(name)));
+    suggestions.scrollTop = 0;
+    function more() {
+      for (let i = 0; i < 12; i++) {
+        const next = matches.next();
+        if (next.done) {
+          suggestions.onscroll = null;
+          return;
+        }
+        const choice = createButton(next.value, () => add(next.value));
+        choice.onfocus = () => { if (choice === suggestions.lastElementChild) more(); };
+        suggestions.append(choice);
+      }
     }
+    const onScroll = () => {
+      if (suggestions.scrollTop + suggestions.clientHeight >= suggestions.scrollHeight - 20) more();
+    };
+    suggestions.onscroll = onScroll;
+    more();
+    // Short chips on wide screens may not fill the scroll area on the first pass.
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
+      while (suggestions.onscroll === onScroll && suggestions.clientHeight && suggestions.clientHeight >= suggestions.scrollHeight) more();
+    });
   }
 
   function add(value) {
@@ -60,7 +97,7 @@ export function createSkillPicker({input, addButton, chips, suggestions, createB
     render();
   }
 
-  input.oninput = render;
+  input.oninput = renderSuggestions;
   input.onpaste = event => {
     const pasted = event.clipboardData?.getData("text/plain");
     if (!pasted || !/[\r\n]/.test(pasted)) return;

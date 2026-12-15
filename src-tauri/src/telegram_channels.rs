@@ -518,6 +518,8 @@ mod tests {
                 skills: Vec::new(),
                 description: String::new(),
                 url: String::new(),
+                application_url: None,
+                published_at: None,
                 metadata: None,
             });
 

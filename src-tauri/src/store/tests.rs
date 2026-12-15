@@ -70,6 +70,77 @@ fn failed_edit_rolls_back_record_and_links() {
 }
 
 #[test]
+fn v31_preserves_the_detail_queue_retry_times_pause_and_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v30.sqlite");
+    let mut db = open(&path).unwrap();
+    let job_id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, job_id).unwrap();
+    drop_v31_columns(&db);
+    db.execute_batch(
+        "INSERT INTO linkedin_search(id,input,interval_minutes,result_limit,enabled,next_at)
+             VALUES(1,'Rust',30,20,1,4100);
+         INSERT INTO linkedin_search_post(search_id,url,has_description,draft,attempted_at)
+             VALUES(1,'one',0,'{}',200),(1,'two',0,'{}',NULL),
+                   (1,'three',0,'{}',100),(1,'four',0,'{}',NULL);
+         UPDATE linkedin_cooldown SET blocked_until=4900,rate_limit_streak=2 WHERE id=1;
+         PRAGMA user_version=30;",
+    )
+    .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        let order = db
+            .prepare("SELECT id,attempted_at FROM linkedin_search_post ORDER BY detail_order")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            order,
+            [(2, None), (4, None), (3, Some(100)), (1, Some(200))]
+        );
+        assert_eq!(linkedin_searches::blocked_until(&db).unwrap(), 4900);
+        assert_eq!(linkedin_searches::rate_limit_streak(&db).unwrap(), 2);
+        assert_eq!(report(&mut db, job_id).unwrap(), before);
+    }
+}
+
+#[test]
+fn v30_preserves_existing_linkedin_pause_and_report_without_inventing_a_streak() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v29.sqlite");
+    let mut db = open(&path).unwrap();
+    let job_id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, job_id).unwrap();
+    drop_v30_columns(&db);
+    db.execute_batch(
+        "UPDATE linkedin_cooldown SET blocked_until=4900 WHERE id=1;
+         PRAGMA user_version=29;",
+    )
+    .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(linkedin_searches::blocked_until(&db).unwrap(), 4900);
+        assert_eq!(linkedin_searches::rate_limit_streak(&db).unwrap(), 0);
+        assert_eq!(report(&mut db, job_id).unwrap(), before);
+    }
+}
+
+#[test]
 fn v28_keeps_existing_company_search_and_match_report() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v27.sqlite");

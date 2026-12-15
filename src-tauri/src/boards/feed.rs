@@ -78,55 +78,48 @@ fn is_job(row: &Value) -> bool {
             .is_some_and(|ts| ts.iter().filter_map(Value::as_str).any(is_job_type))
 }
 
-fn json_jobs(
-    row: &Value,
-    base: &Url,
-    result: &mut Vec<Listing>,
-    filter: &str,
-    limit: usize,
-    count: &mut usize,
-) {
-    if result.len() >= limit && *count > 1 {
-        return;
+pub(crate) fn job_listing(base: &Url, row: &Value) -> Listing {
+    let skills = match &row["skills"] {
+        Value::String(s) => s.split(',').map(str::trim).map(String::from).collect(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect(),
+        _ => vec![],
+    };
+    Listing {
+        title: field(row, "title").trim().into(),
+        company: field(&row["hiringOrganization"], "name").into(),
+        skills,
+        description: plain(field(row, "description")),
+        url: link(base, field(row, "url")),
+        application_url: None,
+        published_at: super::publication_day(&row["datePosted"]),
+        metadata: None,
     }
-    if is_job(row) {
-        *count += 1;
-        let title = field(row, "title").trim();
-        if result.len() < limit && !title.is_empty() && title.to_lowercase().contains(filter) {
-            let skills = match &row["skills"] {
-                Value::String(s) => s.split(',').map(str::trim).map(String::from).collect(),
-                Value::Array(items) => items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect(),
-                _ => vec![],
-            };
-            result.push(Listing {
-                title: title.into(),
-                company: field(&row["hiringOrganization"], "name").into(),
-                skills,
-                description: plain(field(row, "description")),
-                url: link(base, field(row, "url")),
-                application_url: None,
-                published_at: super::publication_day(&row["datePosted"]),
-                metadata: None,
-            });
+}
+
+// Keep the original object available for provider-specific IDs and metadata.
+// Return false from visit to stop walking the page.
+pub(crate) fn visit_job_postings(doc: &dom_query::Document, mut visit: impl FnMut(&Value) -> bool) {
+    fn walk(row: &Value, visit: &mut impl FnMut(&Value) -> bool) -> bool {
+        if is_job(row) {
+            return visit(row);
         }
-        return;
+        match row {
+            Value::Array(items) => items.iter().all(|item| walk(item, visit)),
+            Value::Object(map) => map.values().all(|item| walk(item, visit)),
+            _ => true,
+        }
     }
-    match row {
-        Value::Array(items) => {
-            for item in items {
-                json_jobs(item, base, result, filter, limit, count);
-            }
+
+    for script in doc.select("script[type='application/ld+json']").iter() {
+        if let Ok(value) = serde_json::from_str::<Value>(&script.text())
+            && !walk(&value, &mut visit)
+        {
+            break;
         }
-        Value::Object(map) => {
-            for item in map.values() {
-                json_jobs(item, base, result, filter, limit, count);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -164,17 +157,16 @@ pub(crate) fn job_postings(
     limit: usize,
 ) -> Option<Vec<Listing>> {
     let doc = dom_query::Document::from(html);
-    let scripts = doc.select("script[type='application/ld+json']");
     let mut result = Vec::new();
     let mut count = 0;
-    for script in scripts.iter() {
-        if let Ok(value) = serde_json::from_str::<Value>(&script.text()) {
-            json_jobs(&value, base, &mut result, filter, limit, &mut count);
+    visit_job_postings(&doc, |row| {
+        count += 1;
+        let title = field(row, "title").trim();
+        if result.len() < limit && !title.is_empty() && title.to_lowercase().contains(filter) {
+            result.push(job_listing(base, row));
         }
-        if result.len() == limit && count > 1 {
-            break;
-        }
-    }
+        result.len() < limit || count == 1
+    });
     if count == 0 {
         return None;
     }

@@ -378,3 +378,49 @@ test("manual searches report results after navigation, report errors, and ignore
   await cancelled;
   assert.equal(completions.length, 3);
 });
+
+test("LinkedIn shows background download progress and a 429 deadline across scheduler polls", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  let now = 1800000000, poll;
+  t.mock.method(Date, "now", () => now * 1000);
+  t.mock.method(globalThis, "setTimeout", callback => { poll = callback; });
+  let source = {id: 7, provider: "linkedin", mode: "active", name: "Backend", query: "Rust",
+    interval: 30, nextRun: now + 1800, lastFound: 20, pending: 20, linkedinMissing: 20};
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    openLinkedInInbox() {}, async invoke(command) {
+      assert.equal(command, "scheduled_sources");
+      return [source];
+    }});
+  t.after(() => { close(); delete globalThis.document; });
+  await waitForRender();
+  const find = predicate => tree(content).find(predicate);
+  const count = label => find(el => el.tag === "dt" && el.textContent === label)?.parentElement.children[1].textContent;
+  const cooldown = () => find(el => el.className === "scheduled-cooldown")?.textContent;
+  assert.equal(count("Awaiting descriptions"), "20");
+  assert.equal(cooldown(), undefined);
+
+  source = {...source, linkedinMissing: 14, blockedUntil: now + 120};
+  await poll();
+  const until = new Intl.DateTimeFormat("en", {dateStyle: "short", timeStyle: "short"}).format(source.blockedUntil * 1000);
+  assert.ok(cooldown().includes(until));
+  assert.match(cooldown(), /HTTP 429.*background description downloads/);
+  assert.equal(count("In queue"), "20");
+  assert.equal(count("Awaiting descriptions"), "14");
+  assert.equal(find(el => el.dataset.action === "run").disabled, false);
+  assert.equal(find(el => el.dataset.action === "review").disabled, false);
+
+  now = source.blockedUntil;
+  await poll();
+  assert.equal(cooldown(), undefined);
+  assert.equal(find(el => el.className === "scheduled-mode").textContent, "Scheduled");
+  source = {...source, linkedinMissing: 0, blockedUntil: null, lastError: "LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429."};
+  await poll();
+  assert.equal(count("Awaiting descriptions"), "0");
+  assert.ok(find(el => el.textContent?.includes("waiting period has ended")));
+  source = {...source, lastError: null, pending: 0};
+  await poll();
+  assert.equal(count("Awaiting descriptions"), undefined);
+});

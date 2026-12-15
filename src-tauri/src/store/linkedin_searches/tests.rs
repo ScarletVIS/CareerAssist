@@ -371,23 +371,15 @@ fn scheduled_checks_retry_missing_descriptions_after_the_discovery_checkpoint() 
     );
 
     let second = claim(&conn, id, 3, true).unwrap().unwrap();
-    let mut no_description = oldest.clone();
-    no_description.title = "Keep the title from the search page".into();
-    let mut described = next;
-    described.description = "Build reliable tooling for the engineering team.".into();
-    finish_scan(
-        &mut conn,
-        &second,
-        4,
-        Scan {
-            observed: &[],
-            rows: &[],
-            detail_attempts: &[no_description, described.clone()],
-            complete: true,
-            error: None,
-        },
-    )
-    .unwrap();
+    let mut failed = next_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(failed.draft, oldest);
+    failed.draft.title = "Keep the title from the search page".into();
+    assert!(finish_detail(&mut conn, &failed, 4).unwrap());
+    let mut success = next_detail(&conn, 4).unwrap().unwrap();
+    assert_eq!(success.draft, next);
+    success.draft.description = "Build reliable tooling for the engineering team.".into();
+    assert!(finish_detail(&mut conn, &success, 4).unwrap());
+    let described = success.draft;
     drop(conn);
 
     let conn = store::open(&path).unwrap();
@@ -424,27 +416,18 @@ fn a_detail_response_does_not_restore_a_dismissed_or_imported_card() {
         None,
     )
     .unwrap();
-    let second = claim(&conn, id, 3, true).unwrap().unwrap();
-    let mut attempts = pending_descriptions(&conn, id, 4).unwrap();
-    assert_eq!(attempts.len(), 2);
+    let mut removed = next_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(removed.draft, dismissed);
     dismiss(&mut conn, id, &[dismissed.url]).unwrap();
+    let mut saved = next_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(saved.draft, imported);
     store::intake::save(&mut conn, &imported).unwrap();
-    for draft in &mut attempts {
-        draft.description = "Response arrived after review.".into();
+    for request in [&mut removed, &mut saved] {
+        request.draft.description = "Response arrived after review.".into();
+        assert!(!detail_active(&conn, request, 4).unwrap());
+        assert!(!finish_detail(&mut conn, request, 4).unwrap());
     }
-    finish_scan(
-        &mut conn,
-        &second,
-        4,
-        Scan {
-            observed: &[],
-            rows: &[],
-            detail_attempts: &attempts,
-            complete: true,
-            error: None,
-        },
-    )
-    .unwrap();
+    assert!(next_detail(&conn, 4).unwrap().is_none());
     let updated: i64 = conn.query_row(
         "SELECT count(*) FROM linkedin_search_post WHERE has_description=1 OR attempted_at IS NOT NULL",
         [],
@@ -484,7 +467,6 @@ fn scan_reports_only_new_posts_still_available_for_review() {
         Scan {
             observed: &[],
             rows: &[repeat, dismissed, imported, fresh.clone()],
-            detail_attempts: &[],
             complete: true,
             error: None,
         },
@@ -515,7 +497,6 @@ fn checkpoint_observations_count_only_new_publication_dates() {
             Scan {
                 rows: &[],
                 observed: std::slice::from_ref(&posting),
-                detail_attempts: &[],
                 complete: true,
                 error: None,
             },
@@ -527,4 +508,269 @@ fn checkpoint_observations_count_only_new_publication_dates() {
         2
     );
     assert!(inbox(&conn, search.id).unwrap().is_empty());
+}
+
+fn seed_queue(conn: &mut Connection, rows: &[Draft]) -> i64 {
+    let id = save(conn, None, "Rust", 30, 20, true, 1).unwrap().id;
+    let scan = claim(conn, id, 1, true).unwrap().unwrap();
+    finish(conn, &scan, 2, rows, true, None).unwrap();
+    id
+}
+
+#[test]
+fn rate_limit_streak_survives_restart_and_collection_restore_without_shortening_the_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cooldown.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 0);
+    let backup = store::backup::export(&mut conn).unwrap();
+    for attempt in 1..=7 {
+        assert_eq!(block_until(&conn, 9001 - attempt).unwrap(), 9000);
+        assert_eq!(rate_limit_streak(&conn).unwrap(), (attempt as usize).min(5));
+    }
+    drop(conn);
+
+    let mut conn = store::open(&path).unwrap();
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 5);
+    store::backup::restore(&mut conn, &backup).unwrap();
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 5);
+    assert_eq!(blocked_until(&conn).unwrap(), 9000);
+    reset_rate_limit_streak(&conn).unwrap();
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 0);
+    assert_eq!(blocked_until(&conn).unwrap(), 9000);
+    assert_eq!(block_until(&conn, 9500).unwrap(), 9500);
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 1);
+    seed_queue(&mut conn, &[post(1)]);
+    assert!(take_detail(&conn, 9499).unwrap().is_none());
+    assert!(take_detail(&conn, 9500).unwrap().is_some());
+    assert_eq!(blocked_until(&conn).unwrap(), 0);
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 1);
+}
+
+#[test]
+fn invalid_streak_rolls_back_the_deadline_in_the_same_statement() {
+    let conn = store::open(Path::new(":memory:")).unwrap();
+    block_until(&conn, 600).unwrap();
+    for invalid in [-1.0, 2.5, 6.0] {
+        assert!(
+            conn.execute(
+                "UPDATE linkedin_cooldown SET blocked_until=300,rate_limit_streak=?1 WHERE id=1",
+                [invalid],
+            )
+            .is_err()
+        );
+        assert_eq!(blocked_until(&conn).unwrap(), 600);
+        assert_eq!(rate_limit_streak(&conn).unwrap(), 1);
+    }
+}
+
+#[test]
+fn search_request_cooldown_does_not_rotate_the_description_queue_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let id = seed_queue(&mut conn, &(1..=20).rev().map(post).collect::<Vec<_>>());
+    let initial = claim(&conn, id, 2, true).unwrap().unwrap();
+    let mut clock = 3;
+    for n in 1..=20 {
+        let mut detail = next_detail(&conn, clock).unwrap().unwrap();
+        assert_eq!(detail.search_id, id);
+        assert_eq!(detail.draft.url, post(n).url);
+        if n == 7 {
+            seed_queue(&mut conn, &[post(21)]);
+            let until = clock + 240;
+            block_until(&conn, until).unwrap();
+            assert!(!detail_active(&conn, &detail, clock).unwrap());
+            assert!(!finish_detail(&mut conn, &detail, clock).unwrap());
+            drop(conn);
+            conn = store::open(&path).unwrap();
+            assert!(next_detail(&conn, until - 1).unwrap().is_none());
+            assert_eq!(
+                inbox(&conn, id)
+                    .unwrap()
+                    .iter()
+                    .filter(|job| !job.description.is_empty())
+                    .count(),
+                6
+            );
+            clock = until;
+            detail = next_detail(&conn, clock).unwrap().unwrap();
+            assert_eq!(detail.draft.url, post(n).url);
+        }
+        detail.draft.description = format!("Details for {n}");
+        assert!(finish_detail(&mut conn, &detail, clock).unwrap());
+        assert!(!finish_detail(&mut conn, &detail, clock).unwrap());
+        clock += 60;
+    }
+    assert_eq!(next_detail(&conn, clock).unwrap().unwrap().draft, post(21));
+    assert!(
+        inbox(&conn, id)
+            .unwrap()
+            .iter()
+            .all(|job| !job.description.is_empty())
+    );
+    let after = claim(&conn, id, clock, true).unwrap().unwrap();
+    assert_eq!(initial.revision, after.revision);
+    assert_eq!(initial.checkpoint_order, after.checkpoint_order);
+    assert_eq!(search(&conn, id).unwrap().next_at, 1802);
+}
+
+#[test]
+fn detail_429_moves_all_copies_behind_waiting_jobs_but_ahead_of_later_arrivals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotate.sqlite");
+    let mut conn = store::open(&path).unwrap();
+    let id = seed_queue(&mut conn, &[post(2), post(1)]);
+    let other = seed_queue(&mut conn, &[post(3), post(1)]);
+    let initial = claim(&conn, id, 3, true).unwrap().unwrap();
+    let original = take_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(original.draft, post(1));
+    defer_rate_limited_detail(&mut conn, &original, 300).unwrap();
+    drop(conn);
+
+    let mut conn = store::open(&path).unwrap();
+    assert!(take_detail(&conn, 299).unwrap().is_none());
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 1);
+    assert!(!detail_active(&conn, &original, 300).unwrap());
+    for n in [2, 3, 1] {
+        seed_queue(&mut conn, &[post(n + 10)]);
+        let mut detail = take_detail(&conn, 300).unwrap().unwrap();
+        assert_eq!(detail.draft, post(n));
+        assert_eq!(detail.attempted_at, None);
+        detail.draft.description = format!("Details for {n}");
+        assert!(finish_detail(&mut conn, &detail, 300).unwrap());
+    }
+    let cached = take_detail(&conn, 301).unwrap().unwrap();
+    assert_eq!(cached.search_id, other);
+    assert_eq!(cached.draft.description, "Details for 1");
+    assert!(finish_detail(&mut conn, &cached, 301).unwrap());
+    assert_eq!(next_detail(&conn, 301).unwrap().unwrap().draft, post(12));
+    let after = claim(&conn, id, 301, true).unwrap().unwrap();
+    assert_eq!(initial.revision, after.revision);
+    assert_eq!(initial.checkpoint_order, after.checkpoint_order);
+    assert_eq!(search(&conn, id).unwrap().next_at, 1802);
+}
+
+#[test]
+fn repeated_429s_cycle_through_every_distinct_url_and_keep_the_retry_timestamp() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    seed_queue(&mut conn, &(1..=20).rev().map(post).collect::<Vec<_>>());
+    seed_queue(&mut conn, &[post(1), post(7)]);
+    for i in 0..40 {
+        let now = 10 + 60 * i;
+        let detail = take_detail(&conn, now).unwrap().unwrap();
+        assert_eq!(detail.draft, post((i % 20 + 1) as u32));
+        assert_eq!(detail.attempted_at, None);
+        defer_rate_limited_detail(&mut conn, &detail, now + 60).unwrap();
+        assert!(take_detail(&conn, now + 59).unwrap().is_none());
+    }
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 5);
+}
+
+#[test]
+fn a_lone_429_retries_immediately_after_the_pause_even_if_previously_attempted() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = seed_queue(&mut conn, &[post(1)]);
+    let unavailable = take_detail(&conn, 3).unwrap().unwrap();
+    assert!(finish_detail(&mut conn, &unavailable, 4).unwrap());
+    let retry = take_detail(&conn, 1804).unwrap().unwrap();
+    defer_rate_limited_detail(&mut conn, &retry, 1900).unwrap();
+    assert!(take_detail(&conn, 1899).unwrap().is_none());
+    let ready = take_detail(&conn, 1900).unwrap().unwrap();
+    assert_eq!(ready.draft, post(1));
+    assert_eq!(ready.attempted_at, Some(4));
+    remove(&conn, id).unwrap();
+    defer_rate_limited_detail(&mut conn, &ready, 2000).unwrap();
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 2);
+    assert_eq!(blocked_until(&conn).unwrap(), 2000);
+}
+
+#[test]
+fn failed_queue_rotation_rolls_back_both_the_pause_and_streak() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    seed_queue(&mut conn, &[post(2), post(1)]);
+    let first = next_detail(&conn, 3).unwrap().unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_rotation BEFORE UPDATE OF detail_order ON linkedin_search_post
+         BEGIN SELECT RAISE(ABORT, 'test'); END;",
+    )
+    .unwrap();
+    assert!(defer_rate_limited_detail(&mut conn, &first, 1900).is_err());
+    assert_eq!(rate_limit_streak(&conn).unwrap(), 0);
+    assert_eq!(blocked_until(&conn).unwrap(), 0);
+    assert!(detail_active(&conn, &first, 4).unwrap());
+}
+
+#[test]
+fn inactive_hidden_or_changed_sources_cannot_accept_in_flight_details() {
+    use store::scheduled_sources::{Mode, Provider, set_mode};
+    use store::vacancy_inbox::{Status, set_status};
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = seed_queue(&mut conn, &[post(1)]);
+    let mut request = next_detail(&conn, 3).unwrap().unwrap();
+    request.draft.description = "Old response".into();
+    for mode in [Mode::Paused, Mode::Stopped] {
+        set_mode(&conn, Provider::Linkedin, id, mode, 4).unwrap();
+        assert!(!finish_detail(&mut conn, &request, 5).unwrap());
+        assert!(next_detail(&conn, 5).unwrap().is_none());
+        set_mode(&conn, Provider::Linkedin, id, Mode::Active, 6).unwrap();
+    }
+    assert!(!finish_detail(&mut conn, &request, 7).unwrap());
+    let current = next_detail(&conn, 7).unwrap().unwrap();
+    set_status(&mut conn, None, Some(&post(1).url), Status::Hidden).unwrap();
+    assert!(next_detail(&conn, 8).unwrap().is_none());
+    assert!(!finish_detail(&mut conn, &current, 8).unwrap());
+    set_status(&mut conn, None, Some(&post(1).url), Status::Favorite).unwrap();
+    assert!(next_detail(&conn, 9).unwrap().is_some());
+    remove(&conn, id).unwrap();
+    assert!(!finish_detail(&mut conn, &current, 9).unwrap());
+}
+
+#[test]
+fn an_unavailable_job_is_deferred_across_searches_then_reused_from_cache() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = seed_queue(&mut conn, &[post(2), post(1)]);
+    let second = seed_queue(&mut conn, &[post(1)]);
+    let failed = next_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(failed.draft, post(1));
+    assert!(finish_detail(&mut conn, &failed, 4).unwrap());
+    let mut other = next_detail(&conn, 5).unwrap().unwrap();
+    assert_eq!(other.draft, post(2));
+    other.draft.description = "Available".into();
+    assert!(finish_detail(&mut conn, &other, 6).unwrap());
+    assert!(next_detail(&conn, 1803).unwrap().is_none());
+    assert!(!finish_detail(&mut conn, &failed, 1804).unwrap());
+    let mut retry = next_detail(&conn, 1804).unwrap().unwrap();
+    assert_eq!(retry.search_id, id);
+    retry.draft.description = "Retrieved after retry".into();
+    assert!(finish_detail(&mut conn, &retry, 1805).unwrap());
+    let cached = next_detail(&conn, 1805).unwrap().unwrap();
+    assert_eq!(cached.search_id, second);
+    assert_eq!(cached.draft.description, retry.draft.description);
+    assert!(finish_detail(&mut conn, &cached, 1805).unwrap());
+    assert!(next_detail(&conn, 1806).unwrap().is_none());
+}
+
+#[test]
+fn a_corrupt_draft_or_cache_does_not_block_other_jobs() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let id = seed_queue(&mut conn, &[post(3), post(2), post(1)]);
+    let second = seed_queue(&mut conn, &[post(3)]);
+    conn.execute(
+        "UPDATE linkedin_search_post SET draft='{}' WHERE search_id=?1 AND url=?2",
+        params![id, post(1).url],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE linkedin_search_post SET draft=?1 WHERE search_id=?2 AND url=?3",
+        params![serde_json::to_string(&post(4)).unwrap(), id, post(2).url],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE linkedin_search_post SET draft='{}',has_description=1 WHERE search_id=?1",
+        [second],
+    )
+    .unwrap();
+    let detail = next_detail(&conn, 3).unwrap().unwrap();
+    assert_eq!(detail.draft, post(3));
 }

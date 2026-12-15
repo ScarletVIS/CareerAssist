@@ -270,6 +270,7 @@ fn main() {
             let conn = store::open(&path.join("careerassist.sqlite3"))?;
             source_requests::restore(&conn)?;
             app.manage(Mutex::new(conn));
+            tauri::async_runtime::spawn(linkedin::queue::run(app.handle().clone()));
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Не удалось создать значок CareerAssist в трее: {error}");
             }

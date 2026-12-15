@@ -439,7 +439,7 @@ test("LinkedIn searches without credentials and saves only selected vacancies af
   const vacancies = [
     {title: "Backend developer", company: "Example", description: "Build web services.", skills: [],
       url: "https://www.linkedin.com/jobs/view/123"},
-    {title: "Platform engineer", company: "Sample", description: "", skills: [],
+    {title: "Platform engineer", company: "Sample", description: "", skills: [], metadata: {location:"Berlin"}, publishedAt:"2026-12-12",
       url: "https://www.linkedin.com/jobs/view/456"},
   ];
   let attempts = 0;
@@ -447,13 +447,13 @@ test("LinkedIn searches without credentials and saves only selected vacancies af
     if (command === "save_intake") return {id: 1, existing: false};
     if (++attempts === 1) throw new Error("Выдача недоступна / Public search is unavailable");
     return {rows: vacancies, message: "Загружена часть результатов / Showing partial results"};
-  });
+  }, undefined, "manual");
   ui.provider("linkedin");
   const source = ui.field("Source");
   assert.ok(source.children.some(option => option.value === "linkedin" && option.textContent === "LinkedIn"));
   assert.ok(!tree(source.closest("form")).some(el => el.type === "password"));
   const query = ui.field("Keywords or a LinkedIn posting or search URL");
-  query.value = "https://www.linkedin.com/jobs/search/?keywords=Rust&f_WT=2";
+  query.value = "https://www.linkedin.com/jobs/search-results/?keywords=Rust&f_WT=2";
   ui.field("Maximum results").value = "4";
   assert.deepEqual(ui.calls, []);
   await ui.submit();
@@ -466,6 +466,7 @@ test("LinkedIn searches without credentials and saves only selected vacancies af
   assert.deepEqual(ui.calls, [search, search]);
   assert.equal(ui.status(), "Showing partial results");
   const [first, second] = ui.cards();
+  ui.find(el => el.textContent === "Sample · Berlin · 2026-12-12", second);
   assert.equal(ui.field("Source link", first).value, vacancies[0].url);
   assert.equal(ui.field("Source link", second).value, vacancies[1].url);
   await ui.click("Clear selection");
@@ -489,7 +490,7 @@ test("a LinkedIn posting link can update a vacancy with a missing description", 
   assert.equal(ui.field("Description", ui.cards()[0]).value, posting.description);
   await ui.click("Save selected");
   assert.deepEqual(ui.calls, [
-    ["linkedin_vacancies", {input: url, limit: 20}],
+    ["linkedin_vacancies", {input: url, limit: 1}],
     ["save_intake", {item: posting}],
   ]);
   ui.find(el => el.textContent === "Description updated");
@@ -500,17 +501,14 @@ test("pasting a LinkedIn posting works in both import views while LinkedIn is ra
   installDom(t);
   const description = "Platform engineer\nCompany: Sample\nBuild APIs.\n---\nRust and PostgreSQL are required.";
   const url = "https://www.linkedin.com/jobs/view/123";
-  for (const [view, linkLabel] of [
-    ["manual", "Link to a single vacancy"],
-    [undefined, "Keywords or a LinkedIn posting or search URL"],
-  ]) {
+  for (const view of ["manual", undefined]) {
     const ui = setup(command => {
       if (command === "linkedin_vacancies") throw new Error("LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429.");
       assert.equal(command, "save_intake");
       return {id: 1, existing: true, descriptionUpdated: true};
     }, undefined, view);
     ui.provider("linkedin");
-    const link = ui.field(linkLabel);
+    const link = ui.field("Keywords or a LinkedIn posting or search URL");
     link.value = "https://de.linkedin.com/jobs/view/platform-engineer-123/?trackingId=example#details";
     await ui.submit();
     assert.match(ui.status(), /429/);
@@ -533,7 +531,7 @@ test("pasting a LinkedIn posting works in both import views while LinkedIn is ra
     assert.equal(ui.field("Source link", card).value, url);
     await ui.click("Save selected");
     assert.deepEqual(ui.calls, [
-      ["linkedin_vacancies", {input: originalInput, limit: view === "manual" ? 1 : 20}],
+      ["linkedin_vacancies", {input: originalInput, limit: 1}],
       ["save_intake", {item: {title: "Platform engineer", company: "Sample", description, url, skills: []}}],
     ]);
   }
@@ -611,6 +609,103 @@ test("loading one LinkedIn description preserves the rest of the preview and rev
   }]);
 });
 
+test("a LinkedIn preview caption follows downloaded details and manual edits", async t => {
+  installDom(t);
+  const brief = {title: "Engineer", company: "", description: "", skills: [], url: "https://www.linkedin.com/jobs/view/123"};
+  const posting = {...brief, company: "Example", metadata: {location: "Berlin"}, publishedAt: "2026-12-12", description: "Build tools."};
+  const ui = setup((command, {input}) => {
+    assert.equal(command, "linkedin_vacancies");
+    return {rows: [input === "Rust" ? brief : posting]};
+  });
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
+  await ui.submit();
+  await ui.click("Load description");
+  const caption = ui.find(el => el.textContent === "Example · Berlin · 2026-12-12", ui.cards()[0]);
+  const company = ui.field("Company");
+  company.value = "Edited";
+  company.oninput();
+  assert.equal(caption.textContent, "Edited · Berlin · 2026-12-12");
+  const city = ui.field("City or region");
+  city.value = "Hamburg";
+  city.closest("div").oninput();
+  assert.equal(caption.textContent, "Edited · Hamburg · 2026-12-12");
+});
+
+test("LinkedIn batch loads only missing selected descriptions and stops at the first error", async t => {
+  installDom(t);
+  const jobs = [1, 2, 3, 4, 5, 6, 7].map(id => ({
+    title: "Engineer " + id, company: "", description: id === 2 ? "Already loaded." : "",
+    skills: [], url: "https://www.linkedin.com/jobs/view/" + id,
+  }));
+  const ui = setup((name, {input}) => {
+    assert.equal(name, "linkedin_vacancies");
+    if (input === "Rust") return {rows: jobs};
+    if (input === jobs[5].url) throw new Error("LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429.");
+    return {rows: [{...jobs[0], url: input, company: "From LinkedIn", description: "Build tools."}]};
+  }, undefined, "manual");
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
+  await ui.submit();
+  assert.equal(ui.calls.length, 1);
+  const [first, complete, pasted, changed, skipped, failed, remaining] = ui.cards();
+  ui.field("Company", first).value = "Edited company";
+  ui.field("Description", pasted).value = "Pasted text.";
+  ui.field("Description", pasted).oninput();
+  ui.field("Source link", changed).value = "https://www.linkedin.com/jobs/view/8";
+  ui.field("Source link", changed).oninput();
+  assert.equal(ui.find(el => el.textContent === "Load description", changed).disabled, true);
+  ui.find(el => el.type === "checkbox", skipped).checked = false;
+  await ui.click("Load selected descriptions");
+  assert.deepEqual(ui.calls.slice(1), [0, 5].map(index =>
+    ["linkedin_vacancies", {input: jobs[index].url, limit: 1}]));
+  assert.equal(ui.field("Description", first).value, "Build tools.");
+  assert.equal(ui.field("Company", first).value, "Edited company");
+  assert.equal(ui.field("Description", complete).value, "Already loaded.");
+  assert.equal(ui.field("Description", pasted).value, "Pasted text.");
+  assert.equal(ui.field("Description", remaining).value, "");
+  ui.find(el => el.textContent === "LinkedIn returned HTTP 429.", failed);
+  ui.find(el => el.role === "status" && /Loading stopped · 1\/3 .*429/.test(el.textContent));
+});
+
+test("LinkedIn batch finishes the current request on stop and can resume without reloading it", async t => {
+  installDom(t);
+  const jobs = [1, 2].map(id => ({title: "Engineer", company: "", description: "", skills: [],
+    url: "https://www.linkedin.com/jobs/view/" + id}));
+  let finish;
+  const ui = setup((name, {input}) => {
+    assert.equal(name, "linkedin_vacancies");
+    if (input === "Rust") return {rows: jobs};
+    return new Promise(resolve => {finish = () => resolve({rows: [{...jobs[0], url: input, description: "Build APIs."}]});});
+  });
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Rust";
+  await ui.submit();
+  const pending = ui.click("Load selected descriptions");
+  ui.find(el => el.textContent === "Loading LinkedIn descriptions · 1/2");
+  const stop = ui.find(el => el.textContent === "Stop after this vacancy");
+  assert.equal(stop.hidden, false);
+  for (let el = stop; el; el = el.parentElement) assert.ok(!el.inert);
+  await ui.click("Load selected descriptions");
+  await ui.click("Load description");
+  await ui.click("Save selected");
+  assert.equal(ui.calls.length, 2);
+  stop.onclick();
+  finish();
+  await pending;
+  assert.equal(ui.calls.length, 2);
+  assert.equal(ui.field("Description", ui.cards()[0]).value, "Build APIs.");
+  assert.equal(ui.field("Description", ui.cards()[1]).value, "");
+  assert.equal(stop.hidden, true);
+  ui.find(el => el.textContent === "Descriptions loaded · 1/2 · stopped");
+  const resumed = ui.click("Load selected descriptions");
+  assert.deepEqual(ui.calls.at(-1), ["linkedin_vacancies", {input: jobs[1].url, limit: 1}]);
+  finish();
+  await resumed;
+  assert.equal(ui.field("Description", ui.cards()[1]).value, "Build APIs.");
+  assert.equal(ui.find(el => el.textContent === "Load selected descriptions").hidden, true);
+});
+
 test("a LinkedIn source can run manually while automatic checks are paused", async t => {
   installDom(t);
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
@@ -664,6 +759,12 @@ test("the scheduled source opens its pending LinkedIn postings for manual recove
   assert.equal(toolbar.children[0].textContent, "LinkedIn queue");
   const choices = tree(content).filter(el => el.tag === "input" && el.type === "checkbox");
   assert.deepEqual(choices.map(el => el.checked), [false, false]);
+  const batch = tree(content).find(el => el.textContent === "Load selected descriptions");
+  assert.equal(batch.disabled, true);
+  tree(content).find(el => el.textContent === "Select all").onclick();
+  assert.equal(batch.disabled, false);
+  tree(content).find(el => el.textContent === "Clear selection").onclick();
+  assert.equal(batch.disabled, true);
   tree(content).find(el => el.textContent === "Paste description").onclick();
   const description = tree(content).find(el => el.tag === "label" && el.textContent === "Description").children[0];
   description.value = "Maintain infrastructure.";

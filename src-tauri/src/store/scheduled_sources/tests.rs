@@ -275,6 +275,46 @@ fn pause_allows_an_inflight_fetch_to_finish_and_stop_invalidates_its_claim() {
 }
 
 #[test]
+fn linkedin_description_count_only_includes_reviewable_jobs_awaiting_download() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let source = save(&mut db, &settings(Provider::Linkedin, "Rust"), 10).unwrap();
+    let claim = linkedin_searches::claim(&db, source.id, 10, false)
+        .unwrap()
+        .unwrap();
+    let mut jobs: Vec<_> = (1..=5)
+        .map(|id| posting(&format!("https://www.linkedin.com/jobs/view/{id}")))
+        .collect();
+    for job in &mut jobs[1..] {
+        job.description.clear();
+    }
+    linkedin_searches::finish(&mut db, &claim, 20, &jobs, true, None).unwrap();
+    let initial = get(&db, Provider::Linkedin, source.id).unwrap();
+    assert_eq!((initial.pending, initial.linkedin_missing), (5, Some(4)));
+
+    linkedin_searches::dismiss(&mut db, source.id, std::slice::from_ref(&jobs[1].url)).unwrap();
+    intake::save(&mut db, &jobs[2]).unwrap();
+    db.execute(
+        "INSERT INTO linkedin_inbox_state(url,status) VALUES(?1,'hidden')",
+        [&jobs[3].url],
+    )
+    .unwrap();
+    let until = crate::linkedin_searches::now() + 3600;
+    linkedin_searches::block_until(&db, until).unwrap();
+    let paused = list(&db).unwrap().pop().unwrap();
+    assert_eq!((paused.pending, paused.linkedin_missing), (3, Some(1)));
+    assert_eq!(paused.blocked_until, Some(until));
+    assert!(paused.last_error.is_none());
+    assert_eq!(serde_json::to_value(paused).unwrap()["linkedinMissing"], 1);
+    let hh = save(&mut db, &settings(Provider::Hh, "Rust"), 30).unwrap();
+    assert!(
+        serde_json::to_value(hh)
+            .unwrap()
+            .get("linkedinMissing")
+            .is_none()
+    );
+}
+
+#[test]
 fn active_queues_are_ready_before_next_fetch_and_during_source_cooldown() {
     let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
     let linkedin = save(&mut db, &settings(Provider::Linkedin, "Rust"), 10).unwrap();

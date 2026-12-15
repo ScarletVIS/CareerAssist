@@ -79,6 +79,10 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     due: tr("Ожидает запуска", "Waiting to start"),
   };
   const date = new Intl.DateTimeFormat(lang, {dateStyle: "short", timeStyle: "short"});
+  const formatTime = seconds => {
+    const time = new Date(seconds * 1000);
+    return Number.isFinite(time.valueOf()) ? date.format(time) : tr("Срок неизвестен", "Time unknown");
+  };
   const count = value => value == null ? "—" : String(value);
   const scans = new Map();
   const mutations = new Set();
@@ -314,11 +318,11 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
       detail(metadata, tr("Интервал", "Interval"), tr(`${source.interval} мин`, `${source.interval} min`));
       const hasHistory = source.lastError || source.pending || source.lastFound != null || source.lastAdded != null;
       detail(metadata, tr("Последняя проверка", "Last check"), source.lastRun != null
-        ? date.format(source.lastRun * 1000)
+        ? formatTime(source.lastRun)
         : hasHistory ? tr("Нет данных", "No record") : tr("Ещё не запускался", "Never run"));
       let nextCheck = tr("Автозапуск отключён", "Auto-start is off");
       if (source.mode === "active") {
-        if (scheduled) nextCheck = date.format(source.nextRun * 1000);
+        if (scheduled) nextCheck = formatTime(source.nextRun);
         else if (running) nextCheck = tr("После текущей проверки", "After current check");
         else nextCheck = tr("При ближайшей проверке", "On the next scheduler tick");
       }
@@ -327,8 +331,11 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
       detail(totals, source.provider === "telegram" ? tr("Получено постов", "Posts fetched")
         : tr("Найдено за проверку", "Found on last check"), count(source.lastFound));
       detail(totals, tr("Добавлено в коллекцию", "Added to collection"), count(source.lastAdded));
-      if (source.pending) detail(totals, importsWithoutAI(source.provider)
+      if (source.pending) detail(totals, linkedin || importsWithoutAI(source.provider)
         ? tr("В очереди", "In queue") : tr("Ждут разбора", "Awaiting analysis"), String(source.pending));
+      if (linkedin && source.pending && source.linkedinMissing != null) {
+        detail(totals, tr("Ждут описания", "Awaiting descriptions"), count(source.linkedinMissing));
+      }
       if (source.provider === "telegram") {
         detail(metadata, tr("Авторазбор", "Automatic analysis"), settings.telegramAnalysisEnabled(source.id)
           ? tr("Включён", "On") : tr("Выключен", "Off"));
@@ -370,13 +377,17 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
       facts.append(metadata, totals);
       card.append(summary, facts);
       if (blocked) {
-        const until = date.format(source.blockedUntil * 1000);
+        const until = formatTime(source.blockedUntil);
         const message = linkedin
-          ? tr(`Автоматические проверки приостановлены до ${until}.`, `Automatic checks are paused until ${until}.`)
+          ? tr(`LinkedIn ограничил запросы (HTTP 429). Автопоиск и фоновая загрузка описаний приостановлены до ${until}.`,
+            `Automatic checks are paused until ${until}. The LinkedIn rate limit (HTTP 429) also pauses background description downloads.`)
           : tr(`Ограничение запросов до ${until}.`, `Requests limited until ${until}.`);
         card.append(node("p", message, "scheduled-cooldown"));
       }
-      if (source.lastError) card.append(node("p", errorText(source.lastError), "workspace-error"));
+      if (linkedin && source.lastError?.startsWith("LinkedIn ответил HTTP 429.")) {
+        if (!blocked) card.append(node("p", tr("При последней проверке LinkedIn ограничил запросы (HTTP 429). Срок ограничения истёк.",
+          "LinkedIn rate-limited the last check (HTTP 429). The waiting period has ended."), "workspace-error"));
+      } else if (source.lastError) card.append(node("p", errorText(source.lastError), "workspace-error"));
       if (running) card.append(progressView(source.progress));
       card.append(controls);
       if (removalKey === key) {

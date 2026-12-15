@@ -142,15 +142,26 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     let selectWhenFilled = selectOnlyWithDescriptions && !description.value.trim();
     if (selectWhenFilled) checked.checked = false;
     const terms = node("div", null, "workspace-fields");
+    const caption = linkedIn ? node("small") : null;
+    if (caption) {
+      card.append(caption);
+      company.oninput = terms.oninput = updateCaption;
+    }
     const requirements = node("div", null, "intake-requirements");
     detail.append(terms, requirements);
     const baseline = {...item.metadata};
     if (baseline.salaryNet == null && baseline.salary == null && baseline.salaryMin == null) baseline.salaryBasisUnknown = true;
     let readTerms, readRequirements, baseTerms, undoAnalysis;
+    function updateCaption() {
+      if (!caption) return;
+      caption.textContent = [company.value.trim(), readTerms().location, item.publishedAt].filter(Boolean).join(" · ");
+      caption.hidden = !caption.textContent;
+    }
     function editTerms(metadata, conditions) {
       terms.replaceChildren();
       requirements.replaceChildren();
       readTerms = editVacancyTerms(terms, metadata, lang);
+      updateCaption();
       const fields = node("div", null, "workspace-fields");
       requirements.append(fields);
       readRequirements = editRequirements(fields, requirements, conditions, lang);
@@ -197,37 +208,40 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         detail.open = true;
         description.focus();
       });
-      button(descriptionActions, tr("Загрузить описание", "Load description"), async () => {
-        if (saving || analyzing || loadingDescription || entry.done) return;
-        loadingDescription = true;
-        setBusy(true);
-        panel.inert = true;
+      const load = button(descriptionActions, tr("Загрузить описание", "Load description"), () => loadDescriptions(entry));
+      url.oninput = () => {
+        load.disabled = url.value.trim() !== entry.originalUrl;
+        updateReviewControls();
+      };
+      checked.onchange = updateReviewControls;
+      entry.loadDescription = async open => {
         feedback.textContent = tr("Загружаем описание…", "Loading description…");
         try {
           const result = await invoke("linkedin_vacancies", {input: linkedIn, limit: 1});
-          if (!isCurrent()) return;
+          if (!isCurrent() || !needsDescription(entry)) {
+            feedback.textContent = "";
+            return false;
+          }
           const posting = result.rows.find(row => row.url === linkedIn && row.description.trim());
           if (!posting) {
-            feedback.textContent = result.message ? errorText(result.message, lang) :
-              tr("Описание недоступно. Его можно вставить вручную.", "The description is unavailable. You can paste it manually.");
-            return;
+            throw new Error(result.message ||
+              tr("Описание недоступно. Его можно вставить вручную.", "The description is unavailable. You can paste it manually."));
           }
           if (!company.value.trim()) company.value = posting.company;
           skills.value = mergeSkills(readSkills(skills.value), posting.skills).join(", ");
-          editTerms(suggestedTerms(readTerms(), posting.metadata ?? {}), readRequirements());
-          description.value = posting.description;
+          const conditions = readRequirements();
           if (posting.publishedAt) item.publishedAt = posting.publishedAt;
+          editTerms(suggestedTerms(readTerms(), posting.metadata ?? {}), conditions);
+          description.value = posting.description;
           description.oninput();
-          detail.open = true;
+          if (open) detail.open = true;
           feedback.textContent = "";
+          return true;
         } catch (cause) {
           if (isCurrent()) feedback.textContent = errorText(cause, lang);
-        } finally {
-          loadingDescription = false;
-          panel.inert = false;
-          setBusy(false);
+          throw cause;
         }
-      });
+      };
     }
     title.oninput = () => { name.textContent = title.value; };
     description.oninput = () => {
@@ -243,7 +257,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         analysis.parentElement.hidden = true;
         aiState.textContent = tr("Описание изменилось. Можно запустить анализ снова.", "The description changed. You can run analysis again.");
       }
-      updateAnalysisControls();
+      updateReviewControls();
     };
     entry.read = () => {
       for (const control of detail.querySelectorAll?.("input, select") ?? []) {
@@ -311,7 +325,10 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     entry.readRequirements = () => readRequirements();
     return entry;
   });
-  const selectAll = checked => entries.forEach(e => { if (!e.done) e.checked.checked = checked; });
+  const selectAll = checked => {
+    entries.forEach(e => { if (!e.done) e.checked.checked = checked; });
+    updateReviewControls();
+  };
   button(controls, tr("Выбрать все", "Select all"), () => selectAll(true));
   button(controls, tr("Снять выбор", "Clear selection"), () => selectAll(false));
   const common = field(controls, tr("Общий навык для выбранных", "Shared skill for selected vacancies"));
@@ -323,35 +340,72 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     }
     common.value = "";
   });
-  let saving = false, analyzing = false, loadingDescription = false, stopRequested = false;
+  let saving = false, running = false, stopRequested = false;
   function markDone(entry, label) {
     entry.state.textContent = label;
     entry.checked.checked = false;
     entry.checked.disabled = entry.done = true;
     entry.card.inert = true;
   }
-  const analysisActions = node("div", null, "actions");
-  const analyze = button(analysisActions, tr("Анализировать выбранные", "Analyze selected"), () => runAnalysis());
-  const stop = button(analysisActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
+  const reviewActions = node("div", null, "actions");
+  const batch = entries.filter(entry => entry.loadDescription).length > 1;
+  const loadSelected = button(reviewActions, tr("Загрузить описания выбранных", "Load selected descriptions"), () => loadDescriptions());
+  const hint = node("small", tr("Отметьте вакансии LinkedIn без описания. Между запросами проходит не меньше минуты.",
+    "Select LinkedIn jobs with missing descriptions. Requests are at least a minute apart."));
+  reviewActions.append(hint);
+  const analyze = button(reviewActions, tr("Анализировать выбранные", "Analyze selected"), () => runAnalysis());
+  const stop = button(reviewActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
     stopRequested = true;
     stop.disabled = true;
   });
-  panel.append(controls, analysisActions, progress, cards);
+  stop.hidden = true;
+  panel.append(controls, reviewActions, progress, cards);
   const canAnalyze = entry => !entry.done && !entry.analysis.value && (!entry.linkedIn || entry.description.value.trim());
-  function updateAnalysisControls() {
-    analyze.hidden = !options || analyzing || !entries.some(canAnalyze);
-    stop.hidden = !analyzing;
+  function needsDescription(entry) {
+    return entry.loadDescription && !entry.done && !entry.description.value.trim() && entry.url.value.trim() === entry.originalUrl;
+  }
+  function updateReviewControls() {
+    loadSelected.hidden = hint.hidden = !batch || running || !entries.some(needsDescription);
+    loadSelected.disabled = !entries.some(entry => entry.checked.checked && needsDescription(entry));
+    analyze.hidden = !options || running || !entries.some(canAnalyze);
+  }
+  function setRunning(value, canStop = false) {
+    running = value;
+    stopRequested = stop.disabled = false;
+    stop.hidden = !canStop;
+    setBusy(value);
+    controls.inert = cards.inert = decisions.inert = value;
+    updateReviewControls();
+  }
+  async function loadDescriptions(single) {
+    if (saving || running || !isCurrent()) return;
+    const selected = (single ? [single] : entries.filter(entry => entry.checked.checked)).filter(needsDescription);
+    if (!selected.length) return;
+    setRunning(true, selected.length > 1);
+    let completed = 0;
+    try {
+      for (const [index, entry] of selected.entries()) {
+        if (stopRequested || !isCurrent()) break;
+        if (!needsDescription(entry)) continue;
+        progress.textContent = tr("Загружаем описания LinkedIn", "Loading LinkedIn descriptions") + ` · ${index + 1}/${selected.length}`;
+        if (await entry.loadDescription(Boolean(single))) completed++;
+      }
+      if (isCurrent()) {
+        progress.textContent = tr("Загружено описаний", "Descriptions loaded") + ` · ${completed}/${selected.length}` +
+          (stopRequested ? tr(" · остановлено", " · stopped") : "");
+      }
+    } catch (cause) {
+      if (isCurrent()) progress.textContent = tr("Загрузка остановлена", "Loading stopped") +
+        ` · ${completed}/${selected.length} · ${errorText(cause, lang)}`;
+    } finally {
+      setRunning(false);
+    }
   }
   async function runAnalysis() {
-    if (!options || saving || analyzing || loadingDescription) return;
+    if (!options || saving || running) return;
     const selected = entries.filter(entry => entry.checked.checked && canAnalyze(entry));
     if (!selected.length) return;
-    analyzing = true;
-    stopRequested = false;
-    stop.disabled = false;
-    setBusy(true);
-    controls.inert = cards.inert = save.disabled = true;
-    updateAnalysisControls();
+    setRunning(true, true);
     let completed = 0, failed = 0;
     try {
       for (const [index, entry] of selected.entries()) {
@@ -380,16 +434,13 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
           (failed ? tr(" · анализ прерван. Можно повторить или сохранить черновики.", " · analysis stopped. Retry or save the drafts.") : "");
       }
     } finally {
-      analyzing = false;
-      controls.inert = cards.inert = save.disabled = false;
-      setBusy(false);
-      updateAnalysisControls();
+      setRunning(false);
     }
   }
   const decisions = node("div", null, "actions import-decisions");
   panel.append(decisions);
   const save = button(decisions, tr("Сохранить выбранные", "Save selected"), async () => {
-    if (saving || analyzing || loadingDescription) return;
+    if (saving || running) return;
     const selected = entries.filter(e => e.checked.checked && !e.done);
     if (!selected.length) { notify(tr("Выберите вакансии для сохранения.", "Select vacancies to save.")); return; }
     const missing = selected.find(e => !e.title.value.trim());
@@ -443,11 +494,11 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         ", " + tr("ошибок", "failed") + " · " + failed);
       save.disabled = entries.every(e => e.done);
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
-    finally { saving = false; setBusy(false); panel.inert = false; updateAnalysisControls(); }
+    finally { saving = false; setBusy(false); panel.inert = false; updateReviewControls(); }
   }, "primary");
   if (dismissScheduled) {
     button(decisions, tr("Пропустить выбранные", "Dismiss selected"), async () => {
-      if (saving || analyzing || loadingDescription || !isCurrent()) return;
+      if (saving || running || !isCurrent()) return;
       const selected = entries.filter(entry => entry.checked.checked && !entry.done);
       if (!selected.length) {
         notify(tr("Выберите вакансии, которые хотите пропустить.", "Select the vacancies you want to dismiss."));
@@ -470,11 +521,11 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         saving = false;
         setBusy(false);
         panel.inert = false;
-        updateAnalysisControls();
+        updateReviewControls();
       }
     });
   }
-  updateAnalysisControls();
+  updateReviewControls();
   return autoAnalyze ? runAnalysis() : undefined;
 }
 
@@ -624,13 +675,12 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       load = () => parseVacancies(input.value);
       return;
     }
-    if (manual) {
+    if (manual && id !== "linkedin") {
       const input = field(config, tr("Ссылка на одну вакансию", "Link to a single vacancy"));
       input.type = "url";
       input.required = true;
       input.maxLength = 4096;
       action.textContent = tr("Загрузить вакансию", "Load vacancy");
-      if (id === "linkedin") offerLinkedInPaste(input);
       load = () => {
         const address = input.value.trim();
         const invalid = tr("Вставьте HTTPS-ссылку на отдельную вакансию выбранного источника.",
@@ -639,7 +689,6 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
         try { url = new URL(address); } catch { throw new Error(invalid); }
         if (url.protocol !== "https:" || !postingPaths[id].test(url.pathname)) throw new Error(invalid);
         if (id === "telegram") return run("telegram_vacancies", {input: url.origin + url.pathname});
-        if (id === "linkedin") return run("linkedin_vacancies", {input: address, limit: 1});
         if (id === "hh") return run("headhunter_vacancies", {input: address, limit: 1});
         if (catalogExamples[id]) {
           return run("job_board_vacancies", {provider: id, input: address, limit: 1});
@@ -725,8 +774,11 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     if (id === "linkedin") {
       offerLinkedInPaste(input);
       action.textContent=tr("Загрузить вакансии","Load vacancies");
-      load = () => run("linkedin_vacancies",{input:input.value,limit:Number(limit.value)});
-      showSchedules(id, readSearch);
+      input.maxLength = 4096;
+      input.placeholder = "Rust Developer";
+      load = () => run("linkedin_vacancies", linkedInPostingUrl(input.value)
+        ? {input: input.value.trim(), limit: 1} : readSearch());
+      if (!manual) showSchedules(id, readSearch);
       return;
     }
     if (catalog) {

@@ -145,6 +145,8 @@ pub(crate) struct Source {
     pub(crate) last_added: Option<usize>,
     pub(crate) last_error: Option<String>,
     pub(crate) pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) linkedin_missing: Option<usize>,
     pub(crate) next_run: Option<i64>,
     pub(crate) blocked_until: Option<i64>,
     pub(crate) running: bool,
@@ -159,7 +161,11 @@ fn source_query() -> String {
              WHERE p.search_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED}) AS pending,
             MAX(s.next_at,c.blocked_until) AS next_run,
             s.last_found,
-            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END AS blocked_until
+            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END AS blocked_until,
+            (SELECT count(*) FROM linkedin_search_post p
+             WHERE p.search_id=s.id AND p.dismissed=0 AND p.has_description=0 AND {NOT_IMPORTED}
+               AND NOT EXISTS(SELECT 1 FROM linkedin_inbox_state i WHERE i.url=p.url AND i.status='hidden')
+            ) AS linkedin_missing
          FROM linkedin_search s CROSS JOIN linkedin_cooldown c
          UNION ALL
          SELECT s.provider,s.id,s.name,s.input,s.filter,s.interval_minutes,
@@ -168,7 +174,7 @@ fn source_query() -> String {
              WHERE p.search_id=s.id AND p.draft IS NOT NULL AND {NOT_IMPORTED}),
             MAX(s.next_at,c.blocked_until),
             s.last_found,
-            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END
+            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END, NULL
          FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
          UNION ALL
          SELECT 'telegram',s.id,s.name,'https://t.me/' || s.channel,s.filter,s.interval_minutes,
@@ -178,7 +184,7 @@ fn source_query() -> String {
              WHERE p.channel_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED}),
             s.last_checked+s.interval_minutes*60,
             s.last_found,
-            NULL
+            NULL, NULL
          FROM telegram_channel s"
     )
 }
@@ -209,6 +215,7 @@ fn read_source(row: &Row<'_>) -> rusqlite::Result<Source> {
             last_error
         },
         pending: row.get(12)?,
+        linkedin_missing: row.get(16)?,
         next_run: if mode == Mode::Active {
             row.get(13)?
         } else {

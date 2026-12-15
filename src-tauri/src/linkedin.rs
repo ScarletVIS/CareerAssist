@@ -1,6 +1,6 @@
 //! Search of public LinkedIn Jobs pages.
 use crate::{
-    boards::{Listing, job_postings, plain, response_bytes},
+    boards::{Listing, plain, response_bytes},
     linkedin_searches,
     store::intake::Metadata,
 };
@@ -25,13 +25,13 @@ const MORE: &str = "/jobs-guest/jobs/api/seeMoreJobPostings/search";
 const GUEST_POSTING: &str = "/jobs-guest/jobs/api/jobPosting/";
 const MAX_PAGES: usize = 12;
 const MAX_REDIRECTS: usize = 3;
-pub(crate) const MAX_SCHEDULED_DETAILS: usize = 4;
+pub(crate) mod queue;
 const REQUEST_SPACING: Duration = Duration::from_secs(60);
-const DEFAULT_COOLDOWN_SECS: i64 = 30 * 60;
+const COOLDOWN_MINUTES: [i64; 5] = [2, 5, 10, 20, 30];
 static NEXT_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
 const INPUT: &str = "Введите ключевые слова или ссылку на поиск LinkedIn Jobs с параметром keywords. / Enter keywords or a LinkedIn Jobs search URL containing keywords.";
 const FILTER: &str = "Фильтр ссылки не поддерживается. Упростите поиск LinkedIn или введите ключевые слова. / Unsupported search filter. Simplify the LinkedIn search or enter keywords.";
-const ACCESS: &str = "LinkedIn ограничил доступ к публичному поиску. Откройте поиск на LinkedIn или повторите позже. / LinkedIn restricted access to public search. Open the search on LinkedIn or try again later.";
+pub(crate) const ACCESS: &str = "LinkedIn ограничил доступ к публичному поиску. Откройте поиск на LinkedIn или повторите позже. / LinkedIn restricted access to public search. Open the search on LinkedIn or try again later.";
 const NETWORK: &str = "Не удалось загрузить публичный поиск LinkedIn. Проверьте сеть и повторите позже. / Could not load public LinkedIn search. Check your connection and try again later.";
 const FORMAT: &str = "Не удалось прочитать публичную выдачу LinkedIn. Откройте поиск на LinkedIn. / Could not read the public LinkedIn results. Open the search on LinkedIn.";
 const PARTIAL: &str = "Показаны полученные вакансии. Не удалось загрузить остальные результаты LinkedIn. / Showing the vacancies received so far. The remaining LinkedIn results could not be loaded.";
@@ -67,17 +67,34 @@ pub(crate) fn search_url(input: &str, limit: u32) -> Result<Url, &'static str> {
         return Ok(search);
     }
     let url = Url::parse(input).map_err(|_| INPUT)?;
-    if !linkedin_url(&url) || url.path().trim_end_matches('/') != "/jobs/search" {
+    if !linkedin_url(&url)
+        || !matches!(
+            url.path().trim_end_matches('/'),
+            "/jobs/search" | "/jobs/search-results"
+        )
+    {
         return Err(INPUT);
     }
     let mut params = HashSet::new();
     for (key, value) in url.query_pairs() {
         let value = value.trim();
         match key.as_ref() {
-            "currentJobId" | "origin" | "trackingId" | "trk" | "position" | "refId" | "start"
-            | "pageNum" => continue,
+            "currentJobId"
+            | "origin"
+            | "trackingId"
+            | "trk"
+            | "position"
+            | "refId"
+            | "start"
+            | "pageNum"
+            | "originToLandingJobPostings"
+            | "refresh"
+            | "searchId"
+            | "tracking"
+            | "trkInfo"
+            | "lipi" => continue,
             "keywords" | "location" | "geoId" | "distance" | "f_C" | "f_WT" | "f_E" | "f_JT"
-            | "f_TPR" | "f_AL" | "f_EA" | "sortBy" => {}
+            | "f_TPR" | "f_AL" | "f_EA" | "f_I" | "f_F" | "f_PP" | "f_CR" | "f_SB2" | "sortBy" => {}
             _ => return Err(FILTER),
         }
         if value.is_empty() {
@@ -126,7 +143,7 @@ pub(crate) fn import_url(input: &str, limit: u32) -> Result<Url, &'static str> {
 fn public_path(url: &Url) -> bool {
     let path = url.path().trim_end_matches('/');
     linkedin_url(url)
-        && (path == "/jobs/search"
+        && (matches!(path, "/jobs/search" | "/jobs/search-results")
             || path
                 .strip_prefix("/jobs/")
                 .is_some_and(|slug| slug.ends_with("-jobs") && !slug.contains('/'))
@@ -147,6 +164,7 @@ fn client() -> Result<Client, String> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum LoadError {
+    Cancelled,
     Access,
     RateLimited(i64),
     Missing,
@@ -154,11 +172,19 @@ enum LoadError {
     Network,
 }
 
-async fn wait_for_request(next: &mut Option<Instant>) {
+async fn wait_for_request(
+    next: &mut Option<Instant>,
+    active: impl Fn() -> bool,
+) -> Result<(), LoadError> {
     if let Some(due) = *next {
         sleep_until(due).await;
     }
+    // Recheck after waiting, including redirects and the guest fallback.
+    if !active() {
+        return Err(LoadError::Cancelled);
+    }
     *next = Some(Instant::now() + REQUEST_SPACING);
+    Ok(())
 }
 
 fn redirect_target(url: &Url, location: &str, original_job: Option<&str>) -> Option<Url> {
@@ -167,14 +193,19 @@ fn redirect_target(url: &Url, location: &str, original_job: Option<&str>) -> Opt
         .then_some(target)
 }
 
-async fn load(client: Client, mut url: Url) -> Result<Vec<u8>, LoadError> {
+async fn load(
+    client: Client,
+    mut url: Url,
+    streak: usize,
+    active: impl Fn() -> bool,
+) -> Result<Vec<u8>, LoadError> {
     let original_job = job_id(&url)
         .or_else(|| url.path().strip_prefix(GUEST_POSTING))
         .map(str::to_owned);
     let mut next = NEXT_REQUEST.lock().await;
     let mut remaining_redirects = MAX_REDIRECTS;
     let response = loop {
-        wait_for_request(&mut next).await;
+        wait_for_request(&mut next, &active).await?;
         let response = client
             .get(url.clone())
             .send()
@@ -204,6 +235,7 @@ async fn load(client: Client, mut url: Url) -> Result<Vec<u8>, LoadError> {
                 .get(RETRY_AFTER)
                 .and_then(|value| value.to_str().ok()),
             linkedin_searches::now(),
+            streak,
         ))),
         300..=399 | 401 | 403 | 999 => Err(LoadError::Access),
         404 => Err(LoadError::Missing),
@@ -212,17 +244,23 @@ async fn load(client: Client, mut url: Url) -> Result<Vec<u8>, LoadError> {
     }
 }
 
-fn retry_at(header: Option<&str>, now: i64) -> i64 {
+fn retry_at(header: Option<&str>, now: i64, streak: usize) -> i64 {
     let end = header.and_then(|value| {
         let value = value.trim();
         if value.bytes().all(|byte| byte.is_ascii_digit()) && !value.is_empty() {
-            return Some(now.saturating_add(value.parse().unwrap_or(i64::MAX)));
+            let seconds = value.parse::<i64>().ok()?;
+            return now
+                .checked_add(seconds)
+                .filter(|&time| time <= 253_402_300_799);
         }
         let date = httpdate::parse_http_date(value).ok()?;
         i64::try_from(date.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
     });
-    end.unwrap_or_else(|| now.saturating_add(DEFAULT_COOLDOWN_SECS))
-        .max(now.saturating_add(60))
+    end.unwrap_or_else(|| {
+        let minutes = COOLDOWN_MINUTES[streak.min(COOLDOWN_MINUTES.len() - 1)];
+        now.saturating_add(minutes * 60)
+    })
+    .max(now.saturating_add(60))
 }
 
 struct SearchPage {
@@ -242,14 +280,13 @@ pub(crate) struct SearchResult {
     pub(crate) complete: bool,
     #[serde(skip)]
     pub(crate) retry_at: Option<i64>,
-    #[serde(skip)]
-    pub(crate) access_restricted: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SearchError {
     Failure(&'static str),
     RateLimited(i64),
+    Storage(String),
 }
 
 impl From<&'static str> for SearchError {
@@ -258,84 +295,14 @@ impl From<&'static str> for SearchError {
     }
 }
 
-fn search_page(url: &Url, bytes: &[u8], first: bool) -> Result<SearchPage, &'static str> {
-    let html = std::str::from_utf8(bytes).map_err(|_| FORMAT)?;
-    let doc = Document::from(html);
-    let nodes = doc.select(".job-search-card");
-    let count = nodes.length();
-    let mut cards: Vec<_> = nodes
-        .iter()
-        .filter_map(|node| {
-            let href = node.select("a.base-card__full-link").attr("href")?;
-            let detail = url.join(&href).ok()?;
-            let id = job_id(&detail)?;
-            let canonical = canonical_posting(id);
-            let title = node.select(".base-search-card__title").formatted_text();
-            if title.trim().is_empty() {
-                return None;
-            }
-            Some(Listing {
-                title: title.trim().into(),
-                company: node
-                    .select(".base-search-card__subtitle")
-                    .formatted_text()
-                    .trim()
-                    .into(),
-                url: canonical,
-                description: plain(&node.select(".show-more-less-html__markup").html()),
-                skills: vec![],
-                application_url: None,
-                published_at: node
-                    .select("time[datetime]")
-                    .attr("datetime")
-                    .and_then(|date| crate::store::publications::date(&date)),
-                metadata: metadata(
-                    node.select(".job-search-card__location")
-                        .formatted_text()
-                        .trim(),
-                    None,
-                ),
-            })
-        })
-        .collect();
+mod results;
+use results::search_page;
 
-    if !cards.is_empty()
-        && html.contains("application/ld+json")
-        && let Some(postings) = job_postings(url, html, "", count)
-    {
-        for posting in postings {
-            let Ok(address) = Url::parse(&posting.url) else {
-                continue;
-            };
-            let Some(id) = job_id(&address) else { continue };
-            let canonical = canonical_posting(id);
-            if let Some(card) = cards.iter_mut().find(|card| card.url == canonical) {
-                if card.description.is_empty() {
-                    apply_details(card, posting);
-                } else if card.published_at.is_none() {
-                    card.published_at = posting.published_at;
-                }
-            }
-        }
-    }
-    if cards.is_empty() {
-        let no_results = doc.select(".no-results, .jobs-search__no-results").length() > 0
-            || doc
-                .select(".results-context-header__job-count")
-                .formatted_text()
-                .trim()
-                == "0";
-        if count != 0 || !(no_results || !first && html.trim().is_empty()) {
-            return Err(FORMAT);
-        }
-    }
-    let has_more =
-        count > 0 && (!first || doc.select(".infinite-scroller__show-more-button").length() > 0);
-    Ok(SearchPage {
-        cards,
-        count,
-        has_more,
-    })
+fn access_wall(doc: &Document) -> bool {
+    // The normal guest page also contains a sign-in modal.
+    doc.select("meta[name='pageKey']").attr("content").is_some_and(|key| {
+        ["authwall", "checkpoint", "challenge", "login"].iter().any(|marker| key.contains(marker))
+    }) || doc.select("body.authwall, #challenge-form, form[action*='/checkpoint/challenge/'], #login-form").length() > 0
 }
 
 fn canonical_posting(id: &str) -> String {
@@ -349,223 +316,37 @@ pub(crate) fn is_canonical_posting(input: &str) -> bool {
     job_id(&url).is_some_and(|id| canonical_posting(id) == input)
 }
 
-fn metadata(location: &str, employment: Option<&str>) -> Option<Metadata> {
-    let employment_type = employment.and_then(|value| match value {
-        "Full-time" => Some("fullTime"),
-        "Part-time" => Some("partTime"),
-        "Internship" => Some("internship"),
-        _ => None,
-    });
-    (!location.is_empty() || employment_type.is_some()).then(|| Metadata {
-        location: location.into(),
-        employment_type: employment_type.map(String::from),
-        ..Default::default()
-    })
-}
+mod posting;
+use posting::{apply_details, load_posting, metadata, structured_postings};
 
-fn read_posting(url: &Url, bytes: &[u8]) -> Option<Listing> {
-    let html = std::str::from_utf8(bytes).ok()?;
-    let id = job_id(url)?;
-    let doc = Document::from(html);
-    let description = [
-        ".show-more-less-html__markup",
-        ".jobs-description-content__text",
-    ]
-    .into_iter()
-    .map(|selector| plain(&doc.select(selector).html()))
-    .find(|text| !text.is_empty())
-    .unwrap_or_default();
-    let structured = || {
-        job_postings(url, html, "", 2)?
-            .into_iter()
-            .find(|posting| Url::parse(&posting.url).ok().as_ref().and_then(job_id) == Some(id))
-    };
-    let title = doc
-        .select(".top-card-layout__title, .job-details-jobs-unified-top-card__job-title")
-        .formatted_text();
-    let company = doc
-        .select(".topcard__org-name-link, .job-details-jobs-unified-top-card__company-name")
-        .formatted_text();
-    let location = doc.select(".topcard__flavor--bullet").formatted_text();
-    let employment = doc
-        .select(".description__job-criteria-item")
-        .iter()
-        .find_map(|item| {
-            (item
-                .select(".description__job-criteria-subheader")
-                .formatted_text()
-                .trim()
-                == "Employment type")
-                .then(|| {
-                    item.select(".description__job-criteria-text")
-                        .formatted_text()
-                })
-        });
-    let mut posting = Listing {
-        title: title.trim().into(),
-        company: company.trim().into(),
-        description,
-        skills: vec![],
-        url: canonical_posting(id),
-        application_url: None,
-        published_at: doc
-            .select(".top-card-layout time[datetime], .posted-time-ago__text[datetime]")
-            .attr("datetime")
-            .and_then(|date| crate::store::publications::date(&date)),
-        metadata: metadata(location.trim(), employment.as_deref().map(str::trim)),
-    };
-    if (posting.description.is_empty()
-        || posting.title.is_empty()
-        || posting.company.is_empty()
-        || posting.published_at.is_none())
-        && let Some(data) = structured()
-    {
-        posting.published_at = posting.published_at.or(data.published_at);
-        if posting.description.is_empty() {
-            posting.description = data.description;
-        }
-        if posting.title.is_empty() {
-            posting.title = data.title;
-        }
-        if posting.company.is_empty() {
-            posting.company = data.company;
-        }
-        posting.skills = data.skills;
-    }
-    (!posting.title.is_empty() || !posting.description.is_empty()).then_some(posting)
-}
-
-async fn load_posting(
-    url: &Url,
-    require_title: bool,
-    fetch: &mut impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
-) -> Result<Option<Listing>, LoadError> {
-    let primary = match fetch(url.clone()).await {
-        Ok(bytes) => read_posting(url, &bytes),
-        Err(LoadError::Missing) => None,
-        Err(error) => return Err(error),
-    };
-    let complete = |posting: &Listing| {
-        !posting.description.is_empty() && (!require_title || !posting.title.is_empty())
-    };
-    if primary.as_ref().is_some_and(complete) {
-        return Ok(primary);
-    }
-    let mut guest = Url::parse(SEARCH).expect("valid LinkedIn host");
-    let id = job_id(url).expect("validated LinkedIn job URL");
-    guest.set_path(&format!("{GUEST_POSTING}{id}"));
-    let bytes = fetch(guest).await?;
-    let secondary = read_posting(url, &bytes);
-    let combined = match (primary, secondary) {
-        (Some(mut posting), Some(other)) => {
-            if posting.title.is_empty() {
-                posting.title = other.title;
-            }
-            if posting.company.is_empty() {
-                posting.company = other.company;
-            }
-            if posting.description.is_empty() {
-                posting.description = other.description;
-                posting.skills = other.skills;
-            }
-            posting.metadata = posting.metadata.or(other.metadata);
-            posting.published_at = posting.published_at.or(other.published_at);
-            Some(posting)
-        }
-        (primary, secondary) => primary.or(secondary),
-    };
-    Ok(combined.filter(complete))
-}
-
-fn apply_details(card: &mut Listing, posting: Listing) {
-    if card.published_at.is_none() {
-        card.published_at = posting.published_at;
-    }
-    card.description = posting.description;
-    card.skills = posting.skills;
-    if let Some(mut details) = posting.metadata {
-        if details.location.is_empty()
-            && let Some(previous) = &card.metadata
-        {
-            details.location.clone_from(&previous.location);
-        }
-        card.metadata = Some(details);
-    }
-}
-
-pub(crate) async fn enrich_scheduled(
-    rows: &mut [Listing],
-    pending: Vec<Listing>,
-    limit: usize,
-) -> (Vec<Listing>, Option<i64>) {
-    let Ok(client) = client() else {
-        return (Vec::new(), None);
-    };
-    let fetch = move |url| load(client.clone(), url);
-    enrich(rows, pending, limit, fetch).await
-}
-
-async fn enrich(
-    rows: &mut [Listing],
-    mut pending: Vec<Listing>,
-    limit: usize,
-    mut fetch: impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
-) -> (Vec<Listing>, Option<i64>) {
-    let mut attempted = 0;
-    let mut retry_at = None;
-    let mut rechecked = Vec::new();
-    pending.retain(|old| !rows.iter().any(|row| row.url == old.url));
-    let reserve_for_new = limit / 2;
-    let older_first = pending.len().min(limit - reserve_for_new);
-    let (older, remaining) = pending.split_at_mut(older_first);
-    let candidates = older
-        .iter_mut()
-        .map(|row| (row, true))
-        .chain(
-            rows.iter_mut()
-                .filter(|row| row.description.is_empty())
-                .map(|row| (row, false)),
-        )
-        .chain(remaining.iter_mut().map(|row| (row, true)));
-    for (card, from_queue) in candidates {
-        if attempted == limit {
-            break;
-        }
-        let Ok(url) = Url::parse(&card.url) else {
-            continue;
-        };
-        if !is_canonical_posting(&card.url) {
-            continue;
-        }
-        let stop = match load_posting(&url, false, &mut fetch).await {
-            Ok(Some(posting)) => {
-                apply_details(card, posting);
-                false
-            }
-            Ok(None) | Err(LoadError::Missing | LoadError::Gone | LoadError::Network) => false,
-            Err(LoadError::RateLimited(until)) => {
-                retry_at = Some(until);
-                true
-            }
-            Err(LoadError::Access) => true,
-        };
-        if from_queue {
-            rechecked.push(card.clone());
-        }
-        attempted += 1;
-        if stop {
-            break;
-        }
-    }
-    (rechecked, retry_at)
-}
-
+#[cfg(test)]
 async fn collect(
     search: Url,
     limit: usize,
     checkpoint: &HashSet<String>,
     staged: &HashSet<String>,
     mut fetch: impl AsyncFnMut(Url) -> Result<Vec<u8>, LoadError>,
+) -> Result<SearchResult, SearchError> {
+    collect_pages(
+        search,
+        limit,
+        checkpoint,
+        staged,
+        0,
+        || Ok(()),
+        async |url, _| fetch(url).await,
+    )
+    .await
+}
+
+async fn collect_pages(
+    search: Url,
+    limit: usize,
+    checkpoint: &HashSet<String>,
+    staged: &HashSet<String>,
+    mut streak: usize,
+    mut reset_streak: impl FnMut() -> Result<(), String>,
+    mut fetch: impl AsyncFnMut(Url, usize) -> Result<Vec<u8>, LoadError>,
 ) -> Result<SearchResult, SearchError> {
     let mut items = Vec::new();
     let mut observed = Vec::new();
@@ -576,7 +357,6 @@ async fn collect(
     let mut complete = true;
     let mut more_next = false;
     let mut cooldown = None;
-    let mut access_restricted = false;
     for page in 0..MAX_PAGES {
         let mut url = search.clone();
         if page != 0 {
@@ -584,7 +364,7 @@ async fn collect(
             url.query_pairs_mut()
                 .append_pair("start", &offset.to_string());
         }
-        let results = match fetch(url.clone()).await {
+        let results = match fetch(url.clone(), streak).await {
             Ok(bytes) => search_page(&url, &bytes, page == 0),
             Err(LoadError::Missing | LoadError::Gone) if page != 0 => break,
             Err(LoadError::RateLimited(until)) if items.is_empty() => {
@@ -592,24 +372,33 @@ async fn collect(
             }
             Err(LoadError::RateLimited(until)) => {
                 cooldown = Some(until);
-                access_restricted = true;
                 Err(ACCESS)
             }
-            Err(LoadError::Access) => {
-                access_restricted = true;
-                Err(ACCESS)
-            }
+            Err(LoadError::Access) => Err(ACCESS),
             Err(_) => Err(NETWORK),
         };
         let results = match results {
             Ok(results) => results,
             Err(message) if items.is_empty() => return Err(message.into()),
-            Err(_) => {
-                message = Some(PARTIAL.to_owned());
+            Err(error) => {
+                let access_restricted = error == ACCESS;
+                message = Some(
+                    if access_restricted && cooldown.is_none() {
+                        ACCESS
+                    } else {
+                        PARTIAL
+                    }
+                    .to_owned(),
+                );
                 complete = false;
                 break;
             }
         };
+        // A parsed page breaks the streak even if every vacancy is already staged.
+        if streak != 0 {
+            reset_streak().map_err(SearchError::Storage)?;
+            streak = 0;
+        }
         let previous_count = seen.len();
         let at_checkpoint = results
             .cards
@@ -664,7 +453,6 @@ async fn collect(
         message,
         complete,
         retry_at: cooldown,
-        access_restricted,
     })
 }
 
@@ -673,13 +461,28 @@ pub(crate) async fn search(
     limit: u32,
     checkpoint: &HashSet<String>,
     staged: &HashSet<String>,
+    streak: usize,
+    mut reset_streak: impl FnMut() -> Result<(), String>,
 ) -> Result<SearchResult, SearchError> {
     let client = client().map_err(|_| SearchError::Failure(NETWORK))?;
-    let mut fetch = move |url| load(client.clone(), url);
     if job_id(&url).is_some() {
-        return single_posting(url, &mut fetch).await;
+        let mut fetch = move |url| load(client.clone(), url, streak, || true);
+        let result = single_posting(url, &mut fetch).await?;
+        if streak != 0 {
+            reset_streak().map_err(SearchError::Storage)?;
+        }
+        return Ok(result);
     }
-    collect(url, limit as usize, checkpoint, staged, fetch).await
+    collect_pages(
+        url,
+        limit as usize,
+        checkpoint,
+        staged,
+        streak,
+        reset_streak,
+        move |url, count| load(client.clone(), url, count, || true),
+    )
+    .await
 }
 
 async fn single_posting(
@@ -693,10 +496,10 @@ async fn single_posting(
             message: None,
             complete: true,
             retry_at: None,
-            access_restricted: false,
         }),
         Err(LoadError::RateLimited(until)) => Err(SearchError::RateLimited(until)),
         Err(LoadError::Network) => Err(NETWORK.into()),
+        Err(LoadError::Access) => Err(ACCESS.into()),
         _ => Err(POSTING_UNAVAILABLE.into()),
     }
 }
@@ -769,10 +572,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cancelled_wait_preserves_the_next_request_time() {
         let mut next = None;
-        wait_for_request(&mut next).await;
+        wait_for_request(&mut next, || true).await.unwrap();
         let expected = next;
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), wait_for_request(&mut next))
+            tokio::time::timeout(Duration::from_secs(1), wait_for_request(&mut next, || true))
                 .await
                 .is_err()
         );
@@ -886,7 +689,7 @@ mod tests {
             &HashSet::new(),
             &HashSet::new(),
             async |url| {
-                wait_for_request(&mut next).await;
+                wait_for_request(&mut next, || true).await.unwrap();
                 requests.push(url.to_string());
                 Ok(match url.path() {
                     "/jobs/search/" => format!(
@@ -923,6 +726,44 @@ mod tests {
         assert_eq!(jobs[0].company, "Example Company");
         assert_eq!(jobs[0].url, "https://www.linkedin.com/jobs/view/123");
         assert!(jobs.iter().all(|job| job.description.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_successful_page_resets_the_streak_before_a_later_429() {
+        use crate::store::{self, linkedin_searches as searches};
+        let db = store::open(std::path::Path::new(":memory:")).unwrap();
+        for staged in [HashSet::new(), HashSet::from([canonical_posting("123")])] {
+            searches::block_until(&db, 900).unwrap();
+            let result = collect_pages(
+                search_url("Rust", 4).unwrap(),
+                4,
+                &HashSet::new(),
+                &staged,
+                searches::rate_limit_streak(&db).unwrap(),
+                || searches::reset_rate_limit_streak(&db).map_err(|e| e.to_string()),
+                async |url, streak| {
+                    if url.path() == MORE {
+                        assert_eq!(searches::rate_limit_streak(&db).unwrap(), 0);
+                        return Err(LoadError::RateLimited(retry_at(None, 1000, streak)));
+                    }
+                    assert!(streak > 0);
+                    Ok(format!(
+                        "{}<button class='infinite-scroller__show-more-button'></button>",
+                        card(123, "Rust Engineer")
+                    )
+                    .into_bytes())
+                },
+            )
+            .await;
+            let until = match result {
+                Ok(rows) if !rows.rows.is_empty() => rows.retry_at.unwrap(),
+                Err(SearchError::RateLimited(until)) if !staged.is_empty() => until,
+                other => panic!("unexpected pagination result: {other:?}"),
+            };
+            assert_eq!(until, 1120);
+            searches::block_until(&db, until).unwrap();
+            assert_eq!(searches::rate_limit_streak(&db).unwrap(), 1);
+        }
     }
 
     #[tokio::test]
@@ -1046,53 +887,40 @@ mod tests {
         assert!(page.cards[0].description.is_empty());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn scheduled_details_reserve_capacity_for_new_cards_and_stop_on_429() {
-        let rows_from = |ids: &[u32]| {
-            let html: String = ids.iter().map(|&id| card(id, "Engineer")).collect();
-            search_page(&search_url("Rust", 10).unwrap(), html.as_bytes(), true)
-                .unwrap()
-                .cards
-        };
-        let mut rows = rows_from(&[1, 2, 3, 4]);
-        let pending = rows_from(&[20, 21, 22, 23]);
-        let mut calls = Vec::new();
-        let mut next = None;
-        let started = Instant::now();
-        let (rechecked, until) = enrich(&mut rows, pending, MAX_SCHEDULED_DETAILS, async |url| {
-            wait_for_request(&mut next).await;
-            let id = job_id(&url)
-                .expect("canonical posting")
-                .parse::<u32>()
-                .unwrap();
-            calls.push(id);
-            match id {
-                20 | 1 => {
-                    Ok(b"<div class='show-more-less-html__markup'>Build tools.</div>".to_vec())
-                }
-                21 => Err(LoadError::Gone),
-                2 => Err(LoadError::RateLimited(1900)),
-                _ => panic!("unexpected detail request {id}"),
+    #[test]
+    fn repeated_429s_extend_only_the_fallback_delay() {
+        for (streak, seconds) in [120, 300, 600, 1200, 1800, 1800, 1800]
+            .into_iter()
+            .enumerate()
+        {
+            for header in [None, Some(""), Some("broken"), Some("-3")] {
+                assert_eq!(retry_at(header, 1000, streak), 1000 + seconds);
             }
-        })
-        .await;
-        assert_eq!(calls, [20, 21, 1, 2]);
-        assert!((Duration::from_secs(180)..Duration::from_secs(181)).contains(&started.elapsed()));
-        assert_eq!(until, Some(1900));
-        assert_eq!(rechecked[0].description, "Build tools.");
-        assert!(rechecked[1].description.is_empty());
-        assert_eq!(rows[0].description, "Build tools.");
-        assert!(rows[1].description.is_empty());
+            assert_eq!(retry_at(Some("90"), 1000, streak), 1090);
+            assert_eq!(retry_at(Some("3600"), 1000, streak), 4600);
+            assert_eq!(
+                retry_at(Some("Thu, 01 Jan 1970 00:20:00 GMT"), 1000, streak),
+                1200
+            );
+        }
     }
 
     #[test]
     fn retry_after_accepts_seconds_and_http_dates() {
-        assert_eq!(retry_at(Some(" 240 "), 1000), 1240);
-        assert_eq!(retry_at(Some("0"), 1000), 1060);
-        assert_eq!(retry_at(None, 1000), 2800);
-        assert_eq!(retry_at(Some("invalid"), 1000), 2800);
-        assert_eq!(retry_at(Some("Thu, 01 Jan 1970 01:00:00 GMT"), 1000), 3600);
-        assert_eq!(retry_at(Some("Thu, 01 Jan 1970 00:00:00 GMT"), 1000), 1060);
+        assert_eq!(retry_at(Some(" 240 "), 1000, 0), 1240);
+        assert_eq!(retry_at(Some("90"), 1000, 0), 1090);
+        assert_eq!(retry_at(Some("0"), 1000, 0), 1060);
+        assert_eq!(retry_at(None, 1000, 0), 1120);
+        assert_eq!(retry_at(Some("invalid"), 1000, 0), 1120);
+        assert_eq!(retry_at(Some("99999999999999999999999999"), 1000, 0), 1120);
+        assert_eq!(
+            retry_at(Some("Thu, 01 Jan 1970 01:00:00 GMT"), 1000, 0),
+            3600
+        );
+        assert_eq!(
+            retry_at(Some("Thu, 01 Jan 1970 00:00:00 GMT"), 1000, 0),
+            1060
+        );
     }
 
     #[tokio::test]

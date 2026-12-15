@@ -1,6 +1,5 @@
 use crate::{
-    Db,
-    linkedin::{self, MAX_SCHEDULED_DETAILS},
+    Db, linkedin,
     scheduled_sources::Cancellation,
     store::linkedin_searches::{self as searches, Search},
     with_db,
@@ -8,6 +7,7 @@ use crate::{
 use reqwest::Url;
 use std::{
     collections::HashSet,
+    sync::atomic::{AtomicI64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager};
@@ -16,7 +16,23 @@ const BUSY: &str = "Загрузка LinkedIn уже выполняется. / L
 const MISSING: &str = "Сохранённый поиск LinkedIn не найден или был изменён. / The saved LinkedIn search was removed or changed.";
 
 #[derive(Default)]
-pub(crate) struct Runs(tokio::sync::Mutex<()>);
+pub(crate) struct Runs {
+    pub(crate) request: tokio::sync::Mutex<()>,
+    pub(crate) wake: tokio::sync::Notify,
+    details_after: AtomicI64,
+}
+
+impl Runs {
+    // An access wall is distinct from a server-provided 429 deadline.
+    pub(crate) fn pause_details(&self, at: i64) {
+        self.details_after
+            .fetch_max(at.saturating_add(5 * 60), Ordering::Relaxed);
+    }
+
+    pub(crate) fn details_paused(&self, at: i64) -> bool {
+        self.details_after.load(Ordering::Relaxed) > at
+    }
+}
 
 pub(crate) fn now() -> i64 {
     SystemTime::now()
@@ -35,6 +51,23 @@ fn record_rate_limit(app: &AppHandle, until: i64, has_rows: bool) -> Result<Stri
     Ok(message.into())
 }
 
+fn record_failure(
+    app: &AppHandle,
+    error: linkedin::SearchError,
+    has_rows: bool,
+) -> Result<String, String> {
+    match error {
+        linkedin::SearchError::Storage(message) => Err(message),
+        linkedin::SearchError::RateLimited(until) => record_rate_limit(app, until, has_rows),
+        linkedin::SearchError::Failure(message) => {
+            if message == linkedin::ACCESS {
+                app.state::<Runs>().pause_details(now());
+            }
+            Ok(message.into())
+        }
+    }
+}
+
 async fn fetch(
     app: &AppHandle,
     url: Url,
@@ -42,20 +75,21 @@ async fn fetch(
     checkpoint: &HashSet<String>,
     staged: &HashSet<String>,
 ) -> Result<linkedin::SearchResult, String> {
-    match linkedin::search(url, limit, checkpoint, staged).await {
+    let streak = with_db(app.state(), |conn| searches::rate_limit_streak(conn))?;
+    let reset = || with_db(app.state(), |conn| searches::reset_rate_limit_streak(conn));
+    match linkedin::search(url, limit, checkpoint, staged, streak, reset).await {
         Ok(mut result) => {
             if let Some(until) = result.retry_at {
                 result.message = Some(record_rate_limit(app, until, !result.rows.is_empty())?);
+            } else if result.message.as_deref() == Some(linkedin::ACCESS) {
+                app.state::<Runs>().pause_details(now());
             }
             with_db(app.state(), |conn| {
                 searches::reuse_descriptions(conn, &mut result.rows)
             })?;
             Ok(result)
         }
-        Err(linkedin::SearchError::RateLimited(until)) => {
-            Err(record_rate_limit(app, until, false)?)
-        }
-        Err(linkedin::SearchError::Failure(message)) => Err(message.into()),
+        Err(error) => Err(record_failure(app, error, false)?),
     }
 }
 
@@ -67,7 +101,7 @@ pub(crate) async fn linkedin_vacancies(
 ) -> Result<linkedin::SearchResult, String> {
     let url = linkedin::import_url(&input, limit)?;
     let runs = app.state::<Runs>();
-    let _run = runs.0.try_lock().map_err(|_| BUSY)?;
+    let _run = runs.request.try_lock().map_err(|_| BUSY)?;
     let empty = HashSet::new();
     fetch(&app, url, limit, &empty, &empty).await
 }
@@ -98,66 +132,40 @@ pub(crate) async fn run_saved(
     stop: Option<&Cancellation>,
 ) -> Result<Option<SavedCheck>, String> {
     let state = app.state::<Runs>();
-    let Ok(_run) = state.0.try_lock() else {
+    let Ok(_run) = state.request.try_lock() else {
         return if manual { Err(BUSY.into()) } else { Ok(None) };
     };
     let Some(claim) = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
         }
-        searches::claim(conn, id, now(), manual)
+        let at = now();
+        // A repeated 429 on page two must not starve already discovered jobs.
+        if !manual && !state.details_paused(at) && searches::resume_details_first(conn, at)? {
+            state.wake.notify_one();
+            return Ok(None);
+        }
+        searches::claim(conn, id, at, manual)
     })?
     else {
         return Ok(None);
     };
-    let mut detail_attempts = Vec::new();
-    let fetched: Result<Option<_>, String> = async {
-        let url = newest_first(linkedin::search_url(&claim.input, claim.limit)?);
-        let pending = with_db(app.state(), |conn| {
-            let mut rows = searches::pending_descriptions(conn, id, MAX_SCHEDULED_DETAILS as u32)?;
-            searches::reuse_descriptions(conn, &mut rows)?;
-            Ok(rows)
-        })?;
-        let (cached, mut pending): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .partition(|row| !row.description.trim().is_empty());
-        detail_attempts = cached;
-        // Give one queued card a chance before pagination can hit the limit again.
-        let early = usize::from(!pending.is_empty());
-        if early != 0 && !stop.is_some_and(Cancellation::requested) {
-            let first = pending.drain(..early).collect();
-            let (attempts, blocked_until) = linkedin::enrich_scheduled(&mut [], first, early).await;
-            detail_attempts.extend(attempts);
-            if let Some(until) = blocked_until {
-                return Err(record_rate_limit(app, until, false)?);
-            }
-        }
-        if stop.is_some_and(Cancellation::requested) {
-            return Ok(None);
-        }
-        let mut result = fetch(app, url, claim.limit, &claim.checkpoint, &claim.staged).await?;
-        if result.retry_at.is_none()
-            && !result.access_restricted
-            && !stop.is_some_and(Cancellation::requested)
-        {
-            let (attempts, blocked_until) = linkedin::enrich_scheduled(
-                &mut result.rows,
-                pending,
-                MAX_SCHEDULED_DETAILS - early,
+    let fetched = match linkedin::search_url(&claim.input, claim.limit) {
+        Ok(url) => {
+            fetch(
+                app,
+                newest_first(url),
+                claim.limit,
+                &claim.checkpoint,
+                &claim.staged,
             )
-            .await;
-            detail_attempts.extend(attempts);
-            if let Some(until) = blocked_until {
-                result.message = Some(record_rate_limit(app, until, !result.rows.is_empty())?);
-            }
+            .await
         }
-        Ok(Some(result))
-    }
-    .await;
-    let Some(fetched) = fetched.transpose() else {
-        return Ok(None);
+        Err(error) => Err(error.into()),
     };
-    with_db(app.state(), |conn| {
+    // Commit discovery before the first detail request. The worker has its
+    // own retry state and never moves the search checkpoint or next run.
+    let checked = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
         }
@@ -176,7 +184,6 @@ pub(crate) async fn run_saved(
                 observed: fetched
                     .as_ref()
                     .map_or(&[], |result| result.observed.as_slice()),
-                detail_attempts: &detail_attempts,
                 complete,
                 error,
             },
@@ -186,7 +193,12 @@ pub(crate) async fn run_saved(
             found,
             new_urls: saved.new_urls,
         }))
-    })
+    })?;
+    drop(_run);
+    if checked.is_some() {
+        state.wake.notify_one();
+    }
+    Ok(checked)
 }
 
 #[tauri::command]

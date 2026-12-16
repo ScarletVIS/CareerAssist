@@ -3,7 +3,9 @@ mod ai;
 mod ai_preferences;
 mod backup_files;
 mod boards;
+mod browser_engine;
 mod browser_link;
+mod browser_profiles;
 mod catalog;
 mod catalog_commands;
 mod catalog_identity;
@@ -16,10 +18,12 @@ mod external_apply;
 mod external_form;
 mod gmail;
 mod headhunter;
+mod hh_browser;
 mod intake;
 mod interview;
 mod job_boards;
 mod linkedin;
+mod linkedin_browser;
 mod linkedin_searches;
 mod onboarding;
 mod prepared_apply;
@@ -270,6 +274,8 @@ fn main() {
             let conn = store::open(&path.join("careerassist.sqlite3"))?;
             source_requests::restore(&conn)?;
             app.manage(Mutex::new(conn));
+            hh_browser::retire(app.handle().clone());
+            linkedin_browser::retire(app.handle().clone());
             tauri::async_runtime::spawn(linkedin::queue::run(app.handle().clone()));
             if let Err(error) = tray::setup(app.handle()) {
                 eprintln!("Не удалось создать значок CareerAssist в трее: {error}");
@@ -283,6 +289,7 @@ fn main() {
             ai::ai_rewrite,
             ai::cv::ai_parse_cv,
             ai::experience::ai_draft_experience,
+            experience_chat::ai_chat_reply,
             experience_chat::experience_chat_list,
             experience_chat::experience_chat_get,
             experience_chat::experience_chat_resolve_saved_question,
@@ -291,6 +298,9 @@ fn main() {
             experience_chat::experience_chat_apply,
             ai::vacancy::ai_analyze_vacancy,
             ai::ai_test_connection,
+            ai::ai_claude_code_account,
+            ai::ai_login_claude_code,
+            ai::ai_logout_claude_code,
             ai::ai_codex_account,
             ai::ai_codex_models,
             ai::ai_login_codex,
@@ -339,6 +349,10 @@ fn main() {
             external_apply::external_apply_tick,
             job_boards::job_board_vacancies,
             telegram::telegram_vacancies,
+            linkedin_browser::linkedin_browser_state,
+            linkedin_browser::linkedin_browser_connect,
+            linkedin_browser::linkedin_browser_disconnect,
+            linkedin_browser::linkedin_browser_open,
             linkedin_searches::linkedin_vacancies,
             linkedin_searches::linkedin_searches,
             linkedin_searches::save_linkedin_search,
@@ -397,6 +411,14 @@ fn main() {
             prepared_apply::prepared_candidates,
             prepared_apply::prepared_apply,
             prepared_export::prepared_export,
+            hh_browser::browser_install,
+            hh_browser::browser_state,
+            hh_browser::browser_connect,
+            hh_browser::browser_preferences,
+            hh_browser::browser_sync,
+            hh_browser::browser_tick,
+            hh_browser::browser_disconnect,
+            hh_browser::browser_open_hh,
             gmail::gmail_state,
             gmail::gmail_connect,
             gmail::gmail_sync,

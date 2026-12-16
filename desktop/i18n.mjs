@@ -78,6 +78,8 @@ const copy = {
   vacancyIntake: ["Импорт из текста или файла", "Text or file import"],
   vacancyUnspecified: ["Не указано", "Unspecified"],
   vacancyApplied: ["Уже откликнулись", "Already applied"],
+  addApplication: ["Добавить отклик", "Add application"],
+  openApplication: ["Открыть отклик", "Open application"],
   vacancyNoCompany: ["Компания не указана", "Company unspecified"],
   vacancyNoDescription: ["Описание не добавлено", "No description added"],
   vacancyDescription: ["Краткое описание", "Short description"],

@@ -92,6 +92,7 @@ pub(crate) async fn choose_backup(
 #[tauri::command]
 pub(crate) fn restore_backup(
     token: String,
+    app: tauri::AppHandle,
     db: Db<'_>,
     pending: State<'_, Pending>,
 ) -> Result<backup::Summary, String> {
@@ -99,6 +100,8 @@ pub(crate) fn restore_backup(
     let summary = with_db(db, |conn| {
         backup::restore(conn, selection.selected(&token)?)
     })?;
+    crate::hh_browser::retire(app.clone());
+    crate::linkedin_browser::retire(app);
     selection.json = None;
     Ok(summary)
 }

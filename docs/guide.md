@@ -45,7 +45,7 @@ To create a report with your own data, return to **Getting started**.
 ### Import experience
 
 - **CV import** is available from Profile and Experience. Choose a searchable PDF, DOCX, TXT, or Markdown file up to 5 MB, or paste the text. **Analyze CV** sends the displayed text to the configured AI provider. Review the proposed fields, edit them, and select what to save. The import fills blank profile fields and adds skills, workplaces, projects, cases, and achievements to their respective sections. For a scan, extract the text first and paste it into the import dialog.
-- **Add experience with AI.** Open AI chat in the sidebar and describe your work in your own words. AI can ask about your role, actions, or results and draft experience records. Review and edit those records, then select what to save.
+- **Add experience with AI.** Choose **Add experience** in AI chat and describe your work in your own words. AI can ask about your role, actions, or results and draft experience records. Review and edit those records, then select what to save.
 - **JSON import** accepts jobAssist v2 [vacancy](../examples/vacancy.json) and [experience](../examples/experience.json) files. Review the records and skills before importing. Workplaces and projects are imported as cases. The desktop report uses required skills. Experience requirements, alternatives, and preferred skills appear in the preview for you to review. Exact duplicates are skipped.
 
 ## Find and import vacancies
@@ -97,7 +97,31 @@ Use **Company** to narrow your collection alongside other filters. You can searc
 
 Open a vacancy to see **Publication history**. A recognized repost adds evidence to the timeline while keeping the original position, edits and application status. “First seen” marks when CareerAssist discovered a link with no publication date. Scanning the same link again adds no entry unless the source supplies a new publication day. History covers known observations only. Reposts alone cannot establish whether a vacancy is genuine.
 
+### Sign in to LinkedIn and browse jobs
+
+1. Open **Settings → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Setup requires Python 3.10+ with venv and pip or uv. LinkedIn and hh.ru share the installation.
+2. Select **Connect LinkedIn**. Sign in on the site in the Chromium window within five minutes. Complete any verification on the site. If the window stays open after sign-in, open the feed or Jobs in the same tab. Close the window to cancel.
+3. Select **Browse jobs** to open LinkedIn Jobs. To run a search, choose **Search jobs**, enter keywords or a link and select **Browse on LinkedIn**. Choose **Open in LinkedIn** in a preview or a saved vacancy to view the posting. Close Chromium when you finish browsing.
+
+Browsing with your account is manual. [LinkedIn restricts automation](https://www.linkedin.com/help/linkedin/answer/a1341543) and may require another sign-in or restrict access. **Load vacancies** and scheduled searches use public pages without signing in. If a description is missing, copy it from the site and choose **Paste a LinkedIn posting**.
+
+CareerAssist keeps one LinkedIn profile on this device. **Disconnect LinkedIn** removes the local profile. Saved jobs, scheduled searches and your hh.ru connection stay intact.
+
 ## Applications
+
+### hh.ru status and messages
+
+Open **Settings → Job sites → hh.ru**. You can connect one account per site.
+
+The hh.ru integration is experimental. The [hh.ru applicant agreement](https://hh.ru/account/agreement) prohibits software that mimics applicant actions. Automation may result in account restrictions. Checks stop if the site requests verification or restricts access.
+
+1. With Python 3.10+ and either venv with pip or uv, choose **Install browser** and confirm the Playwright and Chromium download. For an existing virtual environment, set `CAREERASSIST_BROWSER_PYTHON` to its absolute Python path before launching CareerAssist.
+2. Manual status checks are the default. Optionally enable conversation downloads and checks every ten minutes while the app runs. Opening chats may mark messages as read. Downloaded text stays in the local database without additional encryption.
+3. Select **Connect hh.ru** and sign in on the website in the separate Chromium window within five minutes. Complete any verification yourself and open Applications in the same tab if needed. Close the window to cancel. Choose **Open tracker** or go to **Applications → Tracker**. Select an application to view its history and available messages. Choose **Refresh hh.ru** to check again.
+
+Only a unique hh.ru vacancy ID links a thread to a local job. An explicit outgoing application creates a missing tracker entry dated when first seen. Existing manual statuses, next steps and deadlines stay intact. The tracker shows site statuses and conversations in the matching entry. Other threads appear in the same list with an hh.ru label.
+
+Partial checks continue on subsequent runs. Successful reconnection replaces the old browser profile and local hh.ru history. **Disconnect hh.ru** removes both and hides entries that exist only on hh.ru. Local applications stay in the tracker. Collection backups exclude browser profiles and conversations. Reconnect after restoring a backup.
 
 ### Prepare your documents
 
@@ -134,13 +158,18 @@ Open **Settings → Interview transcription** and select **Install Whisper**. Ca
 
 ## Optional AI assistance
 
-Open **Settings → AI connection** to choose a provider for vacancy chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
+Open **Settings → AI connection** to choose a provider for chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
 
 | Provider | Setup | Where the text is processed |
 |---|---|---|
 | Codex | Install the official Codex CLI (tested with 0.170.0), choose **Sign in with ChatGPT**, and complete sign-in in your browser. To disconnect or switch accounts, select **Sign out of Codex**. If the app cannot find the CLI, set the process environment variable `CAREERASSIST_CODEX_BIN` to the absolute path of the executable (`codex.exe` on Windows). [Codex authentication](https://developers.openai.com/codex/auth/) | OpenAI, under your account. Codex uses a separate profile in the CareerAssist data directory. |
-| Claude | Enter an Anthropic Console workspace API key and a model ID available to that workspace. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
+| Claude Code | Install the current native [Claude Code](https://code.claude.com/docs/en/quickstart) CLI, choose **Sign in with Claude Code** and finish in your browser. Leave the model blank or enter a name such as `sonnet`. Set `CAREERASSIST_CLAUDE_BIN` to the absolute executable path for a custom installation. Sign out in the same section. | Anthropic through your installed Claude Code CLI with a separate CareerAssist profile. |
+| Claude API | Enter an Anthropic Console workspace API key and a model ID available to that workspace. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
 | Ollama | Start Ollama on this computer, download a model with a command such as `ollama pull llama3.2:3b`, and enter its name from `ollama list`. Use a server version that supports the `:local` source selector. [Ollama setup](https://docs.ollama.com/quickstart) | The local server at `127.0.0.1:11434`. Once the model is downloaded, you can work offline. |
+
+In **AI chat**, select **General chat** and choose a model above the message box. With Codex set to Automatic in Settings, the chat prefers GPT-6.3 Astra, then GPT-6.2 Astra if available to your account. Changing the chat model leaves your global settings in place.
+
+Select **Profile and experience** to ask for a LinkedIn post or interview examples based on your work. Each message then includes your current profile, contacts, salary preferences, workplaces, projects, achievements and cases. Starting or reopening a chat clears the checkbox. Earlier replies can still contain personal details. Start a new chat to exclude them.
 
 Open a general résumé draft or a draft for a vacancy. Choose **Improve with AI** in reading mode or **Suggest an edit with AI** in the editor. Both buttons send the current draft and a short editing instruction to your configured provider. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. Collection backups omit provider credentials.
 

@@ -273,3 +273,60 @@ body:has(.experience-chat-page) {
     margin-inline-start: 0;
   }
 }
+
+.experience-chat-controls,
+.experience-chat-model,
+.experience-chat-profile {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.experience-chat-controls {
+  flex-wrap: wrap;
+  gap: .45rem 1rem;
+  color: var(--sub);
+}
+
+.experience-chat-controls > select {
+  width: auto;
+  max-width: 100%;
+}
+
+.experience-chat-model > span:first-child {
+  white-space: nowrap;
+}
+
+.experience-chat-model :is(input, select, .paged-select) {
+  width: min(15rem, 35vw);
+  text-overflow: ellipsis;
+}
+
+.experience-chat-profile {
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.experience-chat-profile input {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+
+.experience-chat-model-status {
+  color: var(--sub);
+}
+
+.experience-chat-model-status:empty {
+  display: none;
+}
+
+.experience-chat-provider button {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: inherit;
+  text-decoration: underline;
+}

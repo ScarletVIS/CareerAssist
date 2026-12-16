@@ -29,19 +29,68 @@ function settingsScreen(t) {
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
   return (invoke, settings, {transcription = false, focusTranscription = false, onWhisperInstallComplete,
-    focusGmail = false, syncGmail, openGmail} = {}) => {
+    focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
       if (!transcription && command === "interview_whisper_get") return Promise.resolve({supported: false});
+      if (!focusHh && command === "browser_state") return Promise.resolve({connected: false, automatic: false, readMessages: false});
+      if (!focusLinkedIn && command === "linkedin_browser_state") return Promise.resolve({connected: false, needsLogin: false});
       if (!syncGmail && command === "gmail_state") return Promise.resolve({connected: false, signInAvailable: false});
       return invoke(command, args);
     };
     const ready = renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
-      isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail});
+      isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
+      focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
     const label = [...content.walk()].find(node => node.textContent === "Codex model");
     return {codex: label.querySelector("select"), label, content, ready};
   };
 }
+
+test("Job sites focuses hh.ru and routes public LinkedIn search independently of sign-in", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let refresh;
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    calls.push([command, args]);
+    return {connected: true, automatic: false, readMessages: false};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusHh: true, registerHhRefresh: fn => { refresh = fn; },
+    openTracker: () => calls.push("tracker"), openLinkedInSearch: () => calls.push("search")});
+  assert.equal(typeof refresh, "function");
+  const find = label => [...view.content.walk()].find(el => el.textContent === label);
+  assert.equal(find("hh.ru").focused, true);
+  assert.deepEqual(find("hh.ru").scrolled, {block: "start"});
+  assert.ok(find("Job sites"));
+  assert.ok(find("LinkedIn"));
+  assert.ok(find("Search public jobs without signing in"));
+  await view.ready;
+  find("Set up search").onclick();
+  find("Open tracker").onclick();
+  assert.deepEqual(calls, [["browser_state", {summaryOnly: true}], "search", "tracker"]);
+});
+
+test("LinkedIn has a dedicated sign-in and shares one Chromium installer with hh.ru", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    calls.push(command);
+    return {connected: true, needsLogin: false};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusLinkedIn: true, openLinkedInIntake: () => calls.push("intake")});
+  await view.ready;
+  const find = label => [...view.content.walk()].find(el => el.textContent === label);
+  assert.equal(find("LinkedIn").focused, true);
+  assert.deepEqual(find("LinkedIn").scrolled, {block: "start"});
+  assert.equal(find("Browse jobs").hidden, false);
+  assert.equal(find("Connect hh.ru").hidden, false);
+  assert.equal([...view.content.walk()].filter(el => el.textContent === "Install browser").length, 1);
+  find("Search jobs").onclick();
+  assert.deepEqual(calls, ["linkedin_browser_state", "intake"]);
+});
 
 test("Settings focuses Gmail, manages the session, and links back to replies", async t => {
   const screen = settingsScreen(t);
@@ -58,7 +107,8 @@ test("Settings focuses Gmail, manages the session, and links back to replies", a
     return connected;
   }, openGmail: () => calls.push("replies")});
   const refresh = await view.ready;
-  const find = label => [...view.content.walk()].find(el => el.textContent === label);
+  const gmail = [...view.content.walk()].find(el => el.className?.includes("settings-gmail"));
+  const find = label => [...gmail.walk()].find(el => el.textContent === label);
   assert.equal(find("Gmail").focused, true);
   assert.deepEqual(find("Gmail").scrolled, {block: "start"});
   assert.equal(find("Check now"), undefined);
@@ -233,7 +283,7 @@ test("appearance and AI defaults reopen without the Claude session key", async (
   assert.equal(settings.aiPreferences.provider, "ollama");
   settings.setTheme("dark");
   assert.equal(root.dataset.theme, "dark");
-  const models = {claude: "demo-claude", ollama: "demo:3b", codex: ""};
+  const models = {claude: "demo-claude", claudeCode: "", ollama: "demo:3b", codex: ""};
   await settings.setAiPreferences({provider: "claude", models, apiKey: ""});
   await settings.setAiPreferences({provider: "claude", models, apiKey: "synthetic-test-key"});
   assert.equal(settings.aiPreferences.apiKey, "synthetic-test-key");
@@ -259,10 +309,67 @@ test("existing settings migrate from localStorage and native defaults win in ano
   };
   const first = await openSettings(legacyStorage(legacy), {dataset: {}}, invoke);
   const restarted = await openSettings(legacyStorage({provider: "ollama"}), {dataset: {}}, invoke);
-  const migrated = {...legacy, models: {...legacy.models, codex: ""}};
+  const migrated = {...legacy, models: {...legacy.models, codex: "", claudeCode: ""}};
   assert.deepEqual(calls[0], ["load_ai_preferences", {legacy: migrated}]);
   assert.deepEqual(first.aiPreferences, {...migrated, apiKey: ""});
   assert.deepEqual(restarted.aiPreferences, first.aiPreferences);
+});
+
+test("Claude Code signs in separately, remembers its model, and leaves the API connection intact", async t => {
+  const screen = settingsScreen(t);
+  const storage = {getItem: () => null};
+  let saved = {provider: "claude", models: {claude: "api-model"}};
+  const calls = [];
+  let signedIn = false;
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return saved;
+    if (command === "save_ai_preferences") { saved = args.preferences; return; }
+    calls.push([command, args]);
+    if (command === "ai_login_claude_code") signedIn = true;
+    if (command === "ai_logout_claude_code") signedIn = false;
+    if (command === "ai_claude_code_account") return {signedIn, email: signedIn ? "fixture@example.org" : null};
+  };
+  const view = screen(invoke, await openSettings(storage, new Element("html"), invoke));
+  const find = (text, root = view) => [...root.content.walk()].find(node => node.textContent === text);
+  const key = find("Anthropic API key").querySelector("input");
+  key.value = "test-key";
+  key.oninput();
+  const provider = find("Provider").querySelector("select");
+  assert.ok(provider.children.some(option => option.value === "claudeCode"));
+  provider.value = "claudeCode";
+  provider.onchange();
+  await new Promise(setImmediate);
+  assert.ok(find("Not signed in to Claude Code."));
+  assert.equal(find("Anthropic API key").hidden, true);
+  assert.equal(key.value, "");
+  assert.equal(view.label.hidden, true);
+  const model = find("Model name").querySelector("input");
+  assert.equal(model.placeholder, "Automatic");
+  await find("Sign in with Claude Code").onclick();
+  assert.ok(find("Claude Code account · fixture@example.org"));
+  await find("Test connection").onclick();
+  model.value = " sonnet ";
+  model.oninput();
+  await find("Test connection").onclick();
+  await find("Sign out of Claude Code").onclick();
+  assert.ok(find("Not signed in to Claude Code."));
+  assert.deepEqual(calls, [
+    ["ai_claude_code_account", undefined], ["ai_login_claude_code", undefined], ["ai_claude_code_account", undefined],
+    ["ai_test_connection", {provider: "claudeCode", model: null, apiKey: null}],
+    ["ai_test_connection", {provider: "claudeCode", model: "sonnet", apiKey: null}],
+    ["ai_logout_claude_code", undefined], ["ai_claude_code_account", undefined],
+  ]);
+  assert.equal(saved.models.claude, "api-model");
+  assert.equal(saved.models.claudeCode, "sonnet");
+  assert.equal(Object.hasOwn(saved, "apiKey"), false);
+  const reopened = screen(invoke, await openSettings(storage, new Element("html"), invoke));
+  assert.equal(find("Provider", reopened).querySelector("select").value, "claudeCode");
+  assert.equal(find("Model name", reopened).querySelector("input").value, "sonnet");
+  provider.value = "claude";
+  provider.onchange();
+  assert.equal(model.value, "api-model");
+  assert.equal(key.value, "test-key");
+  assert.equal(find("Anthropic API key").hidden, false);
 });
 
 test("Settings lists signed-in Codex models and persists the one used to check the connection", async t => {

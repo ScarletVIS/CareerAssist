@@ -85,11 +85,40 @@ test("rewrite sends the Codex model selected in Settings without looking up the 
   }]]);
 });
 
+test("Claude Code rewrites use the CLI model and never send a Claude API key", async () => {
+  for (const model of ["", "sonnet"]) {
+    const aiPreferences = {provider: "claudeCode", models: {claudeCode: model, claude: "api-model"}, apiKey: "test-key"};
+    const {nodes, calls} = editor(() => "Example result", "en", aiPreferences);
+    await nodes.request.onclick();
+    assert.deepEqual(calls, [["ai_rewrite", {
+      provider: "claudeCode", model: model || null, apiKey: null, language: "en", text: nodes.draft.value,
+    }]]);
+  }
+});
+
+test("a failed Claude Code login can be retried without changing provider or model", async () => {
+  const nodes = controls();
+  let attempts = 0;
+  const settings = bindProvider(nodes, {lang: "ru", aiPreferences: {provider: "claudeCode", models: {claudeCode: "sonnet"}},
+    isCurrent: () => true, invoke(command) {
+      assert.equal(command, "ai_login_claude_code");
+      if (++attempts === 1) throw Error("Вход отменён. / Login cancelled.");
+    }});
+  assert.equal(nodes.request.textContent, "Отправить в Anthropic");
+  assert.equal(nodes.login.textContent, "Войти через Claude Code");
+  await nodes.login.onclick();
+  assert.equal(nodes.status.textContent, "Вход отменён.");
+  assert.equal(nodes.login.disabled, false);
+  await nodes.login.onclick();
+  assert.equal(nodes.status.textContent, "Вход в Claude Code выполнен.");
+  assert.deepEqual(settings.options(), {provider: "claudeCode", model: "sonnet", apiKey: null});
+});
+
 test("managing providers retains both model names and the session key when switching", () => {
   const nodes = controls();
   nodes.request.textContent = "Check connection";
   const updates = [];
-  const aiPreferences = {provider: "ollama", models: {claude: "cloud-model", ollama: "local-model", codex: "codex-model"}, apiKey: ""};
+  const aiPreferences = {provider: "ollama", models: {claude: "cloud-model", claudeCode: "sonnet", ollama: "local-model", codex: "codex-model"}, apiKey: ""};
   const settings = bindProvider(nodes, {lang: "en", aiPreferences, managePreferences: true},
     () => updates.push(settings.preferences()));
   assert.deepEqual(updates, []);

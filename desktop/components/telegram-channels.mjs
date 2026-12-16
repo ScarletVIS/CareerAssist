@@ -1,3 +1,4 @@
+import {providerNames} from "./ai-draft.mjs";
 import {localizeError} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
@@ -56,10 +57,9 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
     "CareerAssist проверяет расписание, пока приложение открыто.",
     "CareerAssist checks on schedule while the app is open."
   ));
-  const providerName = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"};
   const aiHelp = node("small", options
-    ? tr(`При авторазборе текст постов обрабатывает ${providerName[options.provider]}. Найденные вакансии сохраняются автоматически.`,
-      `With automatic analysis, ${providerName[options.provider]} analyzes posts and vacancies are saved automatically.`)
+    ? tr(`При авторазборе текст постов обрабатывает ${providerNames[options.provider]}. Найденные вакансии сохраняются автоматически.`,
+      `With automatic analysis, ${providerNames[options.provider]} analyzes posts and vacancies are saved automatically.`)
     : tr("Подключите ИИ в настройках и запустите проверку ещё раз, чтобы разобрать ожидающие посты.",
       "Set up AI in Settings, then run another check to analyze waiting posts."));
   const formActions = node("div", null, "actions import-decisions");

@@ -1,3 +1,4 @@
+import {linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
 import {createPagination} from "./pagination.mjs";
 import {providerError} from "./ai-draft.mjs";
 import {formatPayBasis, formatVacancyPay, formatWorkArrangement} from "./fit.mjs";
@@ -247,7 +248,9 @@ export async function renderVacancyInbox({content, toolbar, lang, invoke, isCurr
       actions.append(action(tr("Показать снова", "Show again"), () => change("new")));
     }
     if (linkedinUrl && row.status !== "hidden") {
-      const sourceLink = element("a", tr("Открыть в LinkedIn", "Open in LinkedIn"));
+      const posting = linkedInPostingUrl(linkedinUrl);
+      if (posting) actions.append(linkedInViewer({invoke, lang, input: posting}));
+      const sourceLink = element("a", tr("Открыть ссылку", "Open link"));
       sourceLink.href = linkedinUrl;
       sourceLink.target = "_blank";
       sourceLink.rel = "noopener noreferrer";

@@ -1,4 +1,6 @@
 //! Text editing and vacancy analysis. No database handle or collection is passed to providers.
+mod claude_code;
+mod cli;
 mod codex;
 pub(crate) mod cv;
 pub(crate) mod experience;
@@ -55,6 +57,8 @@ impl RequestMode<'_> {
 pub(crate) enum Provider {
     Codex,
     Claude,
+    #[serde(rename = "claudeCode")]
+    ClaudeCode,
     Ollama,
 }
 
@@ -160,6 +164,16 @@ fn codex_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|_| "Не удалось открыть каталог Codex. / Codex data directory unavailable.".into())
 }
 
+fn claude_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map(|path| path.join("claude-code"))
+        .map_err(|_| {
+            "Не удалось открыть каталог Claude Code. / Claude Code data directory unavailable."
+                .into()
+        })
+}
+
 #[tauri::command]
 pub(crate) async fn ai_rewrite(
     app: AppHandle,
@@ -250,13 +264,17 @@ async fn call_provider(
     output_tokens: u32,
 ) -> Result<String, String> {
     let answer = match provider {
-        Provider::Codex => {
+        Provider::Codex | Provider::ClaudeCode => {
             let model = model
                 .as_deref()
                 .filter(|name| !name.trim().is_empty())
                 .map(|name| model_name(Some(name)))
                 .transpose()?;
-            codex::generate(prompt, &codex_dir(app)?, model).await?
+            if provider == Provider::ClaudeCode {
+                claude_code::generate(prompt, &claude_dir(app)?, model).await?
+            } else {
+                codex::generate(prompt, &codex_dir(app)?, model).await?
+            }
         }
         Provider::Claude => {
             let key = api_key
@@ -277,6 +295,25 @@ async fn call_provider(
         );
     }
     Ok(answer)
+}
+
+#[tauri::command]
+pub(crate) async fn ai_claude_code_account(
+    app: AppHandle,
+) -> Result<claude_code::ClaudeAccount, String> {
+    claude_code::account(&claude_dir(&app)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn ai_login_claude_code(app: AppHandle) -> Result<(), String> {
+    let _session = REQUEST.try_lock().map_err(|_| REQUEST_BUSY)?;
+    claude_code::login(&claude_dir(&app)?).await
+}
+
+#[tauri::command]
+pub(crate) async fn ai_logout_claude_code(app: AppHandle) -> Result<(), String> {
+    let _session = REQUEST.try_lock().map_err(|_| REQUEST_BUSY)?;
+    claude_code::logout(&claude_dir(&app)?).await
 }
 
 #[tauri::command]

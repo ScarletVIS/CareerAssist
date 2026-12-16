@@ -1,4 +1,4 @@
-import {providerError} from "./ai-draft.mjs";
+import {providerError, providerNames} from "./ai-draft.mjs";
 import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
@@ -328,12 +328,11 @@ export function openCvImport({lang, invoke, aiPreferences, afterImport, notice})
   input.placeholder = t.placeholder;
   const prefs = typeof aiPreferences === "function" ? aiPreferences() : aiPreferences;
   const provider = vacancyAnalysisOptions(prefs);
-  const providerName = {codex:"OpenAI", claude:"Anthropic"};
   const hint = node("small", !provider ? t.setup : provider.provider === "ollama"
     ? tr("Текст резюме, включая контакты, получит локальная модель Ollama.",
       "The local Ollama model receives the CV text, including any contact details.")
-    : tr(`Текст резюме, включая контакты, будет отправлен в ${providerName[provider.provider]}.`,
-      `The CV text, including any contact details, is sent to ${providerName[provider.provider]}.`));
+    : tr(`Текст резюме, включая контакты, будет отправлен в ${providerNames[provider.provider]}.`,
+      `The CV text, including any contact details, is sent to ${providerNames[provider.provider]}.`));
   const analyze = action(t.analyze, "primary");
   const sourceActions = node("div", null, "actions");
   sourceActions.append(analyze);

@@ -697,3 +697,18 @@ test("posting history separates known dates from first sightings and pages recen
   assert.ok(more.hidden);
   assert.ok(publicationHistory([], "ru").descendants().some(n => n.textContent === "Пока нет данных о публикациях."));
 });
+
+test("a saved vacancy opens only its LinkedIn source in the connected browser", async t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  const card = vacancyDetail({id: 9, title: "Engineer", skills: []}, [
+    {url: "https://www.linkedin.com.evil.example/jobs/view/321/"},
+    {url: "https://fr.linkedin.com/jobs/view/engineer-123?trk=example"},
+  ], "en", null, async (...args) => { calls.push(args); return {connected: true}; });
+  const buttons = card.descendants().filter(node => node.textContent === "Open in LinkedIn");
+  assert.equal(buttons.length, 1);
+  assert.deepEqual(calls, []);
+  await buttons[0].onclick();
+  assert.deepEqual(calls, [["linkedin_browser_open", {input: "https://www.linkedin.com/jobs/view/123"}]]);
+});

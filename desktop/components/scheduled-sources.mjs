@@ -1,4 +1,4 @@
-import {providerError} from "./ai-draft.mjs";
+import {providerError, providerNames} from "./ai-draft.mjs";
 import {createPagination} from "./pagination.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {catalogExamples, companyBoardExamples, scheduledProviderNames} from "./vacancy-providers.mjs";
@@ -50,7 +50,7 @@ function detail(list, label, value) {
 }
 
 export function renderScheduledSources({content, toolbar, lang, invoke, isCurrent, aiPreferences, settings, openSettings,
-  openFeeds, openLinkedInInbox, onImported, onAnalysisChanged, onScanComplete, returnFocusKey}) {
+  openFeeds, openLinkedInInbox, onImported, onAnalysisChanged, onScanComplete, returnFocusKey, addLinkedIn = false}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const title = tr("Поиск по расписанию", "Scheduled search");
   const addLabel = tr("Добавить источник", "Add source");
@@ -93,11 +93,11 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
 
   function aiNote(showSettings) {
     const note = node("div", null, "scheduled-note");
-    const destination = {codex: "OpenAI", claude: "Anthropic"}[options?.provider];
+    const destination = providerNames[options?.provider];
     const message = !options
       ? tr("Talanto, Greenhouse, Lever и Ashby добавляют вакансии в коллекцию без ИИ. Для авторазбора других источников подключите ИИ.",
         "Talanto, Greenhouse, Lever and Ashby add vacancies to the collection without AI. Set up AI to analyze postings from other sources.")
-      : destination
+      : options.provider !== "ollama"
         ? tr(`Для авторазбора текст объявлений отправляется в ${destination}.`,
           `Automatic analysis sends posting text to ${destination}.`)
         : tr("Текст объявлений обрабатывает локальная модель Ollama.",
@@ -613,7 +613,8 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     heading.focus();
   }
 
-  renderList();
+  if (addLinkedIn) renderEditor();
+  else renderList();
   return () => {
     disposed = true;
     clearTimeout(timer);

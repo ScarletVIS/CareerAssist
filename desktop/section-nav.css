@@ -67,11 +67,15 @@
 }
 #toolbar .section-back:hover { color: var(--accent); text-decoration: underline; text-underline-offset: .2em; }
 
-.vacancy-record-actions button {
+@media (max-width: 1320px) {
+  #toolbar:has(> .vacancy-record-actions) { grid-template-columns: minmax(0, 1fr); }
+  #toolbar > .vacancy-record-actions { justify-self: start; }
+}
+.vacancy-record-actions button:not(.primary) {
   border-color: transparent;
   background: transparent;
 }
-.vacancy-record-actions button:hover { background: var(--hover); }
+.vacancy-record-actions button:not(.primary):hover { background: var(--hover); }
 .vacancy-record-actions .vacancy-delete:not(:hover, :focus-visible) { color: var(--sub); }
 
 .view-switch {

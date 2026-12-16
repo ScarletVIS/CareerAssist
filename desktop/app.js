@@ -63,6 +63,7 @@ let closeScheduledSources;
 let refreshAutoApplyView;
 let refreshPrepared;
 let refreshGmail;
+let refreshHh;
 let refreshInbox;
 let refreshHome;
 let documentsView;
@@ -70,6 +71,7 @@ let experienceChat;
 let page = "home", activeId = null, activeVersion = null, generation = 0, noticeTimer;
 const vacancyViews = ["vacancy", "report", "documents", "chat", "interview"];
 let vacancyOrigin = "vacancies";
+let vacancyOriginThread;
 let interviewDraftPending = false;
 let screeningWritePending = false, callRecordingPending = false;
 let editKind, editId, existingUnspecified, readDetails, saving = false;
@@ -192,7 +194,8 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
-function navigate(next, id = null, {versionId = null, exampleKey = null, restoreVacancyFocus = true} = {}) {
+function navigate(next, id = null, {versionId = null, exampleKey = null, restoreVacancyFocus = true,
+  initialVacancyId = null, hhThread = null, addLinkedIn = false} = {}) {
   if (callRecordingPending) {
     notice(t("finishScreeningRecording"));
     return;
@@ -207,7 +210,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       byId("discard-interview").onclick = () => {
         interviewDraftPending = false;
         leaveInterview.close();
-        navigate(next, id, {versionId, exampleKey});
+        navigate(next, id, {versionId, exampleKey, initialVacancyId, hhThread, addLinkedIn});
       };
       leaveInterview.showModal();
     }
@@ -220,6 +223,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   const returnFocusKey = next === "scheduled-search" && page === "linkedin-inbox" && activeId != null
     ? `linkedin-${activeId}` : undefined;
   if (inVacancy && !wasInVacancy) {
+    vacancyOriginThread = page === "applications" ? hhThread : null;
     vacancyOrigin = ["applications", "prepared", "vacancy-inbox", "onboarding", "catalog"].includes(page) ? page : "vacancies";
   }
   page = next;
@@ -233,6 +237,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   refreshAutoApplyView = undefined;
   refreshPrepared = undefined;
   refreshGmail = undefined;
+  refreshHh = undefined;
   refreshInbox = undefined;
   refreshHome = undefined;
   documentsView?.abort();
@@ -264,7 +269,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   if (["catalog", "intake", "vacancy-inbox", "experience-gaps"].includes(page)) owner = "vacancies";
   const onboardingIntake = page === "intake" && id === "onboarding";
   if (page === "onboarding-sample" || onboardingIntake) owner = "onboarding";
-  if (["auto-apply", "prepared", "gmail"].includes(page)) owner = "applications";
+  if (["auto-apply", "prepared", "gmail"].includes(owner)) owner = "applications";
   if (page === "saved-feeds" || page === "linkedin-inbox") owner = "scheduled-search";
   if (page === "documents" && id == null) owner = "profile";
   if (owner === "vacancy-inbox" || owner === "catalog") owner = "vacancies";
@@ -275,6 +280,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   }
   window.scrollTo(0, 0);
   const isCurrent = () => generation === current;
+  const revision = collectionRevision;
+  const registerHhRefresh = reload => { if (isCurrent()) refreshHh = reload; };
   const context = {invoke, lang, library, content, toolbar: byId("toolbar"),
     isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
   const withLibrary = async render => {
@@ -283,7 +290,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     const choices = page === "applications" || page === "experience-gaps" ? await invoke("vacancy_choices") : null;
     if (isCurrent()) return render({...context, library: choices ? {...library, vacancies: choices} : library});
   };
-  const originBack = () => navigate(vacancyOrigin, vacancyOrigin === "prepared" ? id : null);
+  const originBack = () => navigate(vacancyOrigin, vacancyOrigin === "prepared" ? id : null,
+    {hhThread: vacancyOriginThread});
   const backToApplications = () => navigate("applications");
   const openApplication = vacancyId => {
     applicationView.id = vacancyId;
@@ -311,7 +319,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       } catch (error) { showError(error); }
     },
   });
-  const openAiExperience = () => navigate("experience-chat");
+  const openAiExperience = () => {
+    navigate("experience-chat");
+    if (!experienceChat.startWith("")) notice(t("waitExperienceChat"));
+  };
   if (page === "onboarding") {
     withLibrary(view => {
       const [vacancy] = view.library.vacancies;
@@ -340,7 +351,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   } else if (page === "intake") {
     const guideOptions = onboardingIntake ? {back: () => navigate("onboarding"),
       backLabel: t("backToOnboarding"), enableAnalysisByDefault: false} : {};
-    renderIntake({...context, ...guideOptions, refresh: refreshImportedVacancies, view: "manual"});
+    const linkedInOptions = id === "linkedin" ? {initialProvider: "linkedin",
+      back: () => navigate("settings", "linkedin"), backLabel: lang === "en" ? "Back to settings" : "К настройкам"} : {};
+    renderIntake({...context, ...guideOptions, ...linkedInOptions, refresh: refreshImportedVacancies, view: "manual"});
     if (onboardingIntake) {
       const title = context.toolbar.querySelector("h1");
       title.tabIndex = -1;
@@ -401,7 +414,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     };
     refreshHome();
   } else if (page === "scheduled-search") {
-    closeScheduledSources = renderScheduledSources({...context, settings, returnFocusKey, onImported: refreshScheduledVacancies,
+    closeScheduledSources = renderScheduledSources({...context, settings, returnFocusKey,
+      addLinkedIn, onImported: refreshScheduledVacancies,
       onAnalysisChanged: syncScheduledSources,
       onScanComplete({source, found, imported, linkedinReady, error}) {
         const title = error ? ["Ошибка проверки источника", "Source check reported an error"]
@@ -443,9 +457,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       invoke, getAiPreferences: () => settings.aiPreferences, afterSave: refresh,
       openExperience: tab => navigate("experience", tab), openSettings: () => navigate("settings"),
       onReply({id, failed, hasDraft, error}) {
-        notifyCollection({title: failed ? ["Не удалось получить ответ в чате об опыте", "Experience chat could not get a reply"]
+        notifyCollection({title: failed ? ["Не удалось получить ответ в чате с ИИ", "AI chat could not get a reply"]
           : hasDraft ? ["В чате об опыте готов черновик", "Draft ready in experience chat"]
-            : ["Новый ответ в чате об опыте", "New reply in experience chat"],
+            : ["Новый ответ в чате с ИИ", "New reply in AI chat"],
         detail: error,
         open() {
           if (page === "experience-chat" && id != null) {
@@ -462,6 +476,15 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     }).catch(showError);
   } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage,
     focusGmail: id === "gmail", syncGmail, openGmail: () => navigate("gmail"),
+    focusHh: id === "hh", registerHhRefresh, openTracker: backToApplications,
+    focusLinkedIn: id === "linkedin", openLinkedInIntake: () => navigate("intake", "linkedin"),
+    openLinkedInSearch: () => navigate("scheduled-search", null, {addLinkedIn: true}),
+    onHhChange(state, error) {
+      if (revision !== collectionRevision) return;
+      if (error) return reportHhError(error, revision);
+      updateHhViews(state);
+      if (!isCurrent()) refreshHh?.(state);
+    },
     focusTranscription: id === "transcription",
     onWhisperInstallComplete(succeeded) {
       taskNotifications.push({title: succeeded ? ["Whisper установлен", "Whisper installed"]
@@ -521,10 +544,22 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       back: id == null ? () => navigate("profile") : originBack})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
-    withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, onTrackerChange: refreshReminders,
+    withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, initialVacancyId,
+      onTrackerChange: refreshReminders,
       openVacancy: id => navigate("vacancy", id), openDocuments: (id, versionId) => navigate("documents", id, {versionId}),
       openInterview: id => navigate("interview", id),
       loadReplies: () => invoke("application_replies"),
+      initialHhThread: hhThread, registerHhRefresh,
+      loadHhState: () => invoke("browser_state"),
+      syncHh: async () => {
+        try { return await syncHh(isCurrent); }
+        catch (error) {
+          if (!isCurrent()) await reportHhError(error, revision);
+          throw error;
+        }
+      },
+      openHhSettings: () => navigate("settings", "hh"),
+      openHhVacancy: (vacancyId, externalId) => navigate("vacancy", vacancyId, {hhThread: externalId}),
       setReply: (id, replied) => invoke("set_application_reply", {id, replied})}))
       .then(canImport => {
         if (!isCurrent() || next !== "profile") return;
@@ -678,6 +713,10 @@ async function showVacancy(context, id) {
     prepare.id = "prepare-current";
     actions.prepend(prepare);
   }
+  const tracker = button(t(item.tracked ? "openApplication" : "addApplication"),
+    () => navigate("applications", null, {initialVacancyId: id}), "primary");
+  tracker.id = "track-current";
+  actions.prepend(tracker);
   const heading = vacancyHeading(item, lang);
   toolbar.append(heading, actions);
   const analysisPanel = createVacancyAnalysis({...context, item, sources, analysis,
@@ -685,7 +724,7 @@ async function showVacancy(context, id) {
       await refresh();
       if (isCurrent()) navigate("vacancy", id);
     }});
-  content.append(vacancyDetail({...item, publicationHistory: history}, sources, lang, analysisPanel), removal.dialog);
+  content.append(vacancyDetail({...item, publicationHistory: history}, sources, lang, analysisPanel, invoke), removal.dialog);
   if (!byId("section-navigation").contains(document.activeElement)) heading.querySelector("h1").focus();
 }
 async function loadReport(id, lang) {
@@ -893,6 +932,72 @@ async function checkGmail() {
 checkGmail();
 setInterval(checkGmail, 10 * 60 * 1000);
 
+function updateHhViews(state) {
+  if (!state.changed) return;
+  refreshScheduledVacancies().catch(console.error);
+  refreshReminders();
+  if (page === "vacancy" && state.items.some(item => item.vacancyId === activeId)) {
+    refreshVacancyApplication().catch(console.error);
+  }
+}
+
+async function syncHh(isCurrent) {
+  const scheduled = !isCurrent;
+  const revision = collectionRevision;
+  const state = await invoke(scheduled ? "browser_tick" : "browser_sync");
+  if (!state || revision !== collectionRevision) return state;
+  updateHhViews(state);
+  if (scheduled || !isCurrent()) refreshHh?.(state);
+  if (scheduled && state.changed) {
+    taskNotifications.push({title: ["Обновления на hh.ru", "hh.ru updates"],
+      detail: [`Обновлено откликов — ${state.changed}`, `Applications updated — ${state.changed}`],
+      open: () => openTaskPage("applications")});
+  }
+  return state;
+}
+
+async function reportHhError(error, revision) {
+  if (revision !== collectionRevision) return;
+  const refreshView = refreshHh;
+  if (refreshView) {
+    const cached = await invoke("browser_state", {summaryOnly: page === "settings"}).catch(() => null);
+    if (revision !== collectionRevision) return;
+    // Settings loads only connection metadata. Never replace the tracker's
+    // conversations with that summary when switching views during a request.
+    if (refreshView === refreshHh) return refreshView(cached, error);
+  }
+  taskNotifications.push({title: ["Не удалось проверить hh.ru", "Could not check hh.ru"],
+    detail: [providerError(error, "ru"), providerError(error, "en")], open: () => navigate("settings", "hh")});
+}
+
+async function checkHh() {
+  const revision = collectionRevision;
+  let delay = 30_000;
+  try {
+    await syncHh();
+  } catch (error) {
+    if (revision !== collectionRevision) return;
+    delay = 10 * 60 * 1000;
+    await reportHhError(error, revision);
+  } finally {
+    // A cheap local check. Rust launches Chromium only after ten minutes and explicit opt-in.
+    setTimeout(checkHh, delay);
+  }
+}
+checkHh();
+
+async function refreshVacancyApplication() {
+  const [item] = await invoke("vacancy_cards", {id: activeId});
+  if (page !== "vacancy" || item?.id !== activeId) return;
+  const tracker = byId("track-current");
+  if (tracker && item.tracked) tracker.textContent = t("openApplication");
+  const identity = byId("toolbar").querySelector(".vacancy-identity");
+  if (item.applied && identity && !identity.querySelector(".vacancy-applied")) {
+    identity.append(appliedBadge(lang));
+    byId("prepare-current")?.remove();
+  }
+}
+
 function startApplicationScheduler(channel, command) {
   let running = false;
   async function tick() {
@@ -903,16 +1008,7 @@ function startApplicationScheduler(channel, command) {
       if (sent > 0) {
         await Promise.all([refreshScheduledVacancies(), refreshReminders()]);
         refreshOpenTracker();
-        if (page === "vacancy") {
-          const [item] = await invoke("vacancy_cards", {id: activeId});
-          if (page === "vacancy" && item?.id === activeId && item.applied) {
-            const identity = byId("toolbar").querySelector(".vacancy-identity");
-            if (identity && !identity.querySelector(".vacancy-applied")) {
-              identity.append(appliedBadge(lang));
-              byId("prepare-current")?.remove();
-            }
-          }
-        }
+        if (page === "vacancy") await refreshVacancyApplication();
       }
       if (page === "auto-apply") await refreshAutoApplyView?.(channel);
     } catch (cause) {

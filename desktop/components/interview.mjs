@@ -1,11 +1,10 @@
-import {providerError} from "./ai-draft.mjs";
+import {providerError, providerNames} from "./ai-draft.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
 const answerLimit = 6000;
 const detailLimit = 2000;
 const transcriptLimit = 100_000;
 const length = value => [...value].length;
-const providerNames = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"};
 
 export function createInterviewGeneration({invoke, makeChannel, onComplete}) {
   const tasks = new Map();

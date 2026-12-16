@@ -1,5 +1,5 @@
 import {text} from "../i18n.mjs";
-import {configuredProviderOptions, providerError} from "./ai-draft.mjs";
+import {configuredProviderOptions, providerError, providerNames} from "./ai-draft.mjs";
 import {readingButton} from "./document-reading.mjs";
 import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
   formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
@@ -76,12 +76,11 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
     .map(value => value?.trim()).filter(Boolean))].join("\n\n");
   const posting = {title:item.title, company:item.company ?? "", description, skills:item.skills};
   const options = configuredProviderOptions(aiPreferences);
-  const providerName = {codex:"OpenAI", claude:"Anthropic", ollama:"Ollama"};
   const hint = node("small", !description
     ? tr("Добавьте описание вакансии для анализа.", "Add a vacancy description to run the analysis.")
     : !options ? tr("Подключите провайдера ИИ в настройках.", "Connect an AI provider in Settings.")
-    : tr(`Данные объявления получит ${providerName[options.provider]}.`,
-      `${providerName[options.provider]} receives the details from the posting.`));
+    : tr(`Данные объявления получит ${providerNames[options.provider]}.`,
+      `${providerNames[options.provider]} receives the details from the posting.`));
 
   const run = action(savedAnalysis ? tr("Повторить анализ", "Run analysis again") : tr("Запустить анализ", "Run analysis"));
   run.disabled = !options || !description;

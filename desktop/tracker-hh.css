@@ -1,0 +1,30 @@
+.tracker-hh-status { color: var(--sub); font-size: .86rem; margin-bottom: .85rem; }
+.tracker-hh-status:empty { display: none; }
+.tracker-hh-status.warning { color: var(--warning); }
+.tracker-hh-status + .workspace-error:not(:empty) { margin-bottom: .85rem; }
+.tracker-hh-label { color: var(--accent); font-weight: 600; }
+.tracker-hh-thread {
+  display: grid;
+  gap: .65rem;
+  min-width: 0;
+  padding-block-start: .75rem;
+  border-block-start: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.tracker-hh-thread h3:not(.application-status) { font-size: 1rem; }
+.tracker-hh-thread .application-status { white-space: normal; }
+.tracker-hh-thread .application-inspector-heading { align-items: center; }
+.tracker-hh-thread summary { cursor: pointer; }
+.tracker-hh-messages {
+  display: grid;
+  gap: .7rem;
+  max-height: 42vh;
+  overflow-y: auto;
+  margin: 0;
+  padding: .7rem;
+  border-radius: var(--radius-inset);
+  background: var(--inset);
+  list-style: none;
+}
+.tracker-hh-messages p { white-space: pre-wrap; }
+.application-schedule .list-pagination { margin-block-start: 1rem; }

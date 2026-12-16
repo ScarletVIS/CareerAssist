@@ -20,6 +20,8 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, OPEN, "Открыть", true, None::<&str>)?;
     let close = MenuItem::with_id(app, CLOSE, "Закрыть", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &close])?;
+    #[cfg(target_os = "linux")]
+    include_tray_labels_in_layout();
     TrayIconBuilder::with_id(ID)
         .icon(icon.clone())
         .tooltip("CareerAssist")
@@ -45,6 +47,37 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
     app.manage(TrayMenu { open, close });
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn include_tray_labels_in_layout() {
+    use gio::{BusType, Cancellable, DBusMessageType, glib::variant::ToVariant};
+
+    let Ok(bus) = gio::bus_get_sync(BusType::Session, Cancellable::NONE) else {
+        return;
+    };
+    // GNOME AppIndicator requests the structure first. If its separate property
+    // fetch is cancelled, the shell keeps two blank rows. Have libdbusmenu
+    // include the current GTK labels in that first reply as well.
+    let menu_path = format!("/tray_icon_tray_app_{}/Menu", ID.replace('-', "_"));
+    let structure = (0, -1, vec!["type", "children-display"]).to_variant();
+    let with_labels = (0, -1, vec!["type", "children-display", "label"]).to_variant();
+    bus.add_filter(move |_, message, incoming| {
+        if incoming
+            && message.message_type() == DBusMessageType::MethodCall
+            && message.interface().as_deref() == Some("com.canonical.dbusmenu")
+            && message.member().as_deref() == Some("GetLayout")
+            && message
+                .path()
+                .is_some_and(|path| path.ends_with(&menu_path))
+            && message.body().as_ref() == Some(&structure)
+            && let Ok(request) = message.copy()
+        {
+            request.set_body(&with_labels);
+            return Some(request);
+        }
+        Some(message.clone())
+    });
 }
 
 pub(crate) fn show_window(app: &AppHandle) {

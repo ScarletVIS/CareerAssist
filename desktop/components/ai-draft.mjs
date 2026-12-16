@@ -1,21 +1,39 @@
 import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
 import {readingButton} from "./document-reading.mjs";
 
+export const providerNames = {ollama: "Ollama", codex: "OpenAI", claudeCode: "Anthropic", claude: "Anthropic"};
+
+const accountCommands = {
+  codex: {account: "ai_codex_account", login: "ai_login_codex", logout: "ai_logout_codex"},
+  claudeCode: {account: "ai_claude_code_account", login: "ai_login_claude_code", logout: "ai_logout_claude_code"},
+};
+
 const labels = {
   ru: {
     title: "Предложить правку с ИИ", provider: "Провайдер", model: "Имя модели",
     apiKey: "Ключ Anthropic API",
     codex: "Установите официальный Codex CLI и нажмите «Войти через ChatGPT». Вход сохраняется в отдельном профиле Codex для CareerAssist.",
-    login: "Войти через ChatGPT", logout: "Выйти из Codex", signingOut: "Выполняется выход…", signedOut: "Вы вышли из профиля Codex для CareerAssist.",
-    signingIn: "Завершите вход в браузере…", signedIn: "Вход в Codex выполнен.",
-    checkingAccount: "Проверяем аккаунт Codex…", noAccount: "Вход в ChatGPT не выполнен.",
-    accountEmail: "Аккаунт ChatGPT", emailUnavailable: "Вход выполнен. Codex не сообщил адрес аккаунта.",
-    accountUnavailable: "Не удалось получить данные аккаунта Codex.",
+    claudeCode: "CareerAssist запускает установленный Claude Code. Войдите через Claude Code в отдельный профиль для CareerAssist. API-ключ не нужен. Можно указать имя или ID модели либо оставить поле пустым.",
+    signingOut: "Выполняется выход…", signingIn: "Завершите вход в браузере…",
+    accounts: {
+      codex: {
+        login: "Войти через ChatGPT", logout: "Выйти из Codex", signedOut: "Вы вышли из профиля Codex для CareerAssist.",
+        signedIn: "Вход в Codex выполнен.", checkingAccount: "Проверяем аккаунт Codex…", noAccount: "Вход в ChatGPT не выполнен.",
+        accountEmail: "Аккаунт ChatGPT", emailUnavailable: "Вход выполнен. Codex не сообщил адрес аккаунта.",
+        accountUnavailable: "Не удалось получить данные аккаунта Codex.",
+      },
+      claudeCode: {
+        login: "Войти через Claude Code", logout: "Выйти из Claude Code", signedOut: "Вы вышли из профиля Claude Code для CareerAssist.",
+        signedIn: "Вход в Claude Code выполнен.", checkingAccount: "Проверяем аккаунт Claude Code…", noAccount: "Вход в Claude Code не выполнен.",
+        accountEmail: "Аккаунт Claude Code", emailUnavailable: "Вход выполнен. Claude Code не сообщил адрес аккаунта.",
+        accountUnavailable: "Не удалось получить данные аккаунта Claude Code.",
+      },
+    },
     codexModel: "Модель Codex", automatic: "Автоматически", checkingModels: "Загружаем модели…",
     modelNotListed: "Сохранённой модели нет в списке для этого аккаунта.",
     claude: "Введите ключ из Claude Console и ID доступной вам модели. Запрос оплачивается по тарифу API.",
     ollama: "Запустите Ollama на этом компьютере и укажите имя установленной локальной модели из ollama list.",
-    send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", ollama: "Передать локальной модели"},
+    send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", claudeCode: "Отправить в Anthropic", ollama: "Передать локальной модели"},
     response: "Предложенная правка", apply: "Применить к черновику", dismiss: "Удалить предложение", waiting: "Готовится правка…",
     ready: "Предложение готово. Проверьте факты перед применением.",
     changed: "Черновик изменился. Можно запросить новую правку.", applied: "Правка перенесена в черновик.",
@@ -27,16 +45,27 @@ const labels = {
     title: "Suggest an edit with AI", provider: "Provider", model: "Model name",
     apiKey: "Anthropic API key",
     codex: "Install the official Codex CLI and select Sign in with ChatGPT. Codex keeps a separate sign-in profile for CareerAssist.",
-    login: "Sign in with ChatGPT", logout: "Sign out of Codex", signingOut: "Signing out…", signedOut: "Signed out of the CareerAssist Codex profile.",
-    signingIn: "Complete sign-in in your browser…", signedIn: "Signed in to Codex.",
-    checkingAccount: "Checking Codex account…", noAccount: "Not signed in to ChatGPT.",
-    accountEmail: "ChatGPT account", emailUnavailable: "Signed in. Codex did not provide an email address.",
-    accountUnavailable: "Could not read the Codex account.",
+    claudeCode: "CareerAssist runs the installed Claude Code CLI. Sign in through Claude Code using a separate profile for CareerAssist. No API key is required. Enter a model alias or ID, or leave the field blank.",
+    signingOut: "Signing out…", signingIn: "Complete sign-in in your browser…",
+    accounts: {
+      codex: {
+        login: "Sign in with ChatGPT", logout: "Sign out of Codex", signedOut: "Signed out of the CareerAssist Codex profile.",
+        signedIn: "Signed in to Codex.", checkingAccount: "Checking Codex account…", noAccount: "Not signed in to ChatGPT.",
+        accountEmail: "ChatGPT account", emailUnavailable: "Signed in. Codex did not provide an email address.",
+        accountUnavailable: "Could not read the Codex account.",
+      },
+      claudeCode: {
+        login: "Sign in with Claude Code", logout: "Sign out of Claude Code", signedOut: "Signed out of the CareerAssist Claude Code profile.",
+        signedIn: "Signed in to Claude Code.", checkingAccount: "Checking Claude Code account…", noAccount: "Not signed in to Claude Code.",
+        accountEmail: "Claude Code account", emailUnavailable: "Signed in. Claude Code did not provide an email address.",
+        accountUnavailable: "Could not read the Claude Code account.",
+      },
+    },
     codexModel: "Codex model", automatic: "Automatic", checkingModels: "Loading models…",
     modelNotListed: "The saved model is missing from this account’s list.",
     claude: "Enter your Claude Console key and an available model ID. API billing applies.",
     ollama: "Start Ollama on this computer and enter the installed local model name shown by ollama list.",
-    send: {codex: "Send to OpenAI", claude: "Send to Anthropic", ollama: "Send to local model"},
+    send: {codex: "Send to OpenAI", claude: "Send to Anthropic", claudeCode: "Send to Anthropic", ollama: "Send to local model"},
     response: "Suggested edit", apply: "Apply to draft", dismiss: "Discard suggestion", waiting: "Preparing an edit…",
     ready: "Suggestion ready. Check the facts before applying it.",
     changed: "The draft has changed. You can request a new suggestion.", applied: "Edit applied to draft.",
@@ -56,7 +85,7 @@ export function providerError(cause, lang) {
 export function configuredProviderOptions(preferences) {
   const provider = preferences?.provider;
   const model = preferences?.models?.[provider]?.trim();
-  if (provider === "codex") return model ? {provider, model} : {provider};
+  if (provider === "codex" || provider === "claudeCode") return model ? {provider, model} : {provider};
   if (provider === "ollama" && model) return {provider, model};
   const apiKey = preferences?.apiKey?.trim();
   if (provider === "claude" && model && apiKey) return {provider, model, apiKey};
@@ -69,6 +98,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   const names = {
     ollama: aiPreferences?.models?.ollama ?? "",
     claude: aiPreferences?.models?.claude ?? "",
+    claudeCode: aiPreferences?.models?.claudeCode ?? "",
     codex: aiPreferences?.models?.codex?.trim() ?? "",
   };
   let claudeKey = aiPreferences?.apiKey ?? "";
@@ -109,23 +139,24 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   async function refreshAccount() {
     if (!showAccount) return;
     const current = ++accountRequest;
-    accountStatus.hidden = selected !== "codex";
+    const messages = t.accounts[selected];
+    accountStatus.hidden = !messages;
     accountStatus.textContent = "";
     availableModels = undefined;
     showModels();
     modelStatus("");
     if (accountStatus.hidden) return;
     const relevant = () => isCurrent() && current === accountRequest;
-    accountStatus.textContent = t.checkingAccount;
+    accountStatus.textContent = messages.checkingAccount;
     try {
-      const result = await invoke("ai_codex_account");
+      const result = await invoke(accountCommands[selected].account);
       if (relevant()) {
-        accountStatus.textContent = !result.signedIn ? t.noAccount
-          : result.email ? `${t.accountEmail} · ${result.email}` : t.emailUnavailable;
-        if (result.signedIn && codexModel) await refreshModels(relevant);
+        accountStatus.textContent = !result.signedIn ? messages.noAccount
+          : result.email ? `${messages.accountEmail} · ${result.email}` : messages.emailUnavailable;
+        if (selected === "codex" && result.signedIn && codexModel) await refreshModels(relevant);
       }
     } catch (cause) {
-      if (relevant()) accountStatus.textContent = `${t.accountUnavailable} ${providerError(cause, lang)}`;
+      if (relevant()) accountStatus.textContent = `${messages.accountUnavailable} ${providerError(cause, lang)}`;
     }
   }
 
@@ -135,7 +166,13 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     modelField.hidden = selected === "codex";
     if (codexModel) codexModel.field.hidden = selected !== "codex";
     keyField.hidden = selected !== "claude";
-    account.hidden = selected !== "codex";
+    const messages = t.accounts[selected];
+    account.hidden = !messages;
+    if (messages) {
+      login.textContent = messages.login;
+      logout.textContent = messages.logout;
+    }
+    model.placeholder = selected === "claudeCode" ? t.automatic : "";
     help.textContent = t[selected];
     if (!managePreferences) request.textContent = t.send[selected];
     refreshAccount();
@@ -161,10 +198,12 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     if (codexModel) setSelectDisabled(codexModel.select, busy);
     onBusy?.(busy);
   }
-  async function authenticate(command, waiting, complete) {
-    if (request.disabled || selected !== "codex" || !isCurrent()) return;
+  async function authenticate(action) {
+    const commands = accountCommands[selected];
+    if (request.disabled || !commands || !isCurrent()) return;
+    const messages = t.accounts[selected];
     setBusy(true);
-    status.textContent = waiting;
+    status.textContent = action === "login" ? t.signingIn : t.signingOut;
     if (showAccount) {
       ++accountRequest;
       accountStatus.textContent = "";
@@ -173,8 +212,8 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       modelStatus("");
     }
     try {
-      await invoke(command);
-      if (isCurrent()) status.textContent = complete;
+      await invoke(commands[action]);
+      if (isCurrent()) status.textContent = action === "login" ? messages.signedIn : messages.signedOut;
     } catch (cause) {
       if (isCurrent()) status.textContent = providerError(cause, lang);
     } finally {
@@ -182,10 +221,10 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       if (isCurrent()) await refreshAccount();
     }
   }
-  login.onclick = () => authenticate("ai_login_codex", t.signingIn, t.signedIn);
-  logout.onclick = () => authenticate("ai_logout_codex", t.signingOut, t.signedOut);
+  login.onclick = () => authenticate("login");
+  logout.onclick = () => authenticate("logout");
   function options() {
-    if (selected !== "codex" && !model.value.trim()) {
+    if (!accountCommands[selected] && !model.value.trim()) {
       status.textContent = t.needModel;
       model.focus();
       return null;
@@ -195,7 +234,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       key.focus();
       return null;
     }
-    return {provider:selected, model:selected === "codex" ? names.codex || null : model.value.trim(),
+    return {provider:selected, model:(selected === "codex" ? names.codex : model.value.trim()) || null,
       apiKey:selected === "claude" ? key.value.trim() : null};
   }
   function preferences() {
@@ -204,6 +243,7 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
       models: {
         ollama: (selected === "ollama" ? model.value : names.ollama).trim(),
         claude: (selected === "claude" ? model.value : names.claude).trim(),
+        claudeCode: (selected === "claudeCode" ? model.value : names.claudeCode).trim(),
         codex: names.codex,
       },
       apiKey: (selected === "claude" ? key.value : claudeKey).trim(),
@@ -226,7 +266,8 @@ function field(title, input) {
 export function createProviderFields(lang, showCodexModel = false) {
   const t = labels[lang] ?? labels.ru;
   const provider = el("select");
-  for (const [id, title] of [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"], ["claude", "Anthropic · Claude API"]]) {
+  for (const [id, title] of [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"],
+    ["claudeCode", "Anthropic · Claude Code"], ["claude", "Anthropic · Claude API"]]) {
     provider.add(new Option(title, id));
   }
   const model = el("input");
@@ -242,8 +283,8 @@ export function createProviderFields(lang, showCodexModel = false) {
   const keyField = field(t.apiKey, key);
   const modelField = field(t.model, model);
   const help = el("p");
-  const login = el("button", t.login);
-  const logout = el("button", t.logout);
+  const login = el("button");
+  const logout = el("button");
   login.type = logout.type = "button";
   const account = el("div");
   account.className = "actions";

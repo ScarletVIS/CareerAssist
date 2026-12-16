@@ -424,3 +424,22 @@ test("LinkedIn shows background download progress and a 429 deadline across sche
   await poll();
   assert.equal(count("Awaiting descriptions"), undefined);
 });
+
+test("LinkedIn from platform settings opens an unsaved search and allows cancellation", async t => {
+  const body = new Element("body");
+  globalThis.document = {body, activeElement: body, createElement: tag => new Element(tag)};
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const calls = [];
+  const close = renderScheduledSources({content, toolbar, lang: "en", addLinkedIn: true,
+    isCurrent: () => true, async invoke(command) { calls.push(command); return []; }});
+  t.after(() => { close(); delete globalThis.document; });
+  const find = predicate => tree(body).find(predicate);
+  assert.equal(find(el => el.tag === "select").value, "linkedin");
+  assert.equal(find(el => el.tag === "h1").textContent, "Add source");
+  assert.deepEqual(calls, []);
+  find(el => el.tag === "button" && el.textContent === "Cancel").onclick();
+  await waitForRender();
+  assert.deepEqual(calls, ["scheduled_sources"]);
+  assert.equal(find(el => el.tag === "h1").textContent, "Scheduled search");
+});

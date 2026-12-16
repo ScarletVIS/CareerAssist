@@ -1,3 +1,5 @@
+import {linkedInPostingPath, linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
+import {providerNames} from "./ai-draft.mjs";
 import {parseVacancies} from "./vacancy-parser.mjs";
 import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
@@ -25,7 +27,7 @@ const providers = {
 const postingPaths = {
   hh: /^\/vacancy\/[1-9]\d*\/?$/,
   telegram: /^\/(?:s\/)?[a-z][\w]{4,31}\/[1-9]\d*\/?$/i,
-  linkedin: /^\/jobs\/view\/(?:[^/]+-)?(\d{1,20})\/?$/,
+  linkedin: linkedInPostingPath,
   geekjob: /^\/vacancy\/[0-9a-f]{24}\/?$/i,
   getmatch: /^\/vacancies\/[1-9]\d*(?:-[\w-]+)?\/?$/,
   talanto: /^\/jobs\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\/?$/i,
@@ -61,17 +63,6 @@ function errorText(cause, lang) {
   const message = cause instanceof Error ? cause.message : String(cause);
   const [ru,en] = message.split(" / ");
   return en && /[а-яё]/iu.test(ru) ? (lang === "en" ? en : ru) : message;
-}
-
-function linkedInPostingUrl(value) {
-  const input = value.trim();
-  if (input.length > 4096 || /[\s\\\x00-\x1f\x7f]/u.test(input)) return "";
-  let url;
-  try { url = new URL(input); } catch { return ""; }
-  const posting = postingPaths.linkedin.exec(url.pathname);
-  if (url.protocol !== "https:" || url.port || url.username || url.password ||
-      !/^(?:(?:www|[a-z]{2})\.)?linkedin\.com$/u.test(url.hostname) || !posting) return "";
-  return `https://www.linkedin.com/jobs/view/${posting[1]}`;
 }
 
 function readSkills(value) {
@@ -144,7 +135,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     const terms = node("div", null, "workspace-fields");
     const caption = linkedIn ? node("small") : null;
     if (caption) {
-      card.append(caption);
+      card.append(caption, linkedInViewer({invoke, lang, input: () => linkedInPostingUrl(url.value)}));
       company.oninput = terms.oninput = updateCaption;
     }
     const requirements = node("div", null, "intake-requirements");
@@ -563,7 +554,7 @@ function readFeeds() {
 }
 
 export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view,
-  backLabel, enableAnalysisByDefault = true}) {
+  backLabel, initialProvider, enableAnalysisByDefault = true}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
   const manual = view === "manual";
   const feedsOnly = view === "feeds";
@@ -578,6 +569,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   const available = feedsOnly ? ["wwr", "himalayas", "custom"]
     : manual ? ["paste", ...Object.keys(postingPaths)] : Object.keys(providers);
   for (const id of available) provider.add(new Option(tr(...providers[id]),id));
+  if (available.includes(initialProvider)) provider.value = initialProvider;
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";
@@ -592,8 +584,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     "Connect a provider in Settings to extract requirements from the posting.")
     : options.provider === "ollama" ? tr("Текст объявления обрабатывает локальная модель Ollama.",
       "The local Ollama model processes the posting text.")
-      : tr(`Текст объявления отправляется в ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`,
-        `The posting text is sent to ${options.provider === "codex" ? "OpenAI" : "Anthropic"}.`);
+      : tr(`Текст объявления отправляется в ${providerNames[options.provider]}.`,
+        `The posting text is sent to ${providerNames[options.provider]}.`);
   const sourceOptions = node("div", null, "intake-analysis-options");
   sourceOptions.append(ai, node("small", aiHint));
   source.append(sourceOptions);
@@ -772,6 +764,10 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     limit.type="number"; limit.min=1; limit.max=100; limit.value=20; limit.required=true;
     const readSearch = () => ({input: input.value, limit: Number(limit.value)});
     if (id === "linkedin") {
+      config.append(node("small", tr(
+        "«Загрузить вакансии» использует публичный поиск. Чтобы смотреть вакансии с аккаунтом, подключите LinkedIn в разделе «Настройки → Площадки».",
+        "Load vacancies uses public search. To browse with your account, connect LinkedIn in Settings → Job sites.")),
+        linkedInViewer({invoke, lang, search: true, input: () => input.value.trim()}));
       offerLinkedInPaste(input);
       action.textContent=tr("Загрузить вакансии","Load vacancies");
       input.maxLength = 4096;

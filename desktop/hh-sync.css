@@ -1,0 +1,35 @@
+.settings-page > .settings-platforms { grid-column: 1 / -1; }
+.settings-platforms h3 { font-size: 1.05rem; margin: 0; scroll-margin-block-start: 10rem; }
+.settings-platforms :is(.hh-account, .settings-linkedin, .hh-settings, .hh-options, .linkedin-public) {
+  display: grid;
+  align-content: start;
+  gap: .7rem;
+  min-width: 0;
+}
+.settings-platforms :is(.hh-account, .settings-linkedin) {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inset);
+}
+@container (min-width: 54rem) {
+  .settings-platforms > .workspace-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.settings-platforms .workspace-form p:empty { display: none; }
+.settings-platforms :is(.hh-account, .settings-linkedin) > button { justify-self: start; }
+.settings-platforms .workspace-form :is(.hh-warning, .linkedin-warning) { color: var(--warning); }
+.settings-platforms .workspace-form .workspace-error { color: var(--error); }
+.hh-header, .browser-setup { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+.hh-header { justify-content: space-between; }
+.hh-settings .hh-options { gap: .45rem; }
+.hh-settings .hh-options label { display: flex; align-items: baseline; gap: .55rem; cursor: pointer; }
+.hh-options input { align-self: start; margin-top: .18rem; }
+.hh-options small { margin: -.2rem 0 .2rem 1.55rem; }
+.browser-setup { grid-column: 1 / -1; min-width: 0; }
+.browser-setup > p { flex-basis: 100%; }
+.browser-manual { min-width: 0; color: var(--sub); }
+.browser-manual[open] { flex-basis: 100%; }
+.browser-manual summary { cursor: pointer; font-size: .9rem; font-weight: 550; }
+.browser-manual code { display: block; margin-block: .6rem; padding: .65rem; border-radius: var(--radius-inset); background: var(--inset); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.settings-platforms .browser-manual p, .settings-platforms .browser-confirm p { margin-top: .65rem; overflow-wrap: anywhere; }
+.browser-remove { color: var(--error); }
+.linkedin-public { border-top: 1px solid var(--line); padding-top: 1rem; }

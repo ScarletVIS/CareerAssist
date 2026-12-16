@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 pub(crate) struct Card {
     pub(crate) id: i64,
     pub(crate) applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracked: Option<bool>,
     title: String,
     company: String,
     skills: Vec<String>,
@@ -198,7 +200,7 @@ fn cards(
     id: Option<i64>,
     page_context: Option<(&fit::Conditions, &HashSet<i64>)>,
 ) -> Result<Vec<Card>> {
-    let show_requirements = id.is_some() && page_context.is_none();
+    let detail = id.is_some() && page_context.is_none();
     let owned;
     let (profile, applied) = match page_context {
         Some(context) => context,
@@ -241,6 +243,15 @@ fn cards(
             Ok(Card {
                 id,
                 applied: applied.contains(&id),
+                tracked: if detail {
+                    Some(conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM application WHERE vacancy_id=?1)",
+                        [id],
+                        |row| row.get(0),
+                    )?)
+                } else {
+                    None
+                },
                 title: job.title,
                 company: job.company,
                 skills: job.skills,
@@ -271,7 +282,7 @@ fn cards(
                 matched_skills,
                 covered_skills,
                 required_skills,
-                requirements: show_requirements.then_some(Requirements {
+                requirements: detail.then_some(Requirements {
                     months: conditions.months,
                     languages: conditions.languages,
                     seniority: conditions.seniority,
@@ -302,8 +313,30 @@ mod tests {
         db.execute("UPDATE application SET status='applied'", [])
             .unwrap();
         assert_eq!(applied_ids(&db, None).unwrap(), HashSet::from([1, 2]));
-        assert!(list(&mut db, Some(2)).unwrap()[0].applied);
+        let duplicate = &list(&mut db, Some(2)).unwrap()[0];
+        assert!(duplicate.applied);
+        assert_eq!(duplicate.tracked, Some(false));
         assert!(!list(&mut db, Some(3)).unwrap()[0].applied);
+    }
+
+    #[test]
+    fn detail_tracks_planned_and_closed_applications_without_a_submission() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            "INSERT INTO vacancy(id,title,company) VALUES (1,'Engineer','Example');
+             INSERT INTO application VALUES(1,'planned','');",
+        )
+        .unwrap();
+        for status in ["planned", "closed"] {
+            db.execute("UPDATE application SET status=?1", [status])
+                .unwrap();
+            let detail = serde_json::to_value(&list(&mut db, Some(1)).unwrap()[0]).unwrap();
+            assert_eq!(detail["tracked"], true);
+            assert_eq!(detail["applied"], false);
+        }
+        assert_eq!(list(&mut db, None).unwrap()[0].tracked, None);
+        let tx = db.transaction().unwrap();
+        assert_eq!(page_cards(&tx, &[1]).unwrap()[0].tracked, None);
     }
 
     #[test]

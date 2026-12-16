@@ -1,7 +1,7 @@
-import {providerError} from "./ai-draft.mjs";
+import {providerError, providerNames} from "./ai-draft.mjs";
 import {setSelectOptions, setSelectValue, setSelectDisabled, focusSelect} from "./paged-select.mjs";
 import {buildImportReview} from "./cv-import.mjs";
-import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
+import {createChatModel} from "./chat-model.mjs";
 import {text as uiText} from "../i18n.mjs";
 
 const maxRequestChars = 32_000;
@@ -28,7 +28,19 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   const tr = (ru, en) => lang === "en" ? en : ru;
   const element = node("section", null, "experience-chat");
   const heading = node("h1");
+  let mode = "general";
   const restart = button(null, () => requestSwitch(null));
+  const modeSelect = node("select");
+  const model = createChatModel(invoke, getAiPreferences, sync);
+  const includeProfile = node("input");
+  includeProfile.type = "checkbox";
+  includeProfile.checked = false;
+  includeProfile.onchange = sync;
+  const profileLabel = node("label", null, "experience-chat-profile");
+  const profileText = node("span");
+  profileLabel.append(includeProfile, profileText);
+  const controls = node("div", null, "experience-chat-controls");
+  controls.append(modeSelect, model.field, profileLabel);
   const historySelect = node("select");
   const headerActions = node("div", null, "experience-chat-header-actions");
   headerActions.append(historySelect, restart);
@@ -44,7 +56,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     confirmReset.hidden = true;
     if (switchToId == null) restart.focus(); else focusSelect(historySelect);
   });
-  const confirm = button(null, () => openChat(switchToId, switchDraft), "primary");
+  const confirm = button(null, () => openChat(switchToId, switchDraft, switchMode), "primary");
   confirmReset.append(resetPrompt, cancelReset, confirm);
   confirmReset.hidden = true;
 
@@ -99,12 +111,12 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   input.setAttribute("aria-describedby", `${privacy.id} ${shortcut.id}`);
   const settings = button(null, openSettings);
   providerBar.append(privacy, settings, shortcut);
-  bottom.append(actions, status, error, form, providerBar);
+  bottom.append(actions, status, error, controls, model.status, form, providerBar);
   element.append(header, confirmReset, scroller, bottom);
 
   let id = null, revision, chat;
   let chats = [], listRequest = 0;
-  let switchToId, switchDraft, proposal, reviewMatches, reviewEdited = false, pendingReply;
+  let switchToId, switchDraft, switchMode, proposal, reviewMatches, reviewEdited = false, pendingReply;
   let operation = "", mayReload = false;
   function renderHistory() {
     const placeholder = chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet");
@@ -138,7 +150,8 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   }
 
   function sync() {
-    const provider = vacancyAnalysisOptions(getAiPreferences())?.provider;
+    const provider = model.options()?.provider;
+    const general = mode === "general";
     const busy = Boolean(operation);
     const reviewing = !review.hidden;
     empty.hidden = Boolean(chat || operation === "reply" || operation === "write");
@@ -147,22 +160,44 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     setSelectDisabled(historySelect, busy || !chats.length);
     form.hidden = reviewing || Boolean(chat?.saved);
     providerBar.hidden = form.hidden;
+    controls.hidden = model.status.hidden = form.hidden;
+    modeSelect.value = mode;
+    modeSelect.disabled = includeProfile.disabled = busy;
+    model.setBusy(busy);
+    profileLabel.hidden = !general;
+    emptyTitle.textContent = general ? tr("Чем помочь?", "How can I help?")
+      : tr("Расскажите о своём опыте", "Tell us about your experience");
+    emptyHint.textContent = general
+      ? tr("Подключите профиль и попросите написать пост для LinkedIn, подобрать примеры для интервью или подготовить письмо.",
+        "Include your profile and ask for a LinkedIn post, interview examples or a cover letter.")
+      : tr("Опишите задачу, свои действия и результат. ИИ уточнит детали и предложит карточки для раздела «Опыт».",
+        "Describe the task, what you did and the outcome. AI will clarify details and suggest experience records.");
     input.readOnly = busy;
-    input.placeholder = chat?.questions.length ? tr("Ответьте на вопрос…", "Reply to the question…")
+    input.placeholder = general ? tr("Напишите сообщение…", "Write a message…")
+      : chat?.questions.length ? tr("Ответьте на вопрос…", "Reply to the question…")
       : chat ? tr("Добавьте детали или поправьте описание…", "Add details or correct the description…")
         : tr("Напишите о своём опыте…", "Write about your experience…");
     const answer = input.value.trim();
-    send.disabled = busy || !answer || (!provider && !hasPendingReply(answer));
-    settings.hidden = Boolean(provider);
-    const name = {codex: "OpenAI", claude: "Anthropic", ollama: "Ollama"}[provider];
-    privacy.textContent = provider === "ollama" ? tr("Сообщения и совпадения из опыта обрабатывает локальная модель Ollama.", "Ollama processes messages and matching work history locally.")
-      : name ? tr(`${name} получит описание, ответы и найденные в опыте названия компании, проекта и роли.`, `${name} receives your description, replies, and matching company, project, and role names.`)
-        : tr("Подключите провайдера ИИ, чтобы отправить сообщение.", "Connect an AI provider to send a message.");
+    send.disabled = busy || !answer || ((!provider || model.loading) && !hasPendingReply(answer));
+    const name = providerNames[provider];
+    const recipient = provider === "ollama" ? tr("Локальная модель Ollama", "Local Ollama") : name;
+    if (!provider) {
+      privacy.textContent = tr("Настройте подключение и укажите модель.", "Set up a connection and model.");
+    } else if (general) {
+      privacy.textContent = includeProfile.checked
+        ? tr(`${recipient} получит переписку, полный профиль с контактами и зарплатой, весь опыт и кейсы.`,
+          `${recipient} receives this conversation, your full profile including contacts and salary, all experience and cases.`)
+        : tr(`${recipient} получит сообщение и недавнюю переписку. Профиль не прикреплён.`,
+          `${recipient} receives your message and recent conversation. Profile not attached.`);
+    } else {
+      privacy.textContent = provider === "ollama" ? tr("Сообщения и совпадения из опыта обрабатывает локальная модель Ollama.", "Ollama processes messages and matching work history locally.")
+        : tr(`${name} получит описание, ответы и найденные в опыте названия компании, проекта и роли.`, `${name} receives your description, replies, and matching company, project, and role names.`);
+    }
     showDraft.hidden = !chat?.draft || reviewing || Boolean(chat.saved);
     skipQuestion.hidden = (chat?.questions.length ?? 0) < 2 || reviewing || Boolean(chat?.saved);
     continueChat.hidden = reviewing || Boolean(chat?.saved)
       || chat?.messages.at(-1)?.role !== "savedExperience" || Boolean(chat.questions.length);
-    continueChat.disabled = busy || Boolean(answer) || (!provider && !hasPendingReply());
+    continueChat.disabled = busy || Boolean(answer) || ((!provider || model.loading) && !hasPendingReply());
     showDraft.disabled = skipQuestion.disabled = busy;
     save.hidden = backToChat.hidden = !reviewing;
     save.disabled = busy || !proposal?.hasSelection();
@@ -215,6 +250,8 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     id = nextId;
     revision = nextRevision;
     chat = nextChat;
+    if (chat) mode = chat.mode ?? "experience";
+    includeProfile.checked = false;
     mayReload = false;
     pendingReply = undefined;
     input.value = "";
@@ -223,22 +260,24 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     syncHistorySelection();
   }
 
-  function requestSwitch(nextId, draftText) {
+  function requestSwitch(nextId, draftText, nextMode = mode) {
     syncHistorySelection();
     const reload = nextId != null && id === nextId;
     if (operation || (reload && !mayReload)) return;
-    if (!reviewEdited && (reload || (!input.value.trim() && !pendingReply))) return openChat(nextId, draftText);
+    if (!reviewEdited && (reload || (!input.value.trim() && !pendingReply))) return openChat(nextId, draftText, nextMode);
     switchToId = nextId;
     switchDraft = draftText;
+    switchMode = nextMode;
     confirmReset.hidden = false;
     cancelReset.focus();
   }
 
-  async function openChat(nextId, draftText = "") {
+  async function openChat(nextId, draftText = "", nextMode = mode) {
     if (operation) return;
     confirmReset.hidden = true;
     error.textContent = "";
     if (nextId == null) {
+      mode = nextMode;
       setChat(null);
       input.value = draftText;
       sync();
@@ -281,7 +320,8 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     try {
       await work();
     } catch (cause) {
-      if (id != null && !chat.saved && ["write", "save", "review", "resolve"].includes(operation)) {
+      if (id != null && !chat.saved && (["write", "save", "review", "resolve"].includes(operation)
+        || (mode === "general" && operation === "reply"))) {
         mayReload = true;
         syncHistorySelection();
       }
@@ -343,9 +383,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     return requestReply({role:"user", text:input.value.trim()});
   }
 
-  async function requestReply(userMessage) {
-    const options = vacancyAnalysisOptions(getAiPreferences());
-    const draftText = input.value;
+  function prepareExperienceReply(options, userMessage) {
     const answer = userMessage?.text;
     const source = chat?.source;
     const text = source || answer;
@@ -366,6 +404,49 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
         : tr("Сократите описание до 32 000 символов.", "Shorten the description to 32,000 characters.");
       return;
     }
+    return async () => {
+      const {draft, questions} = await invoke("ai_draft_experience", {...options, text, language:lang, clarifications});
+      const records = Object.fromEntries(recordTypes.map(key => [key, draft[key] ?? []]));
+      const hasDraft = recordTypes.some(key => records[key].length);
+      if (!hasDraft && !questions.length) {
+        throw new Error(tr("Добавьте больше деталей о своём опыте.", "Add more detail about your experience."));
+      }
+      const reply = {
+        role:"assistant",
+        text:questions[0] || tr("Черновик готов. Проверьте карточки перед сохранением.", "The draft is ready. Review the records before saving."),
+      };
+      const messages = [...(chat?.messages ?? [])];
+      if (userMessage) messages.push(userMessage);
+      messages.push(reply);
+      return {
+        source:text, questions, clarifications, draft:hasDraft ? records : userMessage ? null : chat.draft,
+        saved:null, messages,
+      };
+    };
+  }
+
+  async function requestReply(userMessage) {
+    const options = model.options();
+    const draftText = input.value;
+    const answer = userMessage?.text;
+    let prepare;
+    if (mode === "general") {
+      if (!answer || length(answer) > maxRequestChars) {
+        error.textContent = tr("Введите сообщение до 32 000 символов.", "Enter a message of up to 32,000 characters.");
+        return;
+      }
+      const question = {...options, id, revision, text:answer, language:lang, includeProfile:includeProfile.checked};
+      prepare = async () => {
+        const text = await invoke("ai_chat_reply", {question});
+        return {
+          mode:"general", source:chat?.source ?? answer, questions:[], clarifications:[], draft:null, saved:null,
+          messages:[...(chat?.messages ?? []), userMessage, {role:"assistant", text}],
+        };
+      };
+    } else {
+      prepare = prepareExperienceReply(options, userMessage);
+      if (!prepare) return;
+    }
     const retry = hasPendingReply(answer);
     input.value = "";
     await run(retry ? "write" : "reply", async () => {
@@ -376,23 +457,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       scrollToLatest();
       try {
         if (!retry) {
-          const {draft, questions} = await invoke("ai_draft_experience", {...options, text, language:lang, clarifications});
-          const records = Object.fromEntries(recordTypes.map(key => [key, draft[key] ?? []]));
-          const hasDraft = recordTypes.some(key => records[key].length);
-          if (!hasDraft && !questions.length) {
-            throw new Error(tr("Добавьте больше деталей о своём опыте.", "Add more detail about your experience."));
-          }
-          const reply = {
-            role:"assistant",
-            text:questions[0] || tr("Черновик готов. Проверьте карточки перед сохранением.", "The draft is ready. Review the records before saving."),
-          };
-          const messages = [...(chat?.messages ?? [])];
-          if (userMessage) messages.push(userMessage);
-          messages.push(reply);
-          pendingReply = {answer, chat:{
-            source:text, questions, clarifications, draft:hasDraft ? records : userMessage ? null : chat.draft,
-            saved:null, messages,
-          }};
+          pendingReply = {answer, chat:await prepare()};
         }
         operation = "write";
         sync();
@@ -430,6 +495,13 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     if (chat.saved && element.isConnected) saved.focus();
   }
 
+  modeSelect.onchange = () => {
+    const next = modeSelect.value;
+    modeSelect.value = mode;
+    if (operation || mode === next) return;
+    if (!chat && !pendingReply) return openChat(null, input.value, next);
+    return requestSwitch(null, "", next);
+  };
   historySelect.onchange = () => {
     if (historySelect.value) return requestSwitch(Number(historySelect.value));
   };
@@ -451,9 +523,15 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     confirm.textContent = tr("Продолжить", "Continue");
     historySelect.setAttribute("aria-label", tr("История чатов", "Chat history"));
     renderHistory();
-    emptyTitle.textContent = tr("Расскажите о своём опыте", "Tell us about your experience");
-    emptyHint.textContent = tr("Опишите задачу, свои действия и результат. ИИ уточнит детали и предложит карточки для раздела «Опыт».",
-      "Describe the task, what you did and the outcome. AI will clarify details and suggest experience records.");
+    const modeLabel = tr("Режим чата", "Chat mode");
+    modeSelect.setAttribute("aria-label", modeLabel);
+    setSelectOptions(modeSelect, [["general", tr("Свободный чат", "General chat")],
+      ["experience", tr("Добавить опыт", "Add experience")]], {lang, label:modeLabel, value:mode});
+    profileText.textContent = tr("Профиль и опыт", "Profile and experience");
+    includeProfile.setAttribute("aria-describedby", privacy.id);
+    // The user may have switched accounts without changing the provider.
+    includeProfile.checked = false;
+    const modelsReady = model.activate(lang);
     scroller.setAttribute("aria-label", tr("Переписка и черновик", "Conversation and draft"));
     history.setAttribute("aria-label", tr("Переписка", "Conversation"));
     review.setAttribute("aria-label", tr("Карточки опыта", "Experience records"));
@@ -469,7 +547,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     settings.textContent = tr("Открыть настройки", "Open settings");
     sync();
     if (review.hidden) scrollToLatest();
-    const historyReady = loadHistory();
+    const historyReady = Promise.all([loadHistory(), modelsReady]);
     if (!operation && !error.textContent && confirmReset.hidden && canResolveSavedQuestion()) {
       return Promise.all([historyReady, run("resolve", resolveSavedQuestion)]);
     }
@@ -478,7 +556,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
 
   function startWith(draftText) {
     if (operation) return false;
-    requestSwitch(null, draftText);
+    requestSwitch(null, draftText, "experience");
     return true;
   }
 

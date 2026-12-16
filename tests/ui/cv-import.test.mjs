@@ -50,7 +50,7 @@ function screen(t, respond) {
   return {dialog, find, input, edit, calls, saves};
 }
 
-function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, projects:{}}, resolveSavedQuestion) {
+function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, projects:{}}, resolveSavedQuestion, preferences) {
   const documentBefore = globalThis.document;
   globalThis.document = {createElement: tag => new Element(tag)};
   t.after(() => { globalThis.document = documentBefore; });
@@ -66,7 +66,7 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
   function open() {
     const calls = [], opened = [], replies = [];
     const chat = createExperienceChat({
-      getAiPreferences: () => ({provider:"ollama", models:{ollama:"test-model"}}),
+      getAiPreferences: () => preferences ?? {provider:"ollama", models:{ollama:"test-model"}},
       async invoke(command, args) {
         calls.push([command, args]);
         if (command === "experience_chat_list") return list();
@@ -95,12 +95,16 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
     const find = text => [...element.walk()].find(node => node.tag !== "option" && node.textContent === text);
     const form = [...element.walk()].find(node => node.tag === "form");
     const input = form.children[0];
+    const mode = [...element.walk()].find(node => node.attributes["aria-label"] === "Chat mode");
+    const model = [...element.walk()].find(node => node.attributes["aria-label"] === "Chat model" && !node.hidden);
+    const profile = [...element.walk()].find(node => node.type === "checkbox");
+    if (!preferences) chat.startWith("");
     const history = [...element.walk()].find(node => node.attributes["aria-label"] === "Chat history");
     const edit = value => { input.value = value; input.oninput(); };
     const submit = () => form.onsubmit({preventDefault() {}});
     const choose = value => { history.value = String(value); return history.onchange(); };
     return {element, activate:chat.activate, startWith:chat.startWith, openChat:chat.openChat, find, input, edit,
-      submit, history, choose, calls, opened, replies, ready, reopen:open};
+      submit, mode, model, profile, history, choose, calls, opened, replies, ready, reopen:open};
   }
   return open();
 }
@@ -586,4 +590,129 @@ test("reloading a changed chat keeps the unsent answer and uses the latest quest
   await view.submit();
   assert.deepEqual(view.calls.filter(([command]) => command === "ai_draft_experience").at(-1)?.[1].clarifications,
     [{question:"What was the outcome?", answer:"It was twice as fast"}]);
+});
+
+test("general chat prefers an available Astra, sends the chosen model and only attaches the profile on request", async t => {
+  const prefs = {provider:"codex", models:{codex:""}, apiKey:"other-provider-key"};
+  const view = experienceScreen(t, (command, args) => {
+    if (command === "ai_codex_models") return [
+      {id:"gpt-6.2-astra", displayName:"GPT-6.2 Astra"}, {id:"gpt-6.3-astra", displayName:"GPT-6.3 Astra"},
+    ];
+    assert.equal(command, "ai_chat_reply");
+    return args.question.includeProfile ? "My LinkedIn post" : "Shorter post";
+  }, undefined, undefined, undefined, prefs);
+  await view.ready;
+  assert.equal(view.mode.value, "general");
+  assert.equal(view.profile.checked, false);
+  assert.equal(view.model.value, "gpt-6.3-astra");
+  await view.submit();
+  assert.deepEqual(view.calls.map(([command]) => command), ["ai_codex_models", "experience_chat_list"]);
+  view.model.value = "gpt-6.2-astra";
+  view.model.onchange();
+  view.profile.checked = true;
+  view.profile.onchange();
+  assert.ok(view.find("OpenAI receives this conversation, your full profile including contacts and salary, all experience and cases."));
+  view.edit("Write a LinkedIn post");
+  await view.submit();
+  assert.deepEqual(view.calls.at(-2), ["ai_chat_reply", {question:{
+    provider:"codex", model:"gpt-6.2-astra", text:"Write a LinkedIn post", language:"en",
+    includeProfile:true, id:null, revision:undefined,
+  }}]);
+  assert.equal(view.calls.at(-1)[1].chat.mode, "general");
+  assert.equal(view.find("Review draft").hidden, true);
+  assert.ok(view.find("My LinkedIn post"));
+  assert.equal(view.profile.checked, true);
+  assert.equal(prefs.models.codex, "");
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(1);
+  assert.equal(reopened.profile.checked, false);
+  assert.equal(reopened.mode.value, "general");
+  assert.ok(reopened.find("My LinkedIn post"));
+  reopened.edit("Shorten it");
+  await reopened.submit();
+  assert.deepEqual(reopened.calls.at(-2)[1].question, {
+    provider:"codex", model:"gpt-6.3-astra", text:"Shorten it", language:"en",
+    includeProfile:false, id:1, revision:1,
+  });
+  assert.ok(reopened.find("Shorter post"));
+  reopened.mode.value = "experience";
+  await reopened.mode.onchange();
+  assert.equal(reopened.mode.value, "experience");
+  assert.equal(reopened.profile.parent.hidden, true);
+  assert.equal(reopened.find("Shorter post"), undefined);
+});
+
+test("returning to chat clears profile consent even when the provider stays the same", async t => {
+  const prefs = {provider:"claude", models:{claude:"test-model"}, apiKey:"first-account"};
+  const view = experienceScreen(t, () => "Reply", undefined, undefined, undefined, prefs);
+  await view.ready;
+  view.profile.checked = true;
+  view.profile.onchange();
+  view.edit("Keep this draft");
+  prefs.apiKey = "second-account";
+  await view.activate("en");
+  assert.equal(view.profile.checked, false);
+  assert.equal(view.input.value, "Keep this draft");
+  await view.submit();
+  const [command, {question}] = view.calls.at(-2);
+  assert.equal(command, "ai_chat_reply");
+  assert.equal(question.apiKey, "second-account");
+  assert.equal(question.includeProfile, false);
+});
+
+test("free chat keeps failed input and retries a local write without another model request", async t => {
+  let calls = 0, writes = 0;
+  const prefs = {provider:"claudeCode", models:{claudeCode:""}, apiKey:"unrelated"};
+  const view = experienceScreen(t, (command, {question}) => {
+    assert.equal(command, "ai_chat_reply");
+    assert.equal(question.provider, "claudeCode");
+    assert.equal(question.model, "sonnet");
+    assert.equal(question.apiKey, undefined);
+    if (++calls === 1) throw Error("Provider unavailable");
+    return "Plain text result";
+  }, () => { if (++writes === 1) throw Error("Cannot save"); }, undefined, undefined, prefs);
+  await view.ready;
+  view.model.value = "sonnet";
+  view.model.oninput();
+  view.edit("  Write a post  ");
+  await view.submit();
+  assert.equal(view.input.value, "  Write a post  ");
+  assert.ok(view.find("Provider unavailable"));
+  await view.submit();
+  assert.ok(view.find("Cannot save"));
+  await view.submit();
+  assert.equal(calls, 2);
+  assert.ok(view.find("Plain text result"));
+  view.profile.checked = true;
+  prefs.provider = "ollama";
+  prefs.models.ollama = "local";
+  await view.activate("en");
+  assert.equal(view.profile.checked, false);
+});
+
+test("general chat falls back to Astra 6.2, respects settings and lets a stale conversation reload", async t => {
+  const prefs = {provider:"codex", models:{codex:""}};
+  let answers = 0;
+  const view = experienceScreen(t, (command, {question} = {}) => {
+    if (command === "ai_codex_models") return [{id:"other"}, {id:"gpt-6.2-astra"}];
+    if (++answers === 2) throw Error("Chat changed. Reopen the conversation.");
+    return question.model;
+  }, undefined, undefined, undefined, prefs);
+  await view.ready;
+  assert.equal(view.model.value, "gpt-6.2-astra");
+  prefs.models.codex = "other";
+  await view.activate("en");
+  assert.equal(view.model.value, "other");
+  view.edit("Write a bio");
+  await view.submit();
+  view.edit("In French");
+  await view.submit();
+  assert.equal(view.history.value, "");
+  assert.equal(view.input.value, "In French");
+  await view.choose(1);
+  assert.equal(view.history.value, "1");
+  assert.equal(view.input.value, "In French");
+  await view.submit();
+  assert.equal(answers, 3);
 });

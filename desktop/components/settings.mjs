@@ -1,5 +1,9 @@
-import {bindProvider, createProviderFields, providerError} from "./ai-draft.mjs";
+import {bindProvider, createProviderFields, providerError, providerNames} from "./ai-draft.mjs";
 import {renderGmailSettings} from "./gmail.mjs";
+import {element} from "./application-fields.mjs";
+import {renderBrowserSetup} from "./browser-settings.mjs";
+import {renderLinkedInSettings} from "./linkedin-account.mjs";
+import {renderHhSettings} from "./hh-sync.mjs";
 import {text} from "../i18n.mjs";
 
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
@@ -7,16 +11,14 @@ const themeKey = "careerassist.theme";
 const vacancyLayoutKey = "careerassist.vacancyLayout";
 const legacyAiPreferencesKey = "careerassist.aiPreferences";
 const telegramAnalysisKey = "careerassist.telegramAnalysisChannels";
-const aiProviders = ["ollama", "codex", "claude"];
+const aiProviders = Object.keys(providerNames);
 
 function publicAiPreferences(data) {
   return {
     provider: aiProviders.includes(data?.provider) ? data.provider : "ollama",
-    models: {
-      ollama: typeof data?.models?.ollama === "string" ? data.models.ollama : "",
-      claude: typeof data?.models?.claude === "string" ? data.models.claude : "",
-      codex: typeof data?.models?.codex === "string" ? data.models.codex : "",
-    },
+    models: Object.fromEntries(aiProviders.map(id => [
+      id, typeof data?.models?.[id] === "string" ? data.models[id] : "",
+    ])),
   };
 }
 
@@ -311,7 +313,8 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
 }
 
 export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange,
-  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail}) {
+  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
+  focusHh, registerHhRefresh, onHhChange, openTracker, focusLinkedIn, openLinkedInSearch, openLinkedInIntake}) {
   const t = key => text(lang, key);
   const heading = document.createElement("h1");
   heading.textContent = t("settings");
@@ -375,8 +378,31 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const gmailTitle = gmail.querySelector("h2");
   gmailTitle.id = "settings-gmail-title";
   gmailTitle.tabIndex = -1;
+  const platforms = section(lang === "en" ? "Job sites" : "Площадки");
+  platforms.className += " settings-platforms";
+  const sites = platforms.querySelector("div");
+  const hh = element("section", null, "hh-account");
+  const hhTitle = element("h3", "hh.ru");
+  hhTitle.id = "settings-hh-title";
+  hhTitle.tabIndex = -1;
+  hh.append(hhTitle);
+  const linkedIn = element("section", null, "settings-linkedin");
+  const linkedInTitle = element("h3", "LinkedIn");
+  linkedInTitle.id = "settings-linkedin-title";
+  linkedInTitle.tabIndex = -1;
+  linkedIn.append(linkedInTitle);
+  const setup = element("div", null, "browser-setup");
+  sites.append(setup, hh, linkedIn);
   content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}),
-    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status), gmail);
+    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status), gmail, platforms);
+  renderBrowserSetup({content: setup, lang, invoke, isCurrent});
+  void renderHhSettings({content: hh, lang, invoke, isCurrent, registerHhRefresh, onHhChange, openTracker});
+  void renderLinkedInSettings({content: linkedIn, lang, invoke, isCurrent, openLinkedInSearch, openLinkedInIntake});
+  if ((focusHh || focusLinkedIn) && isCurrent()) {
+    const target = focusLinkedIn ? linkedInTitle : hhTitle;
+    target.focus();
+    target.scrollIntoView({block: "start"});
+  }
   const refreshGmail = await renderGmailSettings({content: gmail.querySelector("div"), lang, invoke, isCurrent,
     sync: syncGmail, openReplies: openGmail});
   if (focusGmail && isCurrent()) {

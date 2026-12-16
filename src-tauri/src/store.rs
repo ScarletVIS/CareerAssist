@@ -1,5 +1,6 @@
 pub(crate) mod application_replies;
 pub(crate) mod backup;
+pub(crate) mod browser_sync;
 pub(crate) mod catalog;
 pub(crate) mod chat;
 pub(crate) mod cv_import;
@@ -15,6 +16,7 @@ pub(crate) mod interview;
 pub(crate) mod interview_audio;
 pub(crate) mod linkedin_searches;
 pub(crate) mod prepared_apply;
+pub(crate) mod profile_context;
 pub(crate) mod publications;
 mod report;
 pub(crate) mod scheduled_sources;
@@ -39,7 +41,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 31;
+const SCHEMA_VERSION: i64 = 33;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -99,6 +101,12 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 31 {
         tx.execute_batch(include_str!("schema-v31.sql"))?;
+    }
+    if version < 32 {
+        tx.execute_batch(include_str!("schema-v32.sql"))?;
+    }
+    if version < 33 {
+        tx.execute_batch(include_str!("schema-v33.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -199,7 +207,32 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v33_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER clear_linkedin_on_restore;
+         DROP TABLE linkedin_connection;
+         DROP TABLE linkedin_retired_profile;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v32_tables(conn: &Connection) {
+    drop_v33_tables(conn);
+    conn.execute_batch(
+        "DROP TRIGGER clear_hh_on_restore;
+         DROP TABLE hh_connection;
+         DROP TABLE hh_retired_profile;
+         DROP TABLE hh_message;
+         DROP TABLE hh_status_event;
+         DROP TABLE hh_thread;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v31_columns(conn: &Connection) {
+    drop_v32_tables(conn);
     conn.execute_batch(
         "DROP TRIGGER enqueue_linkedin_detail;
          DROP INDEX linkedin_detail_order;
@@ -562,9 +595,8 @@ fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
     library_with_jobs(tx, read_jobs(tx, None)?)
 }
 
-fn library_with_jobs(tx: &rusqlite::Transaction, vacancies: Vec<Job>) -> Result<Library> {
-    let cases = tx
-        .prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
+fn read_cases(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Story>> {
+    tx.prepare("SELECT id,title,action,result FROM story ORDER BY id DESC")?
         .query_map([], |r| {
             let id = r.get(0)?;
             Ok(Story {
@@ -579,7 +611,11 @@ fn library_with_jobs(tx: &rusqlite::Transaction, vacancies: Vec<Job>) -> Result<
                     .collect(),
             })
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect()
+}
+
+fn library_with_jobs(tx: &rusqlite::Transaction, vacancies: Vec<Job>) -> Result<Library> {
+    let cases = read_cases(tx)?;
     let skills = tx
         .prepare("SELECT name FROM skill ORDER BY normalized")?
         .query_map([], |r| r.get(0))?

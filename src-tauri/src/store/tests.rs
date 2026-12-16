@@ -70,6 +70,149 @@ fn failed_edit_rolls_back_record_and_links() {
 }
 
 #[test]
+fn v33_preserves_hh_history_and_report_and_reopens_the_linkedin_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v32.sqlite");
+    let mut db = open(&path).unwrap();
+    drop_v33_tables(&db);
+    db.execute_batch("PRAGMA user_version=32").unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    db.execute(
+        "INSERT INTO hh_thread(external_id,hh_vacancy_id,vacancy_id,title,company,status)
+         VALUES('topic:7','42',?1,'Backend','Example','Read')",
+        [id],
+    )
+    .unwrap();
+    db.execute_batch(
+        "INSERT INTO hh_connection VALUES(1,'hh-session',1,1,0,100,0);
+         INSERT INTO hh_status_event(thread_id,status) VALUES('topic:7','Read');
+         INSERT INTO hh_message(thread_id,message_id,author,body,displayed_time)
+         VALUES('topic:7','9','HR','Hello','10:00');",
+    )
+    .unwrap();
+    let history = serde_json::to_value(browser_sync::list(&db).unwrap()).unwrap();
+    drop(db);
+
+    for first in [true, false] {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        if first {
+            db.execute(
+                "INSERT INTO linkedin_connection VALUES(1,'li-session',0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.query_row(
+                "SELECT h.profile, l.profile FROM hh_connection h CROSS JOIN linkedin_connection l",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            ("hh-session".to_owned(), "li-session".to_owned())
+        );
+        assert_eq!(
+            serde_json::to_value(browser_sync::list(&db).unwrap()).unwrap(),
+            history
+        );
+        assert_eq!(report(&mut db, id).unwrap(), before);
+    }
+}
+
+#[test]
+fn v33_failed_migration_rolls_back_tables_version_and_preserves_report() {
+    let mut db = open(Path::new(":memory:")).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    drop_v33_tables(&db);
+    db.execute_batch("PRAGMA user_version=32; CREATE TABLE linkedin_retired_profile(conflict);")
+        .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        32
+    );
+    assert!(db.prepare("SELECT * FROM linkedin_connection").is_err());
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    db.execute_batch("DROP TABLE linkedin_retired_profile")
+        .unwrap();
+    initialize(&mut db).unwrap();
+}
+
+#[test]
+fn linkedin_profile_retirement_is_transactional_and_local_to_the_device() {
+    let mut db = open(Path::new(":memory:")).unwrap();
+    let saved = backup::export(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO linkedin_connection VALUES(1,'first',0);
+         UPDATE linkedin_connection SET profile='first',needs_login=1;
+         UPDATE collection_restore_state SET revision=revision;",
+    )
+    .unwrap();
+    let retired = |db: &Connection| {
+        db.prepare("SELECT profile FROM linkedin_retired_profile ORDER BY profile")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    assert!(retired(&db).is_empty());
+    db.execute_batch(
+        "INSERT INTO linkedin_connection VALUES(1,'second',0)
+         ON CONFLICT(singleton) DO UPDATE SET profile=excluded.profile,needs_login=0;",
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute("DELETE FROM linkedin_connection", []).unwrap();
+    assert_eq!(retired(&tx), ["first", "second"]);
+    tx.rollback().unwrap();
+    assert_eq!(retired(&db), ["first"]);
+    assert_eq!(backup::export(&mut db).unwrap(), saved);
+    backup::restore(&mut db, &saved).unwrap();
+    assert_eq!(retired(&db), ["first", "second"]);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM linkedin_connection", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn v32_preserves_the_collection_and_report_when_adding_the_hh_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v31.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    drop_v32_tables(&db);
+    db.execute_batch("PRAGMA user_version=31").unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert!(browser_sync::list(&db).unwrap().is_empty());
+        assert_eq!(report(&mut db, id).unwrap(), before);
+    }
+}
+
+#[test]
 fn v31_preserves_the_detail_queue_retry_times_pause_and_report() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v30.sqlite");

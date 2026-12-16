@@ -64,10 +64,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences, view) {
+function setup(respond, aiPreferences, view, initialProvider) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", aiPreferences, view, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang: "en", aiPreferences, view, initialProvider, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -432,6 +432,44 @@ test("requesting a board preview passes the source, filter and limit without sav
   await pending;
   assert.equal(ui.cards().length, 0);
   assert.equal(ui.refreshes(), 0);
+});
+
+test("LinkedIn from Settings opens signed-in jobs on demand and keeps public preview drafts", async t => {
+  installDom(t);
+  const url = "https://de.linkedin.com/jobs/view/platform-123?trk=example";
+  let close;
+  const ui = setup(command => {
+    if (command === "linkedin_browser_open") return new Promise(resolve => { close = resolve; });
+    assert.equal(command, "linkedin_vacancies");
+    return {rows: [{title: "Platform", company: "Example", url, description: "Build tools.", skills: []}]};
+  }, undefined, "manual", "linkedin");
+  assert.equal(ui.field("Source").value, "linkedin");
+  const query = ui.field("Keywords or a LinkedIn posting or search URL");
+  query.value = "  QA Berlin  ";
+  assert.deepEqual(ui.calls, []);
+  const pending = ui.click("Browse on LinkedIn");
+  await ui.click("Browse on LinkedIn");
+  assert.deepEqual(ui.calls, [["linkedin_browser_open", {input: "QA Berlin"}]]);
+  close({connected: true});
+  await pending;
+  await ui.submit();
+  assert.deepEqual(ui.calls[1], ["linkedin_vacancies", {input: query.value, limit: 20}]);
+  ui.field("Vacancy title").value = "My draft";
+  await ui.click("Clear selection");
+  const open = ui.click("Open in LinkedIn");
+  assert.deepEqual(ui.calls[2], ["linkedin_browser_open", {input: "https://www.linkedin.com/jobs/view/123"}]);
+  close({connected: true});
+  await open;
+  assert.equal(ui.field("Vacancy title").value, "My draft");
+  assert.equal(ui.find(el => el.type === "checkbox", ui.cards()[0]).checked, false);
+  ui.field("Source link").value = "https://example.org/jobs/view/678";
+  await ui.click("Open in LinkedIn");
+  assert.equal(ui.calls.length, 3);
+  ui.field("Source link").value = "https://www.linkedin.com/jobs/view/678/";
+  const edited = ui.click("Open in LinkedIn");
+  assert.deepEqual(ui.calls[3], ["linkedin_browser_open", {input: "https://www.linkedin.com/jobs/view/678"}]);
+  close({connected: true});
+  await edited;
 });
 
 test("LinkedIn searches without credentials and saves only selected vacancies after preview", async t => {

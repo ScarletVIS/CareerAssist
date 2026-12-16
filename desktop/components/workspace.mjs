@@ -1,6 +1,9 @@
+import {findTrackerRow, trackerRows, trackerHhTools, threadDetails} from "./tracker-hh.mjs";
+import {createPagination} from "./pagination.mjs";
 import {profileFields} from "./profile-fields.mjs";
 import {createSkillPicker} from "./skill-picker.mjs";
 import {setSelectOptions} from "./paged-select.mjs";
+import {text as translate} from "../i18n.mjs";
 
 const labels = {
   ru: {
@@ -233,21 +236,49 @@ function historyList(entries, item, ctx, text) {
   return log;
 }
 
-async function showApplications(ctx, text) {
-  const [applications, details, sentVersions, knownReplies] = await Promise.all([
-    ctx.invoke("list_applications"), ctx.invoke("tracker_details"), ctx.invoke("sent_versions"),
-    ctx.loadReplies?.(),
+async function showApplications({initialVacancyId, initialHhThread, ...ctx}, text) {
+  let hhError;
+  let pending;
+  let ready = false;
+  ctx.registerHhRefresh?.((state, error) => {
+    if (ready) return refreshHh(state, error);
+    pending = {state, error};
+  });
+  const loadTasks = () => Promise.all([ctx.invoke("list_applications"), ctx.invoke("tracker_details")]);
+  const [tasks, sentVersions, knownReplies, initialHh] = await Promise.all([
+    loadTasks(), ctx.invoke("sent_versions"), ctx.loadReplies?.(),
+    ctx.loadHhState?.().catch(error => { hhError = error; return null; }),
   ]);
   if (!ctx.isCurrent()) return;
   const jobs = new Map(ctx.library.vacancies.map(job => [job.id, job]));
-  const deadlines = new Map(details.deadlines.map(d => [d.vacancyId, d.dueDate]));
-  const history = applicationHistory(details.events, sentVersions);
-  const tracked = new Set(applications.map(item => item.vacancyId));
-  const available = ctx.library.vacancies.filter(job => !tracked.has(job.id));
-  const records = applications.filter(item => jobs.has(item.vacancyId));
   const replied = new Set((knownReplies ?? []).map(item => item.vacancyId));
   const markingReplies = new Set();
   const view = ctx.applicationView ?? {id: null};
+  let hh = initialHh;
+  let deadlines, history, available, records;
+  function merge([applications, details]) {
+    deadlines = new Map(details.deadlines.map(d => [d.vacancyId, d.dueDate]));
+    history = applicationHistory(details.events, sentVersions);
+    const tracked = new Set(applications.map(item => item.vacancyId));
+    available = ctx.library.vacancies.filter(job => !tracked.has(job.id));
+    records = trackerRows(applications, jobs, hh?.items ?? []);
+  }
+  let currentTasks = tasks;
+  // A connection started in Settings can finish while the initial cache is
+  // loading. Its transaction may include new tracker tasks as well as threads.
+  while (pending) {
+    hhError = pending.error;
+    hh = pending.state ?? hh;
+    pending = null;
+    currentTasks = await loadTasks();
+    if (!ctx.isCurrent()) return;
+  }
+  merge(currentTasks);
+  const initialJob = jobs.get(initialVacancyId);
+  if (initialVacancyId != null && !initialJob) throw translate(ctx.lang, "vacancyNotFound");
+  const openExisting = initialJob && records.some(item => item.vacancyId === initialVacancyId);
+  if (openExisting) view.id = initialVacancyId;
+  else if (initialHhThread) view.id = initialHhThread;
   const editor = element("section", null, "card application-editor");
   editor.hidden = true;
   const agenda = element("div", null, "application-agenda");
@@ -257,8 +288,34 @@ async function showApplications(ctx, text) {
   inspector.id = "application-inspector";
   inspector.setAttribute("aria-label", text.applicationDetails);
   agenda.append(list, inspector);
-  ctx.content.append(editor, agenda);
-  let addButton;
+  const tools = trackerHhTools(ctx, refreshHh);
+  tools.update(hh, hhError);
+  const addButton = action(text.newApplication, () => openForm(null, addButton), "primary");
+  addButton.hidden = !available.length;
+  tools.actions.append(addButton);
+  ctx.toolbar.append(tools.actions);
+  ctx.content.append(tools.status, tools.error, editor, agenda);
+  let refreshId = 0;
+  async function refreshHh(state, error) {
+    if (!ctx.isCurrent() || !agenda.isConnected) return;
+    const request = ++refreshId;
+    if (state) {
+      try {
+        // Sync can also create a local application. Redraw the agenda behind
+        // any open editor, leaving every form control and its draft untouched.
+        const latest = await loadTasks();
+        if (request !== refreshId || !ctx.isCurrent() || !agenda.isConnected) return;
+        hh = state;
+        merge(latest);
+        addButton.hidden = !available.length;
+        renderSchedule(new Date(), true);
+      } catch (cause) {
+        if (request !== refreshId || !ctx.isCurrent() || !agenda.isConnected) return;
+        error = cause;
+      }
+    }
+    tools.update(hh, error);
+  }
   let lastDay;
   let inspectorDate;
   let inspectorHeading;
@@ -269,23 +326,23 @@ async function showApplications(ctx, text) {
     full: new Intl.DateTimeFormat(ctx.lang, {...formatOptions, year: "numeric"}),
   };
 
-  function openForm(existing, trigger) {
+  function openForm(existing, trigger, fixedJob = existing && jobs.get(existing.vacancyId)) {
     editor.replaceChildren();
     editor.hidden = false;
     agenda.hidden = true;
-    if (addButton) addButton.hidden = true;
+    tools.actions.hidden = true;
     function close() {
       editor.replaceChildren();
       editor.hidden = true;
       agenda.hidden = false;
-      if (addButton) addButton.hidden = false;
+      tools.actions.hidden = false;
       (trigger?.isConnected ? trigger : rows.get(view.id) ?? addButton)?.focus();
     }
     const form = element("form", null, "workspace-form");
     editor.append(element("h2", existing ? text.editApplication : text.newApplication), form);
     const vacancy = field(form, text.vacancy, element("select"));
-    vacancy.disabled = Boolean(existing);
-    const choices = existing ? [jobs.get(existing.vacancyId)] : available;
+    vacancy.disabled = Boolean(fixedJob);
+    const choices = fixedJob ? [fixedJob] : available;
     const vacancyField = setSelectOptions(vacancy,
       choices.map(job => [String(job.id), job.company ? job.title + " · " + job.company : job.title]),
       {lang: ctx.lang, value: String(choices[0].id), label: text.vacancy});
@@ -312,30 +369,41 @@ async function showApplications(ctx, text) {
       ctx.notice(text.applicationSaved);
       await renderWorkspace("applications", {...ctx, applicationView: view, focusApplication: true});
     }, close);
-    (existing ? status : vacancyField).focus();
+    (fixedJob ? status : vacancyField).focus();
   }
 
-  if (available.length) {
-    addButton = action(text.newApplication, () => openForm(null, addButton), "primary");
-    ctx.toolbar.append(addButton);
-  }
-  if (!records.length) {
-    const empty = element("section", null, "empty");
-    empty.append(element("h2", text.empty), element("p", available.length ? text.first : text.noJobs));
-    agenda.className = "";
-    agenda.replaceChildren(empty);
-    return;
+  if (initialJob && !openExisting) openForm(null, addButton, initialJob);
+
+  function showThreads(item) {
+    for (const entry of item.threads) inspector.append(threadDetails(ctx, hh, entry));
   }
 
   function renderInspector(item, now) {
-    const job = jobs.get(item.vacancyId);
+    const job = item.job;
     const heading = element("div", null, "application-inspector-heading");
     const identity = element("div", null, "application-identity");
     inspectorHeading = element("h2", job.title);
     inspectorHeading.tabIndex = -1;
     identity.append(inspectorHeading);
     if (job.company) identity.append(element("p", job.company, "company"));
-    heading.append(identity, element("span", text[item.status], "application-status"));
+    heading.append(identity);
+    if (item.external) {
+      inspectorDate = null;
+      inspector.replaceChildren(heading);
+      const entry = item.threads[0];
+      const local = jobs.get(entry.vacancyId);
+      if (local) {
+        const actions = element("div", null, "actions");
+        const add = action(text.newApplication, () => openForm(null, add, local), "primary");
+        actions.append(add);
+        if (ctx.openHhVacancy) actions.append(action(text.openVacancy,
+          () => ctx.openHhVacancy(local.id, entry.externalId)));
+        inspector.append(actions);
+      }
+      showThreads(item);
+      return;
+    }
+    heading.append(element("span", text[item.status], "application-status"));
 
     const facts = element("dl", null, "application-facts");
     const next = element("div", null, "application-next-action");
@@ -344,7 +412,6 @@ async function showApplications(ctx, text) {
     inspectorDate = element("dd");
     deadline.append(element("dt", text.dueDate), inspectorDate);
     facts.append(next, deadline);
-
     const entries = history.get(item.vacancyId) ?? [];
     inspector.replaceChildren(heading, facts);
     if (ctx.openDocuments) {
@@ -402,6 +469,7 @@ async function showApplications(ctx, text) {
       actions.append(toggle);
       inspector.append(actions, replyError, historyList(entries, item, ctx, text));
     } else inspector.append(actions, historyList(entries, item, ctx, text));
+    showThreads(item);
     updateInspectorDate(item, now);
   }
 
@@ -412,50 +480,87 @@ async function showApplications(ctx, text) {
       : element("span", text.noDeadline, "application-date"));
   }
 
-  function renderSchedule(now) {
+  let ordered = [];
+  const pagination = createPagination({lang: ctx.lang, label: text.applications,
+    onPageChange(index) {
+      view.id = ordered[index].key;
+      renderSchedule(new Date(), true);
+      rows.get(view.id)?.focus();
+    }});
+
+  function renderSchedule(now, redraw = false) {
     const focused = [...rows].find(([, button]) => button === document.activeElement)?.[0];
-    const groups = groupApplications(records, deadlines, now);
-    const selected = records.find(item => item.vacancyId === view.id) ?? groups[0][1][0];
-    view.id = selected.vacancyId;
     rows.clear();
-    const sections = groups.map(([key, items]) => {
+    if (!records.length) {
+      const empty = element("section", null, "empty");
+      empty.append(element("h2", text.empty), element("p", available.length ? text.first : text.noJobs));
+      agenda.className = "";
+      agenda.replaceChildren(empty);
+      return;
+    }
+    if (!list.isConnected) {
+      agenda.className = "application-agenda";
+      agenda.replaceChildren(list, inspector);
+    }
+    const groups = groupApplications(records, deadlines, now);
+    ordered = groups.flatMap(([, items]) => items);
+    const selected = findTrackerRow(ordered, view.id) ?? ordered[0];
+    view.id = selected.key;
+    const {start, end} = pagination.update(ordered.length, ordered.indexOf(selected));
+    let offset = 0;
+    const sections = [];
+    for (const [key, group] of groups) {
+      const items = group.slice(Math.max(0, start - offset), Math.max(0, end - offset));
+      offset += group.length;
+      if (!items.length) continue;
       const section = element("section", null, "application-bucket");
       section.dataset.bucket = key;
       const choices = element("ul", null, "application-choices");
       section.append(element("h2", text[key], "application-bucket-heading"), choices);
       for (const item of items) {
-        const job = jobs.get(item.vacancyId);
+        const job = item.job;
         const choice = action(null, () => {
-          if (view.id !== item.vacancyId) {
+          if (view.id !== item.key) {
             rows.get(view.id)?.setAttribute("aria-pressed", "false");
-            view.id = item.vacancyId;
+            view.id = item.key;
             choice.setAttribute("aria-pressed", "true");
             renderInspector(item, new Date());
           }
           if (inspector.offsetLeft === list.offsetLeft) inspectorHeading.focus();
         }, "application-choice");
         choice.setAttribute("aria-controls", inspector.id);
-        choice.setAttribute("aria-pressed", String(item.vacancyId === view.id));
+        choice.setAttribute("aria-pressed", String(item.key === view.id));
         const summary = element("span", null, "application-choice-summary");
-        summary.append(element("strong", item.nextAction || text.noAction),
-          element("small", job.company ? `${job.title} · ${job.company}` : job.title));
-        const badge = element("small", text.replyReceived, "application-reply");
-        badge.hidden = !replied.has(item.vacancyId);
-        summary.append(badge);
+        if (item.external) {
+          summary.append(element("strong", job.title));
+          if (job.company) summary.append(element("small", job.company));
+        } else {
+          summary.append(element("strong", item.nextAction || text.noAction),
+            element("small", job.company ? `${job.title} · ${job.company}` : job.title));
+          const badge = element("small", text.replyReceived, "application-reply");
+          badge.hidden = !replied.has(item.vacancyId);
+          summary.append(badge);
+        }
+        for (const entry of item.threads) {
+          summary.append(element("small", "hh.ru · " + entry.status, "tracker-hh-label"));
+        }
         choice.append(summary);
         const due = deadlines.get(item.vacancyId);
         if (due && item.status !== "closed") choice.append(agendaDate(due, item.status, now, formatters, text));
         const entry = element("li");
         entry.append(choice);
         choices.append(entry);
-        rows.set(item.vacancyId, choice);
+        rows.set(item.key, choice);
       }
-      return section;
-    });
-    list.replaceChildren(...sections);
-    if (inspectorDate) updateInspectorDate(selected, now);
+      sections.push(section);
+    }
+    list.replaceChildren(...sections, pagination.element);
+    if (!redraw && inspectorDate) updateInspectorDate(selected, now);
     else renderInspector(selected, now);
-    if (focused != null || ctx.focusApplication && lastDay == null) {
+    const reveal = (openExisting || initialHhThread) && lastDay == null;
+    if (reveal && inspector.offsetLeft === list.offsetLeft) {
+      inspectorHeading.focus();
+    } else if (focused != null || reveal || ctx.focusApplication && lastDay == null) {
       rows.get(focused ?? view.id)?.focus({preventScroll: focused != null});
     }
   }
@@ -473,6 +578,7 @@ async function showApplications(ctx, text) {
     clearTimeout(deadlineTimer);
     deadlineTimer = setTimeout(updateAgenda, tomorrow - now);
   };
+  ready = true;
   refreshApplicationAgenda();
 }
 

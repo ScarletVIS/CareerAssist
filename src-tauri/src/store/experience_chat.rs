@@ -43,7 +43,7 @@ enum Role {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Message {
+pub(crate) struct Message {
     role: Role,
     text: String,
 }
@@ -56,9 +56,19 @@ struct SavedRecords {
     existing: usize,
 }
 
+#[derive(Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Mode {
+    #[default]
+    Experience,
+    General,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Chat {
+    #[serde(default)]
+    mode: Mode,
     source: String,
     questions: Vec<String>,
     clarifications: Vec<Clarification>,
@@ -138,6 +148,38 @@ fn active_chat(conn: &Connection, id: i64, revision: Option<i64>) -> Result<Chat
         return Err(COMPLETED.into());
     }
     Ok(current.chat)
+}
+
+pub(crate) fn recent_messages(
+    conn: &Connection,
+    id: Option<i64>,
+    revision: Option<i64>,
+) -> Result<Vec<Message>> {
+    let Some(id) = id else {
+        return if revision.is_none() {
+            Ok(Vec::new())
+        } else {
+            Err(STALE.into())
+        };
+    };
+    let mut chat = active_chat(conn, id, revision)?;
+    if chat.mode != Mode::General {
+        return Err(STALE.into());
+    }
+    let mut remaining = 96_000;
+    let mut start = chat.messages.len();
+    for pair in chat.messages.rchunks_exact(2).take(16) {
+        let size = pair
+            .iter()
+            .map(|entry| entry.text.chars().count())
+            .sum::<usize>();
+        if size > remaining {
+            break;
+        }
+        start -= 2;
+        remaining -= size;
+    }
+    Ok(chat.messages.split_off(start))
 }
 
 pub(crate) fn matches(
@@ -251,9 +293,20 @@ pub(crate) fn save(
     revision: Option<i64>,
     mut chat: Chat,
 ) -> Result<SavedChat> {
+    let valid_general = || {
+        let (pairs, remainder) = chat.messages.as_chunks::<2>();
+        chat.draft.is_none()
+            && chat.questions.is_empty()
+            && chat.clarifications.is_empty()
+            && remainder.is_empty()
+            && pairs.iter().all(|[user, assistant]| {
+                matches!(user.role, Role::User) && matches!(assistant.role, Role::Assistant)
+            })
+    };
     if chat.source.trim().is_empty()
         || !matches!(chat.messages.first(), Some(Message{role: Role::User, text}) if *text == chat.source)
         || chat.saved.is_some()
+        || (chat.mode == Mode::General && !valid_general())
     {
         return Err("Некорректная история чата. / Invalid chat history.".into());
     }
@@ -263,7 +316,9 @@ pub(crate) fn save(
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(id) = id {
-        active_chat(&tx, id, revision)?;
+        if active_chat(&tx, id, revision)?.mode != chat.mode {
+            return Err(STALE.into());
+        }
     } else if revision.is_some() {
         return Err(STALE.into());
     }

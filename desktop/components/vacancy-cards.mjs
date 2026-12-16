@@ -1,3 +1,4 @@
+import {linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
 import {publicationHistory} from "./publication-history.mjs";
 import {readingButton} from "./document-reading.mjs";
 import {text} from "../i18n.mjs";
@@ -351,7 +352,7 @@ export function vacancyList(items, options) {
   return wrapper;
 }
 
-export function vacancyDetail(item, sources, lang, analysisPanel) {
+export function vacancyDetail(item, sources, lang, analysisPanel, invoke) {
   const t = key => text(lang, key);
   function descriptionBlock(label, body, kind = "vacancy") {
     const section = node("section", null, "vacancy-full-description");
@@ -391,6 +392,8 @@ export function vacancyDetail(item, sources, lang, analysisPanel) {
     if (source.description || source.url || source.site) {
       const original = descriptionBlock(t("vacancyOriginal"), source.description);
       if (source.url || source.site) original.append(node("small", source.url || source.site));
+      const posting = linkedInPostingUrl(source.url);
+      if (posting && invoke) original.append(linkedInViewer({invoke, lang, input: posting}));
       narrative.append(original);
     }
   }

@@ -243,3 +243,14 @@ test("coalesces scheduled refreshes arriving while the last visible card is bein
   assert.ok(view.button("Hidden · 1"));
   assert.equal(view.invoked.filter(([command]) => command === "vacancy_inbox_list").length, 2);
 });
+
+test("opening LinkedIn in the connected browser keeps the inbox draft and ordinary link", async t => {
+  const ui = await setup(t, command => command === "vacancy_inbox_list"
+    ? {linkedin: [posting], vacancies: []} : {connected: true});
+  ui.input().value = "Partial description";
+  ui.input().oninput();
+  assert.equal(ui.find(node => node.tag === "a").href, link);
+  await ui.button("Open in LinkedIn").onclick();
+  assert.deepEqual(ui.invoked.slice(1), [["linkedin_browser_open", {input: link}]]);
+  assert.equal(ui.input().value, "Partial description");
+});

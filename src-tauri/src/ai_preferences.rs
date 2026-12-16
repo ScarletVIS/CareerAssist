@@ -18,6 +18,8 @@ pub(crate) struct Preferences {
 struct Models {
     ollama: String,
     claude: String,
+    #[serde(default, rename = "claudeCode")]
+    claude_code: String,
     #[serde(default)]
     codex: String,
 }
@@ -101,6 +103,7 @@ mod tests {
         assert_eq!(migrated.models.claude, "cloud-model");
         assert_eq!(migrated.models.ollama, "local-model");
         assert!(migrated.models.codex.is_empty());
+        assert!(migrated.models.claude_code.is_empty());
         assert!(!fs::read_to_string(&path).unwrap().contains("fixture-key"));
 
         let current = Preferences {
@@ -119,5 +122,16 @@ mod tests {
             load(&path, Some(serde_json::from_value(other_origin).unwrap())).unwrap(),
             Some(current)
         );
+    }
+
+    #[test]
+    fn claude_code_and_api_models_are_independent() {
+        let settings = serde_json::json!({
+            "provider":"claudeCode",
+            "models":{"ollama":"","claude":"api-model","claudeCode":"sonnet","codex":""}
+        });
+        let prefs: Preferences = serde_json::from_value(settings.clone()).unwrap();
+        assert_eq!(prefs.provider, Provider::ClaudeCode);
+        assert_eq!(serde_json::to_value(prefs).unwrap(), settings);
     }
 }

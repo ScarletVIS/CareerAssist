@@ -1,13 +1,8 @@
 //! Text-only sessions in the official Codex CLI's stdio app-server.
+use super::cli;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    env, io,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::HashSet, io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -29,110 +24,9 @@ const MAX_TEXT: usize = 128 * 1024;
 const MODEL_PAGE_SIZE: usize = 40;
 const MAX_MODEL_PAGES: u32 = 8;
 
-fn executable(path: PathBuf) -> Option<PathBuf> {
-    if !path.is_absolute() || !path.is_file() {
-        return None;
-    }
-    // Execute native programs directly. Do not pass input to a Windows .cmd wrapper.
-    #[cfg(windows)]
-    if !path.extension()?.eq_ignore_ascii_case("exe") {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if path.metadata().ok()?.permissions().mode() & 0o111 == 0 {
-            return None;
-        }
-    }
-    // Shell/npm launchers can leave a detached native process after a timeout.
-    // Run the actual CLI binary so dropping the Child terminates the session.
-    let mut magic = [0u8; 4];
-    io::Read::read_exact(&mut std::fs::File::open(&path).ok()?, &mut magic).ok()?;
-    #[cfg(windows)]
-    let native = magic.starts_with(b"MZ");
-    #[cfg(target_os = "macos")]
-    let native = matches!(
-        u32::from_be_bytes(magic),
-        0xfeed_face
-            | 0xcefa_edfe
-            | 0xfeed_facf
-            | 0xcffa_edfe
-            | 0xcafe_babe
-            | 0xbeba_feca
-            | 0xcafe_babf
-            | 0xbfba_feca
-    );
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let native = &magic == b"\x7fELF";
-    if !native {
-        return None;
-    }
-    path.canonicalize().ok()
-}
-
-fn find_cli() -> Result<PathBuf, String> {
-    if let Some(path) = env::var_os("CAREERASSIST_CODEX_BIN") {
-        return executable(path.into()).ok_or_else(|| SETUP.into());
-    }
-    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
-    let mut dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
-    if let Some(home) = env::home_dir() {
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".codex/packages/standalone/current/bin"));
-    }
-    #[cfg(target_os = "macos")]
-    dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
-    dirs.into_iter()
-        .find_map(|dir| executable(dir.join(name)))
-        .ok_or_else(|| SETUP.into())
-}
-
-fn start_command(binary: &Path, state_dir: &Path, cwd: &Path) -> Result<Command, String> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(state_dir).map_err(|_| START)?;
-    let mut cmd = Command::new(binary);
-    cmd.env_clear()
-        .env("CODEX_HOME", state_dir)
-        .current_dir(cwd)
-        .kill_on_drop(true)
-        .stderr(Stdio::null());
-    // Keep the OS facilities for TLS, the system browser, and the user's credential store.
-    // In particular, never pass API keys, provider URL overrides or Codex harness variables.
-    for key in [
-        "HOME",
-        "USERPROFILE",
-        "PATH",
-        "SYSTEMROOT",
-        "SYSTEMDRIVE",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "WINDIR",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TMPDIR",
-        "TEMP",
-        "TMP",
-        "LANG",
-        "LC_ALL",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Some(value) = env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    Ok(cmd)
+fn start_command(state_dir: &Path, cwd: &Path) -> Result<Command, String> {
+    let binary = cli::find("codex", "CAREERASSIST_CODEX_BIN").ok_or(SETUP)?;
+    cli::command(&binary, "CODEX_HOME", state_dir, cwd).map_err(|_| START.into())
 }
 
 async fn auth_command(
@@ -142,7 +36,7 @@ async fn auth_command(
     failure: &str,
 ) -> Result<(), String> {
     let cwd = tempfile::tempdir().map_err(|_| START)?;
-    let mut cmd = start_command(&find_cli()?, state_dir, cwd.path())?;
+    let mut cmd = start_command(state_dir, cwd.path())?;
     let status = timeout(
         Duration::from_secs(seconds),
         cmd.args(args)
@@ -368,7 +262,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
         let mut thread = json!({
             "cwd":cwd,"modelProvider":"openai","sandbox":"read-only","approvalPolicy":"never",
             "ephemeral":true,"environments":[],"selectedCapabilityRoots":[],"dynamicTools":[],
-            "baseInstructions":"You are a text editor. Work only with the text supplied in the user's message.",
+            "baseInstructions":cli::INSTRUCTIONS,
         });
         if let Some(model) = model {
             thread["model"] = json!(model);
@@ -437,7 +331,7 @@ fn start_app_server(
     state_dir: &Path,
     cwd: &Path,
 ) -> Result<(Child, Protocol<ChildStdout, ChildStdin>), String> {
-    let mut cmd = start_command(&find_cli()?, state_dir, cwd)?;
+    let mut cmd = start_command(state_dir, cwd)?;
     cmd.args(["app-server", "--stdio", "--strict-config"]);
     for setting in [
         "chatgpt_base_url=\"https://chatgpt.com/backend-api/\"",

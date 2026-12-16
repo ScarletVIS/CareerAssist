@@ -6,6 +6,7 @@ function fixture(t, context) {
   class Element {
     children = [];
     attributes = {};
+    style = {setProperty(key, value) { this[key] = value; }};
     constructor(tagName) { this.tagName = tagName; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
@@ -34,7 +35,7 @@ function fixture(t, context) {
   });
   const find = (value) => tree().find(item => item.textContent === value);
   const inputs = type => tree().filter(item => item.tagName === "input" && item.type === type);
-  return {ready, find, inputs, calls, caseIds, prompts};
+  return {ready, find, inputs, calls, caseIds, prompts, tree, toolbar};
 }
 
 const supported = {
@@ -50,9 +51,9 @@ test("chooses favorites first and keeps declared skills, linked work, and case a
   await ui.ready;
   assert.deepEqual(ui.calls, [["experience_gaps_report", {ids: [10]}]]);
   assert.deepEqual(ui.inputs("checkbox").map(input => input.checked), [true, false]);
-  assert.ok(ui.find("Required by selected vacancies · 1 of 1"));
+  assert.ok(ui.find("Vacancies · 1 of 1"));
   assert.ok(ui.find("Listed in your profile"));
-  assert.ok(ui.find("Cases with this skill · 1"));
+  assert.ok(ui.find("Cases · 1"));
   assert.ok(ui.find("Project · Gateway"));
   ui.find("Deploy pipeline").onclick();
   ui.find("Add experience with AI").onclick();
@@ -130,4 +131,50 @@ test("limits checkboxes to one page, keeps selections and selects the entire fil
   await ui.find("Clear selection").onclick();
   ui.find("Previous").onclick();
   assert.ok(ui.inputs("checkbox").every(item => !item.checked));
+});
+
+test("recommendations compare the collection, filter and switch views without fetching again", async t => {
+  const selection = {ids: null};
+  const missing = {skill: "Docker", vacancyCount: 2, declared: true, cases: [], experience: []};
+  const ui = fixture(t, {selection, favoriteIds: [999], invoke: ids => ids.length === 2
+    ? {...supported, vacancyCount: 2, skills: [missing, ...supported.skills]} : supported});
+  await ui.ready;
+  assert.deepEqual(ui.calls, [["experience_gaps_report", {ids: [6, 10]}]]);
+  assert.equal(ui.toolbar.children[0].textContent, "Recommendations");
+  const edit = ui.toolbar.children.at(-1);
+  assert.equal(edit.attributes["aria-expanded"], "false");
+  assert.equal(ui.find("50%").style["--coverage"], "50%");
+  assert.ok(ui.find("Add an example · Docker"));
+  ui.find("No examples · 1").onclick();
+  ui.find("Cards").onclick();
+  assert.equal(selection.layout, "cards");
+  assert.equal(ui.find("Cards").attributes["aria-pressed"], "true");
+  assert.equal(ui.find("CI/CD"), undefined);
+  assert.ok(ui.find("Docker"));
+  assert.equal(ui.calls.length, 1);
+  edit.onclick();
+  assert.equal(edit.attributes["aria-expanded"], "true");
+  const check = ui.inputs("checkbox")[0];
+  check.checked = false;
+  await check.onchange();
+  assert.equal(ui.find("All skills · 1").attributes["aria-pressed"], "true");
+  assert.equal(ui.find("No examples · 0").disabled, true);
+  assert.ok(ui.find("CI/CD"));
+  assert.ok(ui.find("100%"));
+  ui.find("Done").onclick();
+  assert.equal(document.activeElement, edit);
+});
+
+test("skill pages are independent of vacancy pages and survive a layout switch", async t => {
+  const skills = Array.from({length: 22}, (_, i) => ({...supported.skills[0], skill: "Skill " + i}));
+  const ui = fixture(t, {invoke: () => ({...supported, skills})});
+  await ui.ready;
+  assert.equal(ui.tree().filter(node => node.tagName === "article").length, 20);
+  const pages = ui.tree().find(node => node.attributes["aria-label"] === "Skill pages");
+  ui.tree(pages).find(node => node.textContent === "Next").onclick();
+  ui.find("Cards").onclick();
+  assert.ok(ui.find("Skill 21"));
+  assert.equal(ui.find("Skill 0"), undefined);
+  assert.equal(ui.inputs("checkbox").length, 2);
+  assert.equal(ui.calls.length, 1);
 });

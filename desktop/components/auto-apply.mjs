@@ -1,3 +1,4 @@
+import {displayTelegramFilter} from "./telegram-filter.mjs";
 import {providerError} from "./ai-draft.mjs";
 import {element, button, field, choiceField, generalResumeField, resumeCatalog} from "./application-fields.mjs";
 import {createAutoApplyHistory} from "./auto-apply-history.mjs";
@@ -107,7 +108,7 @@ export async function renderAutoApply(ctx) {
 
     const entries = (available ?? []).map(source => {
       const interval = source.interval && tr(`каждые ${source.interval} мин.`, `every ${source.interval} min`);
-      const label = telegram ? [source.name || source.query, source.filter, interval].filter(Boolean).join(" · ")
+      const label = telegram ? [source.name || source.query, displayTelegramFilter(source.filter), interval].filter(Boolean).join(" · ")
         : source.name || source.query;
       return [String(source.id), label];
     });

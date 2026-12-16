@@ -2,14 +2,14 @@
 use careerassist::model::Analysis;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{net::IpAddr, time::Duration};
 
 const INVALID_SITE: &str = "Введите HTTPS-адрес сайта. Для локального сайта разрешён HTTP. / Enter an HTTPS site address, or HTTP on loopback.";
 const INVALID_DATA: &str =
     "Ответ jobAssist имеет неожиданный формат. / Unexpected jobAssist response.";
 const CONNECTION: &str = "Не удалось связаться с jobAssist. / Could not reach jobAssist.";
-const AUTH: &str = "Войдите в jobAssist повторно. / Sign in to jobAssist again.";
+pub(crate) const AUTH: &str = "Войдите в jobAssist повторно. / Sign in to jobAssist again.";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ID: i64 = (1_i64 << 53) - 1;
 
@@ -98,31 +98,23 @@ async fn send(request: RequestBuilder) -> Result<Vec<u8>, String> {
     if !status.is_success() {
         return Err(match status {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => AUTH.to_owned(),
-            StatusCode::NOT_FOUND => "Ресурс jobAssist не найден. / The jobAssist resource was not found.".into(),
-            StatusCode::TOO_MANY_REQUESTS => "Слишком много запросов. Попробуйте позже. / Too many requests. Try again later.".into(),
-            StatusCode::UNPROCESSABLE_ENTITY => "Проверьте адрес почты, код входа и параметры запроса. / Check the email, sign-in code and request details.".into(),
-            _ => format!("Ошибка jobAssist / jobAssist error (HTTP {}).",status.as_u16()),
+            StatusCode::NOT_FOUND => {
+                "Ресурс jobAssist не найден. / The jobAssist resource was not found.".into()
+            }
+            StatusCode::TOO_MANY_REQUESTS => {
+                "Слишком много запросов. Попробуйте позже. / Too many requests. Try again later."
+                    .into()
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                "Проверьте параметры запроса. / Check the request details.".into()
+            }
+            _ => format!(
+                "Ошибка jobAssist (HTTP {0}). / jobAssist error (HTTP {0}).",
+                status.as_u16()
+            ),
         });
     }
     response_bytes(response).await
-}
-
-pub(crate) async fn request_code(site: &str, email: &str) -> Result<(), String> {
-    let url = endpoint(site, "auth/code/request")?;
-    let email = checked_email(email)?;
-    let bytes = send(
-        client()?
-            .post(url)
-            .json(&json!({"channel":"email", "destination":email})),
-    )
-    .await?;
-    let reply: Value = serde_json::from_slice(&bytes).map_err(|_| INVALID_DATA)?;
-    let resource = reply.get("data").unwrap_or(&reply);
-    if resource["status"].as_bool() == Some(true) {
-        Ok(())
-    } else {
-        Err(INVALID_DATA.into())
-    }
 }
 
 fn checked_email(email: &str) -> Result<&str, String> {
@@ -137,42 +129,12 @@ fn checked_email(email: &str) -> Result<&str, String> {
     Ok(email)
 }
 
-pub(crate) async fn verify_code(site: &str, email: &str, code: &str) -> Result<String, String> {
-    let url = endpoint(site, "auth/code/verify")?;
-    let email = checked_email(email)?;
-    let code = code.trim();
-    if code.is_empty() || code.len() > 16 || code.chars().any(char::is_control) {
-        return Err("Введите код из письма. / Enter the code from your email.".into());
-    }
-    let bytes = send(
-        client()?
-            .post(url)
-            .json(&json!({"channel":"email","destination":email,"code":code})),
-    )
-    .await?;
-    access_token(&bytes)
-}
-
 pub(crate) async fn logout(site: &str, token: &str) -> Result<(), String> {
     let request = token_header(client()?.post(endpoint(site, "auth/logout")?), token)?;
     match send(request).await {
         Ok(_) => Ok(()),
         Err(reason) if reason == AUTH => Ok(()),
         Err(reason) => Err(reason),
-    }
-}
-
-fn access_token(bytes: &[u8]) -> Result<String, String> {
-    let reply: Value = serde_json::from_slice(bytes).map_err(|_| INVALID_DATA)?;
-    match reply["result"].as_str() {
-        Some("authenticated") => reply["accessToken"]
-            .as_str()
-            .filter(|token| valid_token(token))
-            .map(String::from)
-            .ok_or_else(|| INVALID_DATA.into()),
-        Some("registration_required") => Err("Завершите регистрацию на сайте jobAssist и запросите новый код. / Complete registration on jobAssist and request a new code.".into()),
-        Some("deletion_scheduled") => Err("Проверьте статус аккаунта на сайте jobAssist. / Review your account status on jobAssist.".into()),
-        _ => Err(INVALID_DATA.into()),
     }
 }
 
@@ -334,6 +296,9 @@ fn read_detail(bytes: &[u8]) -> Result<CatalogEntry, String> {
     public_entry(detail_resource(bytes)?)?
         .ok_or_else(|| "Общая вакансия недоступна. / This shared vacancy is unavailable.".into())
 }
+
+pub(crate) mod login;
+pub(crate) mod session;
 
 #[cfg(test)]
 mod tests;

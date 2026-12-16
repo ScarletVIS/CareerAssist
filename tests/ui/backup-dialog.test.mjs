@@ -15,7 +15,7 @@ function setup(respond) {
     if (!nodes.has(id)) nodes.set(id, new Control());
     return nodes.get(id);
   };
-  bindBackupDialog({
+  const {open} = bindBackupDialog({
     byId, t: key => text("en", key),
     invoke: (name, args) => { calls.push([name, args]); return respond(name, args); },
     afterRestore: () => calls.push(["refresh"]),
@@ -23,14 +23,14 @@ function setup(respond) {
     notice: value => notices.push(value)
   });
   const click = id => byId(id).onclick();
-  click("open-backup");
-  return {byId, click, calls, notices, exports};
+  open();
+  return {byId, open, click, calls, notices, exports};
 }
 
 const preview = {token: "picked-file", vacancies: 4, cases: 7, experience: 3, skills: 9, applications: 6, documents: 2};
 
 test("выбор файла показывает состав копии, отмена удаляет ожидающее подтверждение", async () => {
-  const {click, byId, calls} = setup(() => preview);
+  const {click, byId, calls, open} = setup(() => preview);
   await click("choose-backup");
   assert.equal(byId("backup-preview").hidden, false);
   assert.equal(byId("backup-cases").textContent, "7");
@@ -39,7 +39,7 @@ test("выбор файла показывает состав копии, отм
   assert.equal(byId("backup-applications").textContent, "6");
   assert.equal(byId("cancel-backup").focused, true);
   click("cancel-backup");
-  click("open-backup");
+  open();
   await click("confirm-backup");
   assert.equal(byId("backup-preview").hidden, true);
   assert.deepEqual(calls, [["choose_backup", undefined]]);

@@ -103,7 +103,7 @@ pub(super) fn rating(
 
 // Only sorting/filtering by fit requires assessments beyond the visible page.
 // Stream missing entries without loading any descriptions into memory.
-pub(crate) fn fill_ratings(conn: &Connection) -> Result<()> {
+fn fill_ratings(conn: &Connection) -> Result<()> {
     if conn.query_row(
         "SELECT (SELECT count(*) FROM vacancy_rating) = (SELECT count(*) FROM vacancy)",
         [],

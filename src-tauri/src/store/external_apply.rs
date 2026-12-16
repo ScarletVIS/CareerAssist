@@ -283,8 +283,8 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, destination: &str) -> 
         |r| r.get(0),
     )?;
     let changed = if duplicate
-        || super::prepared_apply::tracker_blocks_source(&tx, &work.hh_url)?
-        || super::prepared_apply::tracker_blocks_source(&tx, url.as_str())?
+        || super::workspace::tracker_blocks_source(&tx, &work.hh_url)?
+        || super::workspace::tracker_blocks_source(&tx, url.as_str())?
     {
         tx.execute("UPDATE external_apply_job SET status='skipped',message='Уже обработана или скрыта. / Already handled or hidden.'
                     WHERE status='checking' AND attempt=?1 AND hh_url=?2",

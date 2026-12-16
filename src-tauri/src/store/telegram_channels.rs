@@ -15,6 +15,9 @@ const INVALID_POST: &str = "Проверьте ссылку на сообщен�
 const STALE_SCAN: &str = "Настройки канала изменились во время проверки. Запустите её снова. / Channel settings changed during the check. Run it again.";
 const INVALID_BACKUP: &str =
     "Некорректный список Telegram-каналов в копии. / Invalid Telegram channel list in backup.";
+// Control characters were forbidden in saved filters. Older literal phrases
+// containing " | " must never expand a search or an automatic application rule.
+pub(super) const ALTERNATIVE: &str = "\x1f";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,14 +76,18 @@ pub(crate) fn list(conn: &Connection) -> Result<Vec<Channel>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-fn check_settings(interval_minutes: i64, filter: &str) -> Result<()> {
+pub(super) fn check_settings(interval_minutes: i64, filter: &str) -> Result<()> {
     if !(5..=10_080).contains(&interval_minutes) {
         return Err(
             "Укажите интервал от 5 минут до 7 суток. / Enter an interval from 5 minutes to 7 days."
                 .into(),
         );
     }
-    super::scheduled_sources::validate_filter(filter)
+    if filter.contains(ALTERNATIVE) && filter.split(ALTERNATIVE).any(|term| term.trim().is_empty())
+    {
+        return Err("Укажите непустые фразы для поиска. / Enter non-empty search phrases.".into());
+    }
+    super::scheduled_sources::validate_filter(&filter.replace(ALTERNATIVE, " | "))
 }
 
 pub(crate) fn save(
@@ -91,19 +98,36 @@ pub(crate) fn save(
     enabled: bool,
 ) -> Result<Channel> {
     let channel = channel_name(input)?;
-    let filter = filter.trim();
     check_settings(interval_minutes, filter)?;
+    let filter = filter.trim();
+    let changed_id = conn
+        .query_row(
+            "SELECT id FROM telegram_channel WHERE channel=?1 AND filter<>?2",
+            params![channel, filter],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
     conn.execute(
         "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled)
          VALUES(?1,?2,?3,?4)
          ON CONFLICT(channel) DO UPDATE SET
          interval_minutes=excluded.interval_minutes, filter=excluded.filter, enabled=excluded.enabled,
+         retry_fetch=CASE WHEN telegram_channel.filter<>excluded.filter THEN 0 ELSE retry_fetch END,
+         next_at=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL
+                      WHEN retry_fetch=0 AND telegram_channel.interval_minutes<>excluded.interval_minutes
+                      THEN last_checked+excluded.interval_minutes*60 ELSE next_at END,
          last_checked=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_checked END,
          last_error=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_error END,
+         last_run=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_run END,
+         last_found=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_found END,
+         last_added=CASE WHEN telegram_channel.filter<>excluded.filter THEN NULL ELSE last_added END,
          revision=revision+1 WHERE telegram_channel.interval_minutes<>excluded.interval_minutes
              OR telegram_channel.filter<>excluded.filter OR telegram_channel.enabled<>excluded.enabled",
         params![channel, interval_minutes, filter, enabled],
     )?;
+    if let Some(id) = changed_id {
+        discard_nonmatching_posts(conn, id, filter)?;
+    }
     Ok(conn.query_row(
         &format!("{} WHERE c.channel=?1", channel_query()),
         [&channel],
@@ -119,11 +143,30 @@ pub(crate) fn remove(conn: &Connection, input: &str) -> Result<()> {
     Ok(())
 }
 
-const DUE: &str = "enabled=1 AND (last_checked IS NULL OR last_checked<=?1-interval_minutes*60 OR last_checked>?1)";
+// The write transaction and AUTOINCREMENT isolate the newly inserted batch, even
+// when existing channels in the selection were skipped by ON CONFLICT.
+pub(super) fn spread_first_checks(conn: &Connection, first_id: i64) -> Result<()> {
+    conn.execute(
+        "WITH batch AS (
+             SELECT id,interval_minutes,
+                    row_number() OVER (PARTITION BY interval_minutes ORDER BY id)-1 AS position,
+                    count(*) OVER (PARTITION BY interval_minutes) AS size
+             FROM telegram_channel
+             WHERE id>=?1 AND enabled=1 AND stopped=0 AND last_checked IS NULL AND next_at IS NULL
+         )
+         UPDATE telegram_channel SET next_at=unixepoch()+batch.position*batch.interval_minutes*60/batch.size
+         FROM batch WHERE telegram_channel.id=batch.id AND batch.size>=10",
+        [first_id],
+    )?;
+    Ok(())
+}
+
+pub(super) const DUE: &str =
+    "enabled=1 AND stopped=0 AND (next_at IS NULL OR next_at<=?1 OR last_checked>?1)";
 
 pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT channel FROM telegram_channel WHERE {DUE} ORDER BY last_checked,channel"
+        "SELECT channel FROM telegram_channel WHERE {DUE} ORDER BY next_at,channel"
     ))?;
     Ok(stmt
         .query_map([now], |row| row.get(0))?
@@ -169,6 +212,56 @@ fn post_number(channel: &str, url: &str) -> Result<(String, i64)> {
     Ok((url, id))
 }
 
+/// A single phrase retains the original substring semantics. In a list, short
+/// keywords such as Go and QA need word boundaries to avoid unrelated matches.
+pub(super) fn matches_filter(description: &str, lowercase_filter: &str) -> bool {
+    if lowercase_filter.is_empty() {
+        return true;
+    }
+    let text = description.to_lowercase();
+    if !lowercase_filter.contains(ALTERNATIVE) {
+        return text.contains(lowercase_filter);
+    }
+    lowercase_filter
+        .split(ALTERNATIVE)
+        .map(str::trim)
+        .any(|term| {
+            if term.is_empty() {
+                return false;
+            }
+            if term.chars().count() > 3 {
+                return text.contains(term);
+            }
+            text.match_indices(term).any(|(index, _)| {
+                !text[..index].ends_with(char::is_alphanumeric)
+                    && !text[index + term.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
+}
+
+fn discard_nonmatching_posts(conn: &Connection, id: i64, filter: &str) -> Result<()> {
+    if filter.is_empty() {
+        return Ok(());
+    }
+    let mut queued = conn.prepare(
+        "SELECT url,description FROM telegram_channel_post WHERE channel_id=?1 AND dismissed=0",
+    )?;
+    let mut remove = conn.prepare(
+        "DELETE FROM telegram_channel_post WHERE channel_id=?1 AND url=?2 AND dismissed=0",
+    )?;
+    let filter = filter.to_lowercase();
+    let urls = queued.query_map([id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let urls = urls.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (url, description) in urls {
+        if !matches_filter(&description, &filter) {
+            remove.execute(params![id, url])?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn complete(
     conn: &mut Connection,
     check: &Check,
@@ -182,7 +275,7 @@ pub(crate) fn complete(
     if let Ok(drafts) = outcome {
         for draft in drafts
             .iter()
-            .filter(|draft| filter.is_empty() || draft.description.to_lowercase().contains(&filter))
+            .filter(|draft| matches_filter(&draft.description, &filter))
         {
             let (url, post_id) = post_number(&check.channel, &draft.url)?;
             super::publications::observe_known(&tx, draft)?;
@@ -244,15 +337,12 @@ pub(crate) fn complete(
     Ok(counts)
 }
 
-pub(crate) fn record_check(
-    conn: &Connection,
-    check: &Check,
-    now: i64,
-    error: Option<&str>,
-) -> Result<()> {
+fn record_check(conn: &Connection, check: &Check, now: i64, error: Option<&str>) -> Result<()> {
     let error = error.map(|text| text.chars().take(1000).collect::<String>());
     if conn.execute(
-        "UPDATE telegram_channel SET last_checked=?1,last_error=?2 WHERE id=?3 AND revision=?4",
+        "UPDATE telegram_channel SET last_checked=?1,last_error=?2,retry_fetch=(?2 IS NOT NULL),
+             next_at=?1+CASE WHEN ?2 IS NULL THEN interval_minutes*60 ELSE 300 END
+         WHERE id=?3 AND revision=?4",
         params![now, error, check.id, check.revision],
     )? == 0
     {
@@ -261,51 +351,96 @@ pub(crate) fn record_check(
     Ok(())
 }
 
-pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
-    let channel = channel_name(input)?;
-    read_pending(conn, &channel, None)
+pub(crate) fn record_analysis_error(conn: &Connection, check: &Check, error: &str) -> Result<()> {
+    if conn.execute(
+        "UPDATE telegram_channel SET last_error=?1 WHERE id=?2 AND revision=?3",
+        params![
+            error.chars().take(1000).collect::<String>(),
+            check.id,
+            check.revision
+        ],
+    )? == 0
+    {
+        return Err(STALE_SCAN.into());
+    }
+    Ok(())
 }
 
-pub(crate) fn pending_for_source(
+pub(crate) fn pending_urls(
     conn: &Connection,
     check: &Check,
-    limit: usize,
-) -> Result<Vec<Draft>> {
-    read_pending(conn, &check.channel, Some(limit))
-}
-
-fn read_pending(conn: &Connection, channel: &str, limit: Option<usize>) -> Result<Vec<Draft>> {
+    limit: Option<usize>,
+) -> Result<Vec<String>> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM telegram_channel WHERE id=?1 AND revision=?2)",
+        params![check.id, check.revision],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(STALE_SCAN.into());
+    }
     let order = if limit.is_some() {
         "p.attempted_at,p.post_id"
     } else {
         "p.post_id DESC"
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.title,p.description,p.url,p.published_at FROM telegram_channel_post p
-         JOIN telegram_channel c ON c.id=p.channel_id WHERE c.channel=?1 AND p.dismissed=0
-         ORDER BY {order}",
+        "SELECT p.url FROM telegram_channel_post p
+         WHERE p.channel_id=?1 AND p.dismissed=0 AND {}
+         AND NOT EXISTS(SELECT 1 FROM vacancy_intake_key k WHERE k.kind='telegram' AND k.value=p.url)
+         ORDER BY {order} LIMIT ?2",
+         super::catalog::NOT_IMPORTED
     ))?;
-    let mut rows = stmt.query([channel])?;
-    let mut pending = Vec::new();
-    while let Some(row) = rows.next()? {
-        let draft = Draft {
+    Ok(stmt
+        .query_map(
+            params![check.id, limit.map_or(-1, |n| n.min(100) as i64)],
+            |row| row.get(0),
+        )?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn pending_draft(conn: &Connection, check: &Check, url: &str) -> Result<Option<Draft>> {
+    if !is_pending(conn, check, url)? {
+        return Ok(None);
+    }
+    let draft = conn.query_row(
+        "SELECT title,description,published_at FROM telegram_channel_post WHERE channel_id=?1 AND url=?2",
+        params![check.id, url],
+        |row| Ok(Draft {
             title: row.get(0)?,
             company: String::new(),
             skills: Vec::new(),
             description: row.get(1)?,
-            url: row.get(2)?,
+            url: url.to_owned(),
             application_url: None,
-            published_at: row.get(3)?,
+            published_at: row.get(2)?,
             metadata: None,
-        };
-        if find_duplicate(conn, &draft)?.is_none() {
-            pending.push(draft);
-            if limit == Some(pending.len()) {
-                break;
-            }
-        }
-    }
-    Ok(pending)
+        }),
+    )?;
+    // Imports and reviewed descriptions can resolve a posting while it waits.
+    Ok(find_duplicate(conn, &draft)?.is_none().then_some(draft))
+}
+
+#[cfg(test)]
+pub(crate) fn pending(conn: &Connection, input: &str) -> Result<Vec<Draft>> {
+    let check = begin(conn, &channel_name(input)?, 0, true)?.ok_or(NOT_FOUND)?;
+    read_pending(conn, &check, None)
+}
+
+#[cfg(test)]
+pub(crate) fn pending_for_source(
+    conn: &Connection,
+    check: &Check,
+    limit: usize,
+) -> Result<Vec<Draft>> {
+    read_pending(conn, check, Some(limit))
+}
+
+#[cfg(test)]
+fn read_pending(conn: &Connection, check: &Check, limit: Option<usize>) -> Result<Vec<Draft>> {
+    pending_urls(conn, check, limit)?
+        .into_iter()
+        .filter_map(|url| pending_draft(conn, check, &url).transpose())
+        .collect()
 }
 
 pub(crate) fn mark_schedule_attempt(
@@ -595,8 +730,8 @@ pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
         let schedule = channel.schedule.as_ref().unwrap_or(&defaults);
         conn.execute(
             "INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled,last_checked,last_error,
-                name,stopped,result_limit,last_run,last_added)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                name,stopped,result_limit,last_run,last_added,next_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?5+?2*60)",
             params![
                 channel.channel, channel.interval_minutes, channel.filter, channel.enabled,
                 channel.last_checked, channel.last_error, schedule.name, schedule.stopped,
@@ -622,7 +757,7 @@ pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
             )?;
         }
     }
-    Ok(())
+    spread_first_checks(conn, 0)
 }
 
 #[cfg(test)]

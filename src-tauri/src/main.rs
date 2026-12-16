@@ -26,10 +26,9 @@ mod linkedin;
 mod linkedin_browser;
 mod linkedin_searches;
 mod onboarding;
-mod prepared_apply;
-mod prepared_export;
 mod resume_options;
 mod scheduled_sources;
+mod search_limits;
 mod source_requests;
 mod store;
 mod telegram;
@@ -250,6 +249,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
+        .manage(catalog::login::Pending::default())
         .manage(backup_files::Pending::default())
         .manage(interview::recording::Recordings::default())
         .manage(telegram_channels::Scans::default())
@@ -271,6 +271,7 @@ fn main() {
         .setup(|app| {
             let path = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&path)?;
+            app.manage(search_limits::Queues::load(&path));
             let conn = store::open(&path.join("careerassist.sqlite3"))?;
             source_requests::restore(&conn)?;
             app.manage(Mutex::new(conn));
@@ -287,6 +288,7 @@ fn main() {
             ai_preferences::load_ai_preferences,
             ai_preferences::save_ai_preferences,
             ai::ai_rewrite,
+            ai::telegram_search::ai_telegram_search_filter,
             ai::cv::ai_parse_cv,
             ai::experience::ai_draft_experience,
             experience_chat::ai_chat_reply,
@@ -305,10 +307,13 @@ fn main() {
             ai::ai_codex_models,
             ai::ai_login_codex,
             ai::ai_logout_codex,
+            catalog::session::catalog_state,
+            catalog::session::catalog_synced,
             catalog_commands::catalog_list,
+            catalog::login::catalog_open_login,
+            catalog::login::catalog_cancel_login,
+            catalog_publish::catalog_outbox,
             catalog_commands::catalog_detail,
-            catalog_commands::catalog_request_code,
-            catalog_commands::catalog_verify_code,
             catalog_commands::catalog_logout,
             catalog_commands::catalog_import,
             catalog_commands::catalog_sources,
@@ -336,10 +341,7 @@ fn main() {
             interview::whisper::interview_whisper_save,
             interview::whisper::interview_whisper_choose,
             experience_gaps::experience_gaps_report,
-            vacancy_inbox::vacancy_inbox_list,
             vacancy_inbox::vacancy_inbox_favorite_ids,
-            vacancy_inbox::vacancy_inbox_set_status,
-            vacancy_inbox::vacancy_inbox_paste_linkedin,
             boards::board_vacancies,
             headhunter::headhunter_vacancies,
             external_apply::external_apply_state,
@@ -368,9 +370,13 @@ fn main() {
             vacancy_searches::dismiss_vacancy_search_posts,
             scheduled_sources::scheduled_sources,
             scheduled_sources::save_scheduled_source,
+            scheduled_sources::add_telegram_sources,
             scheduled_sources::set_scheduled_source_mode,
             scheduled_sources::scan_scheduled_source,
             scheduled_sources::sync_scheduled_sources,
+            scheduled_sources::invalidate_search_analysis,
+            search_limits::search_limits,
+            search_limits::set_search_limits,
             scheduled_sources::remove_scheduled_source,
             intake::save_intake,
             intake::vacancy_analysis,
@@ -384,6 +390,7 @@ fn main() {
             telegram_apply::telegram_apply_open_post,
             telegram_apply::telegram_apply_export_login,
             telegram_channels::telegram_channels,
+            telegram_channels::open_telegram_directory_channel,
             telegram_channels::save_telegram_channel,
             telegram_channels::remove_telegram_channel,
             telegram_channels::scan_telegram_channel,
@@ -408,9 +415,6 @@ fn main() {
             get_profile,
             get_profile_conditions,
             save_profile,
-            prepared_apply::prepared_candidates,
-            prepared_apply::prepared_apply,
-            prepared_export::prepared_export,
             hh_browser::browser_install,
             hh_browser::browser_state,
             hh_browser::browser_connect,

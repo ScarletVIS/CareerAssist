@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="ru" data-theme="system"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><link rel="stylesheet" href="application-agenda.css"><link rel="stylesheet" href="hh-sync.css"><link rel="stylesheet" href="tracker-hh.css"><link rel="stylesheet" href="vacancy-cards.css"><link rel="stylesheet" href="vacancy-collection.css"><link rel="stylesheet" href="paged-select.css"><link rel="stylesheet" href="publication-history.css"><link rel="stylesheet" href="scheduled-sources.css"><link rel="stylesheet" href="experience-chat.css"><link rel="stylesheet" href="interview.css"><link rel="stylesheet" href="vacancy-inbox.css"><link rel="stylesheet" href="experience-gaps.css"><link rel="stylesheet" href="application-summary.css"><link rel="stylesheet" href="auto-apply.css"><link rel="stylesheet" href="prepared-applications.css"><link rel="stylesheet" href="section-nav.css"><link rel="stylesheet" href="vacancy-tools.css"><link rel="stylesheet" href="document-reading.css"><link rel="stylesheet" href="import.css"><link rel="stylesheet" href="overlay-motion.css"><link rel="stylesheet" href="task-notifications.css"><link rel="stylesheet" href="onboarding.css"><script type="module" src="app.js"></script></head>
+<html lang="ru" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CareerAssist</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><link rel="stylesheet" href="fit.css"><link rel="stylesheet" href="experience.css"><link rel="stylesheet" href="application-agenda.css"><link rel="stylesheet" href="hh-sync.css"><link rel="stylesheet" href="tracker-hh.css"><link rel="stylesheet" href="vacancy-cards.css"><link rel="stylesheet" href="vacancy-collection.css"><link rel="stylesheet" href="paged-select.css"><link rel="stylesheet" href="publication-history.css"><link rel="stylesheet" href="scheduled-sources.css"><link rel="stylesheet" href="experience-chat.css"><link rel="stylesheet" href="interview.css"><link rel="stylesheet" href="experience-gaps.css"><link rel="stylesheet" href="application-summary.css"><link rel="stylesheet" href="auto-apply.css"><link rel="stylesheet" href="section-nav.css"><link rel="stylesheet" href="vacancy-tools.css"><link rel="stylesheet" href="document-reading.css"><link rel="stylesheet" href="source-directory.css"><link rel="stylesheet" href="telegram-directory.css"><link rel="stylesheet" href="import.css"><link rel="stylesheet" href="overlay-motion.css"><link rel="stylesheet" href="task-notifications.css"><link rel="stylesheet" href="onboarding.css"><script type="module" src="app.js"></script></head>
 <body>
 <div class="shell">
 <aside class="sidebar">
 <div class="brand"><span class="brand-symbol" aria-hidden="true"><span class="mark"></span></span><strong>CareerAssist</strong></div>
+<div class="sidebar-sections">
 <nav class="sidebar-nav" aria-label="Разделы" data-label="navigation">
 <button type="button" id="home">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z"/></svg>
@@ -29,35 +30,27 @@
   <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg>
   <span data-i18n="applications">Отклики</span><small id="due-count"></small>
 </button>
-<button type="button" id="profile">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></svg>
-  <span data-i18n="profile">Профиль</span>
-</button>
-<button type="button" id="settings">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h7m5 0h4M4 12h2m5 0h9M4 18h10m5 0h1"/><circle cx="13.5" cy="6" r="2.5"/><circle cx="8.5" cy="12" r="2.5"/><circle cx="16.5" cy="18" r="2.5"/></svg>
-  <span data-i18n="settings">Настройки</span>
-</button>
 </nav>
 <div class="sidebar-tools">
 <button type="button" id="onboarding">
   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5 5-2Z"/></svg>
   <span data-i18n="onboarding">Первые шаги</span>
 </button>
-<button type="button" id="task-notifications" aria-haspopup="dialog" aria-controls="task-notifications-dialog">
+<button type="button" id="task-notifications" aria-haspopup="dialog" aria-controls="task-notifications-dialog" aria-expanded="false">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 8-3 9h18c0-1-3-2-3-9M10 21h4"/></svg>
   <span id="task-notifications-label">Уведомления</span><span id="task-notifications-count" aria-hidden="true" hidden></span>
 </button>
-<section id="update-notification" hidden>
-<p id="update-announcement" role="status"></p>
-<button type="button" id="view-update" data-i18n="viewUpdate">Посмотреть</button>
-</section>
-<button type="button" id="check-updates">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 9a8 8 0 0 0-14-3L3.5 9M4 15a8 8 0 0 0 14 3l2.5-3M3.5 4v5h5m12 11v-5h-5"/></svg>
-  <span data-i18n="checkUpdates">Проверить обновления</span>
+</div></div>
+<div class="sidebar-account">
+<button type="button" id="profile">
+  <span id="profile-initials" aria-hidden="true">П</span>
+  <span id="profile-name" dir="auto">Профиль</span>
 </button>
-<button type="button" id="open-backup">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>
-  <span data-i18n="backups">Резервные копии</span>
+<button type="button" id="settings" aria-label="Настройки" data-label="settings">
+  <svg viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M19.5 10 21.9 10.4 21.9 13.6 19.5 14 18.8 15.9 20.1 17.9 17.9 20.1 15.9 18.8 14 19.5 13.6 21.9 10.4 21.9 10 19.5 8.1 18.8 6.1 20.1 3.9 17.9 5.2 15.9 4.5 14 2.1 13.6 2.1 10.4 4.5 10 5.2 8.1 3.9 6.1 6.1 3.9 8.1 5.2 10 4.5 10.4 2.1 13.6 2.1 14 4.5 15.9 5.2 17.9 3.9 20.1 6.1 18.8 8.1Z"/>
+    <circle cx="12" cy="12" r="3.3"/>
+  </svg>
 </button>
 </div></aside>
 <main><div id="toolbar"></div><div id="section-navigation"></div><p id="error" role="alert" hidden></p><div id="content"></div></main>
@@ -84,10 +77,18 @@
 <button type="button" id="discard-interview" data-i18n="discardInterview">Выйти без сохранения</button>
 </footer></dialog>
 <dialog id="task-notifications-dialog" aria-labelledby="task-notifications-title">
+<header>
 <h2 id="task-notifications-title">Уведомления</h2>
+<button type="button" id="task-notifications-close" aria-label="Закрыть" autofocus>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+</button>
+</header>
+<section id="update-notification" hidden>
+<p id="update-announcement" role="status"></p>
+<button type="button" id="view-update" data-i18n="viewUpdate">Посмотреть</button>
+</section>
 <p id="task-notifications-empty">Пока нет уведомлений.</p>
 <ul id="task-notifications-list" role="list" hidden></ul>
-<footer><button type="button" id="task-notifications-close" autofocus>Закрыть</button></footer>
 </dialog>
 <dialog id="update-dialog" aria-labelledby="update-heading">
 <h2 id="update-heading" data-i18n="updates">Обновления CareerAssist</h2>

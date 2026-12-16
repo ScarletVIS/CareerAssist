@@ -1,4 +1,5 @@
 //! Publish a previewed snapshot through the site's shared-vacancy API.
+use crate::catalog::{login::SITE, session};
 use crate::{Db, catalog, catalog_identity, store, with_db};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,47 @@ pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Previe
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct Outbox {
+    cursor: i64,
+    items: Vec<PublicDraft>,
+}
+
+// Consent starts with the current collection. Never relay another catalog's
+// records, the background inbox or an unresolved manual publication.
+fn outbox(conn: &mut Connection, after: Option<i64>) -> store::Result<Outbox> {
+    let last: i64 = conn.query_row("SELECT coalesce(max(id),0) FROM vacancy", [], |r| r.get(0))?;
+    let Some(after) = after else {
+        return Ok(Outbox {
+            cursor: last,
+            items: vec![],
+        });
+    };
+    let ids = conn
+        .prepare_cached(
+            "SELECT v.id FROM vacancy v WHERE v.id > ?1
+         AND NOT EXISTS (SELECT 1 FROM catalog_vacancy c WHERE c.vacancy_id=v.id)
+         AND NOT EXISTS (SELECT 1 FROM publication_pending p WHERE p.vacancy_id=v.id)
+         AND NOT EXISTS (SELECT 1 FROM vacancy_inbox i WHERE i.vacancy_id=v.id)
+         AND NOT EXISTS (SELECT 1 FROM archived_vacancy a WHERE a.vacancy_id=v.id)
+         ORDER BY v.id LIMIT 20",
+        )?
+        .query_map([after], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut items = Vec::with_capacity(ids.len());
+    for id in ids {
+        let job = store::job(conn, id)?;
+        items.push(draft(conn, job)?);
+    }
+    let cursor = items.last().map_or(last.max(after), |item| item.id);
+    Ok(Outbox { cursor, items })
+}
+
+#[tauri::command]
+pub(crate) fn catalog_outbox(db: Db<'_>, after: Option<i64>) -> Result<Outbox, String> {
+    with_db(db, |conn| outbox(conn, after))
+}
+
 enum Claim {
     Linked(i64),
     Send(String),
@@ -220,49 +262,56 @@ async fn verified_duplicate(
     token: &str,
     item: &PublicDraft,
     body: &[u8],
-) -> Option<catalog::CatalogEntry> {
+) -> Result<Option<catalog::CatalogEntry>, String> {
     for id in conflict_ids(body) {
-        let Ok(entry) = catalog::detail(site, token, id).await else {
-            continue;
+        let entry = match catalog::detail(site, token, id).await {
+            Ok(entry) => entry,
+            Err(error) if error == catalog::AUTH => return Err(error),
+            Err(_) => continue,
         };
         if item.matches(&entry) {
-            return Some(entry);
+            return Ok(Some(entry));
         }
     }
-    None
+    Ok(None)
 }
 
 #[tauri::command]
 pub(crate) async fn publish_vacancy(
-    db: Db<'_>,
-    site: String,
-    token: String,
+    app: tauri::AppHandle,
+    session_id: String,
     item: PublicDraft,
     retry: bool,
 ) -> Result<Publication, String> {
     let _guard = PUBLISH.try_lock().map_err(|_| BUSY)?;
-    let site = catalog::normalized_site(&site)?;
+    let site = catalog::normalized_site(SITE)?;
+    let token = session::token(&app, &session_id, None).await?;
     let req = catalog::vacancy_post(&site, &token)?.json(&serde_json::json!({
         "title":item.title, "company":item.company, "description":item.description,"url":item.url,
         "isPrivate":false,"source":"manual"
     }));
-    let nonce = match with_db(db.clone(), |conn| claim(conn, &site, &item, retry))? {
-        Claim::Linked(remote_id) => {
-            return Ok(Publication {
-                remote_id,
-                existing: true,
-            });
-        }
-        Claim::Send(nonce) => nonce,
-    };
+    let nonce =
+        match session::with_current(&app, &session_id, |conn| claim(conn, &site, &item, retry))? {
+            Claim::Linked(remote_id) => {
+                return Ok(Publication {
+                    remote_id,
+                    existing: true,
+                });
+            }
+            Claim::Send(nonce) => nonce,
+        };
     let response = req.send().await.map_err(|_| UNCERTAIN)?;
     let status = response.status();
     if status.is_client_error() && status.as_u16() != 408 {
-        if status == reqwest::StatusCode::CONFLICT
+        let duplicate = if status == reqwest::StatusCode::CONFLICT
             && let Ok(bytes) = catalog::response_bytes(response).await
-            && let Some(entry) = verified_duplicate(&site, &token, &item, &bytes).await
         {
-            return with_db(db, |conn| {
+            verified_duplicate(&site, &token, &item, &bytes).await
+        } else {
+            Ok(None)
+        };
+        if let Ok(Some(entry)) = duplicate {
+            return session::with_current(&app, &session_id, |conn| {
                 store::catalog::link_claim(
                     conn,
                     &site,
@@ -282,15 +331,19 @@ pub(crate) async fn publish_vacancy(
             })
             .map_err(|_| UNCERTAIN.to_owned());
         }
-        with_db(db, |conn| {
+        session::with_current(&app, &session_id, |conn| {
             conn.execute(
                 "DELETE FROM publication_pending WHERE site=? AND vacancy_id=? AND claim=?",
                 params![site, item.id, nonce],
             )?;
             Ok(())
         })?;
+        if duplicate.is_err() || matches!(status.as_u16(), 401 | 403) {
+            // Renew the account but never replay a publication automatically.
+            session::token(&app, &session_id, Some(&token)).await?;
+            return Err("Доступ обновлён. Сверьте каталог перед повторной отправкой. / Access renewed. Check the catalog before resubmitting.".into());
+        }
         return Err(match status.as_u16() {
-            401 | 403 => "Нужен повторный вход на сайт. / Sign in to the site again.".into(),
             409 => DUPLICATE.into(),
             422 => "Сайт отклонил поля вакансии. / The site rejected the vacancy fields.".into(),
             429 => "Достигнут лимит запросов сайта. / The site rate limit was reached.".into(),
@@ -307,7 +360,7 @@ pub(crate) async fn publish_vacancy(
     if !same_preview(&item, &entry) {
         return Err(UNCERTAIN.into());
     }
-    with_db(db, |conn| {
+    session::with_current(&app, &session_id, |conn| {
         store::catalog::link_claim(
             conn,
             &site,
@@ -338,19 +391,21 @@ fn same_preview(item: &PublicDraft, entry: &catalog::CatalogEntry) -> bool {
 /// Recover an existing publication by verifying the public record before linking it.
 #[tauri::command]
 pub(crate) async fn resolve_publication(
-    db: Db<'_>,
-    site: String,
-    token: String,
+    app: tauri::AppHandle,
+    session_id: String,
     item: PublicDraft,
     remote_id: i64,
 ) -> Result<i64, String> {
     let _guard = PUBLISH.try_lock().map_err(|_| BUSY)?;
-    let site = catalog::normalized_site(&site)?;
-    let existing = catalog::detail(&site, &token, remote_id).await?;
+    let site = catalog::normalized_site(SITE)?;
+    let existing = session::read(&app, &session_id, |token| async move {
+        catalog::detail(SITE, &token, remote_id).await
+    })
+    .await?;
     if !same_preview(&item, &existing) {
         return Err("Содержимое общей вакансии отличается от предпросмотра. / The public vacancy differs from the preview.".into());
     }
-    with_db(db, |conn| {
+    session::with_current(&app, &session_id, |conn| {
         store::catalog::link_verified(
             conn,
             &site,
@@ -369,6 +424,53 @@ pub(crate) async fn resolve_publication(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_starts_at_consent_and_skips_imports_inbox_and_unresolved_posts() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        let job = |name: &str| store::Job {
+            id: None,
+            title: name.into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+        };
+        let old = store::save_job(&mut db, job("Old")).unwrap();
+        let start = outbox(&mut db, None).unwrap();
+        assert_eq!(start.cursor, old);
+        assert!(start.items.is_empty());
+        store::catalog::import(
+            &mut db,
+            "https://example.test",
+            5,
+            job("Remote"),
+            "Remote",
+            None,
+        )
+        .unwrap();
+        let inbox = store::save_job(&mut db, job("Scheduled")).unwrap();
+        db.execute(
+            "INSERT INTO vacancy_inbox(vacancy_id,provider) VALUES(?1,'hh')",
+            [inbox],
+        )
+        .unwrap();
+        let new = store::save_job(&mut db, job("New")).unwrap();
+        let batch = outbox(&mut db, Some(start.cursor)).unwrap();
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].id, new);
+        assert!(
+            outbox(&mut db, Some(batch.cursor))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        claim(&mut db, "https://example.test", &batch.items[0], false).unwrap();
+        assert!(
+            outbox(&mut db, Some(start.cursor))
+                .unwrap()
+                .items
+                .is_empty()
+        );
+    }
 
     #[test]
     fn conflict_ids_skip_private_malformed_and_out_of_range_candidates() {

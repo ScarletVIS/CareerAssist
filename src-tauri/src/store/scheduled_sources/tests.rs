@@ -454,7 +454,11 @@ fn imports_board_post_and_acknowledges_it_in_one_transaction() {
             .unwrap();
         vacancy_searches::finish(&mut db, &claim, 20, std::slice::from_ref(&original), None)
             .unwrap();
-        assert!(board_post_pending(&db, Provider::Hh, id, &original.url).unwrap());
+        assert!(
+            pending_board_draft(&db, Provider::Hh, id, &original.url)
+                .unwrap()
+                .is_some()
+        );
     }
     assert!(
         pending_board(&db, Provider::Geekjob, source.id, 10)
@@ -513,7 +517,11 @@ fn imports_board_post_and_acknowledges_it_in_one_transaction() {
         )
         .unwrap()
     );
-    assert!(!board_post_pending(&db, Provider::Hh, duplicate_source.id, &original.url).unwrap());
+    assert!(
+        pending_board_draft(&db, Provider::Hh, duplicate_source.id, &original.url)
+            .unwrap()
+            .is_none()
+    );
     record(&db, Provider::Hh, source.id, 21, Some(2), 1, None).unwrap();
     let complete = get(&db, Provider::Hh, source.id).unwrap();
     assert_eq!(
@@ -548,6 +556,10 @@ fn pending_board_gives_unattempted_postings_a_turn_with_limit_one() {
         .unwrap()
         .unwrap();
     vacancy_searches::finish(&mut db, &claim, 20, &[newest.clone(), oldest.clone()], None).unwrap();
+    assert_eq!(
+        pending_board_urls(&db, Provider::Hh, source.id, 1).unwrap(),
+        [oldest.url.as_str()]
+    );
     assert_eq!(
         pending_board(&db, Provider::Hh, source.id, 1)
             .unwrap()
@@ -770,7 +782,11 @@ fn catalog_links_hide_only_matching_queue_entries_and_recheck_in_flight_saves() 
         )
         .unwrap();
         assert_eq!(get(&db, provider, id).unwrap().pending, 1);
-        assert!(!board_post_pending(&db, provider, id, url).unwrap());
+        assert!(
+            pending_board_draft(&db, provider, id, url)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             pending_board(&db, provider, id, 10).unwrap(),
             [rows[1].clone()]
@@ -830,4 +846,292 @@ fn talanto_reopens_queue_rejects_other_hosts_and_remembers_reviewed_urls() {
             .unwrap(),
         provider
     );
+}
+
+#[test]
+fn three_hundred_channels_share_the_interval_and_manual_checks_can_run_early() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut batch = (0..300)
+        .map(|index| TelegramSource {
+            channel: format!("demo_jobs_{index}"),
+            name: format!("Demo {index}"),
+        })
+        .collect::<Vec<_>>();
+    batch.push(TelegramSource {
+        channel: "demo_jobs_42".into(),
+        name: "Duplicate".into(),
+    });
+    let added = add_telegram_sources(&mut db, &batch, "", 60, 5).unwrap();
+    assert_eq!(added.len(), 300);
+    let first = added[0].next_run.unwrap();
+    for (index, item) in added.iter().enumerate() {
+        assert_eq!(item.next_run, Some(first + index as i64 * 12));
+        assert_eq!(item.last_run, None);
+    }
+    assert_eq!(
+        due(&db, first).unwrap(),
+        [(Provider::Telegram, added[0].id)]
+    );
+    assert_eq!(telegram_channels::due(&db, first).unwrap(), ["demo_jobs_0"]);
+    assert_eq!(due(&db, first + 12).unwrap().len(), 2);
+    assert_eq!(due(&db, first + 3599).unwrap().len(), 300);
+    let channel = "demo_jobs_299";
+    assert!(
+        telegram_channels::begin(&db, channel, first, false)
+            .unwrap()
+            .is_none()
+    );
+    let manual = telegram_channels::begin(&db, channel, first, true)
+        .unwrap()
+        .unwrap();
+    telegram_channels::complete(&mut db, &manual, first, Ok(&[])).unwrap();
+    assert_eq!(
+        get(&db, Provider::Telegram, manual.id).unwrap().next_run,
+        Some(first + 3600)
+    );
+    let saved = store::backup::export(&mut db).unwrap();
+    store::backup::restore(&mut db, &saved).unwrap();
+    let restored = list(&db).unwrap();
+    assert_eq!(restored.len(), 300);
+    assert_eq!(
+        restored.iter().filter(|s| s.last_run.is_none()).count(),
+        299
+    );
+    assert_eq!(
+        restored.iter().filter(|s| s.next_run.is_some()).count(),
+        300
+    );
+}
+
+#[test]
+fn telegram_queue_error_before_refetch_keeps_backup_restorable() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut input = settings(Provider::Telegram, "demo_jobs");
+    let item = save(&mut db, &input, 100).unwrap();
+    let check = telegram_channels::begin(&db, "demo_jobs", 100, false)
+        .unwrap()
+        .unwrap();
+    let post = posting("https://t.me/demo_jobs/1");
+    telegram_channels::complete(&mut db, &check, 101, Ok(&[post])).unwrap();
+    input.id = Some(item.id);
+    input.filter = "tooling".into();
+    assert_eq!(save(&mut db, &input, 102).unwrap().pending, 1);
+
+    record_queue_result(&db, Provider::Telegram, item.id, 0, Some("AI")).unwrap();
+    let backup = store::backup::export(&mut db).unwrap();
+    let mut restored = store::open(std::path::Path::new(":memory:")).unwrap();
+    store::backup::restore(&mut restored, &backup).unwrap();
+    let source = list(&restored).unwrap().pop().unwrap();
+    assert_eq!(source.filter, "tooling");
+    assert_eq!(source.pending, 1);
+    assert_eq!(
+        due(&restored, 103).unwrap(),
+        [(Provider::Telegram, source.id)]
+    );
+}
+
+#[test]
+fn telegram_failed_fetch_retries_in_five_minutes_even_after_ai_and_reopen() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("retry.sqlite3");
+    let mut db = store::open(&path).unwrap();
+    let mut input = settings(Provider::Telegram, "demo_jobs");
+    let item = save(&mut db, &input, 100).unwrap();
+    let check = telegram_channels::begin(&db, "demo_jobs", 100, false)
+        .unwrap()
+        .unwrap();
+    telegram_channels::complete(&mut db, &check, 101, Err("Unavailable")).unwrap();
+    record_queue_result(&db, Provider::Telegram, item.id, 0, Some("AI")).unwrap();
+    record_queue_result(&db, Provider::Telegram, item.id, 0, None).unwrap();
+    assert_eq!(
+        get(&db, Provider::Telegram, item.id)
+            .unwrap()
+            .last_error
+            .as_deref(),
+        Some("Unavailable")
+    );
+    input.id = Some(item.id);
+    input.interval = 60;
+    assert_eq!(save(&mut db, &input, 102).unwrap().next_run, Some(401));
+    set_mode(&db, Provider::Telegram, item.id, Mode::Paused, 103).unwrap();
+    assert!(due(&db, 500).unwrap().is_empty());
+    set_mode(&db, Provider::Telegram, item.id, Mode::Active, 104).unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert_eq!(
+        get(&db, Provider::Telegram, item.id).unwrap().next_run,
+        Some(401)
+    );
+    assert!(due(&db, 400).unwrap().is_empty());
+    assert!(
+        telegram_channels::begin(&db, "demo_jobs", 400, false)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(due(&db, 401).unwrap(), [(Provider::Telegram, item.id)]);
+    let retry = telegram_channels::begin(&db, "demo_jobs", 401, false)
+        .unwrap()
+        .unwrap();
+    telegram_channels::complete(&mut db, &retry, 402, Ok(&[])).unwrap();
+    telegram_channels::record_analysis_error(&db, &retry, "AI").unwrap();
+    assert_eq!(
+        get(&db, Provider::Telegram, item.id).unwrap().next_run,
+        Some(4002)
+    );
+    input.interval = 10;
+    assert_eq!(save(&mut db, &input, 403).unwrap().next_run, Some(1002));
+    input.filter = "Rust".into();
+    assert!(save(&mut db, &input, 403).unwrap().next_run.is_none());
+    assert_eq!(due(&db, 403).unwrap(), [(Provider::Telegram, item.id)]);
+}
+
+#[test]
+fn telegram_directory_creates_only_new_sources_and_preserves_existing_settings_on_reopen() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("directory.sqlite3");
+    let mut db = store::open(&path).unwrap();
+    let old = save(&mut db, &settings(Provider::Telegram, "@some_jobs"), 0).unwrap();
+    set_mode(&db, Provider::Telegram, old.id, Mode::Stopped, 10).unwrap();
+    let batch =
+        ["Some_Jobs", "design_jobs", "Design_Jobs", "qa_jobs"].map(|channel| TelegramSource {
+            channel: channel.into(),
+            name: format!("Jobs • {channel}"),
+        });
+    let added = add_telegram_sources(&mut db, &batch, "Go | QA", 90, 5).unwrap();
+    assert_eq!(added.len(), 2);
+    assert_eq!(added[0].query, "https://t.me/design_jobs");
+    assert_eq!(added[1].name, "Jobs • qa_jobs");
+    assert!(
+        add_telegram_sources(&mut db, &batch, "other", 5, 1)
+            .unwrap()
+            .is_empty()
+    );
+    drop(db);
+
+    let db = store::open(&path).unwrap();
+    let rows = list(&db).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].mode, Mode::Stopped);
+    assert_eq!(rows[0].name, old.name);
+    assert_eq!(rows[0].filter, old.filter);
+    assert_eq!(rows[0].interval, old.interval);
+    for row in &rows[1..] {
+        assert_eq!(row.mode, Mode::Active);
+        assert_eq!(row.filter, "Go\x1fQA");
+        assert_eq!((row.interval, row.limit), (90, 5));
+    }
+}
+
+#[test]
+fn telegram_directory_rejects_invalid_settings_and_rolls_back_the_whole_batch() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let batch = ["valid_jobs", "https://t.me/channel/5"].map(|channel| TelegramSource {
+        channel: channel.into(),
+        name: channel.into(),
+    });
+    assert!(add_telegram_sources(&mut db, &[], "", 60, 20).is_err());
+    assert!(add_telegram_sources(&mut db, &batch[..1], "", 4, 20).is_err());
+    assert!(add_telegram_sources(&mut db, &batch[..1], "", 60, 101).is_err());
+    assert!(add_telegram_sources(&mut db, &batch[..1], "a\nb", 60, 20).is_err());
+    assert!(add_telegram_sources(&mut db, &batch, "", 60, 20).is_err());
+    assert!(list(&db).unwrap().is_empty());
+}
+
+#[test]
+fn telegram_alternatives_filter_new_and_queued_posts_consistently() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut config = settings(Provider::Telegram, "@test_jobs");
+    config.filter = "Go\x1fАналитик\x1fC++".into();
+    let saved = save(&mut db, &config, 0).unwrap();
+    let check = telegram_channels::begin(&db, "test_jobs", 1, false)
+        .unwrap()
+        .unwrap();
+    let drafts: Vec<_> = [
+        "#GO разработчик",
+        "АНАЛИТИК данных",
+        "Django Engineer",
+        "C++ Developer",
+        "Google Developer",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, text)| {
+        let mut draft = posting(&format!("https://t.me/test_jobs/{}", i + 1));
+        draft.description = text.to_string();
+        draft
+    })
+    .collect();
+    let counts = telegram_channels::complete(&mut db, &check, 2, Ok(&drafts)).unwrap();
+    assert_eq!(counts.added, 3);
+    let repeat = telegram_channels::complete(&mut db, &check, 3, Ok(&drafts)).unwrap();
+    assert_eq!((repeat.added, repeat.existing), (0, 3));
+    record(
+        &db,
+        Provider::Telegram,
+        saved.id,
+        3,
+        Some(repeat.existing),
+        0,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        get(&db, Provider::Telegram, saved.id).unwrap().last_found,
+        Some(3)
+    );
+    config.id = Some(saved.id);
+    config.filter = "QA\x1fgo".into();
+    let updated = save(&mut db, &config, 4).unwrap();
+    assert_eq!(updated.pending, 1);
+    assert_eq!(
+        (updated.last_run, updated.last_found, updated.last_added),
+        (None, None, None)
+    );
+    assert_eq!(
+        telegram_channels::pending(&db, "test_jobs").unwrap()[0].description,
+        "#GO разработчик"
+    );
+    telegram_channels::save(&db, "test_jobs", 30, "QA\x1fРусский", true).unwrap();
+    assert_eq!(get(&db, Provider::Telegram, saved.id).unwrap().pending, 0);
+    assert!(telegram_channels::matches_filter("Django", "go"));
+    assert!(telegram_channels::matches_filter("Developer", ""));
+    assert!(!telegram_channels::matches_filter(
+        "Developer",
+        "devel|oper"
+    ));
+}
+
+#[test]
+fn telegram_backup_keeps_literal_pipes_distinct_from_directory_alternatives() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut legacy = settings(Provider::Telegram, "existing_jobs");
+    legacy.filter = "Go | Python".into();
+    save(&mut db, &legacy, 0).unwrap();
+    let entries = [TelegramSource {
+        channel: "directory_jobs".into(),
+        name: "Directory".into(),
+    }];
+    let added = add_telegram_sources(&mut db, &entries, "Go | Python", 60, 10).unwrap();
+    assert_eq!(added[0].filter, "Go\x1fPython");
+    let snapshot = store::backup::export(&mut db).unwrap();
+    let mut restored = store::open(std::path::Path::new(":memory:")).unwrap();
+    store::backup::restore(&mut restored, &snapshot).unwrap();
+    for (channel, filter, expected) in [
+        ("existing_jobs", "Go | Python", 1),
+        ("directory_jobs", "Go\x1fPython", 2),
+    ] {
+        let check = telegram_channels::begin(&restored, channel, 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            get(&restored, Provider::Telegram, check.id).unwrap().filter,
+            filter
+        );
+        let mut one = posting(&format!("https://t.me/{channel}/1"));
+        one.description = "Python developer".into();
+        let mut both = posting(&format!("https://t.me/{channel}/2"));
+        both.description = "Go | Python developer".into();
+        let scan = telegram_channels::complete(&mut restored, &check, 2, Ok(&[one, both])).unwrap();
+        assert_eq!(scan.added + scan.existing, expected);
+    }
 }

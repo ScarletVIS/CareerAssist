@@ -45,7 +45,6 @@ export function trackerHhTools(ctx, refresh) {
   status.setAttribute("role", "status");
   const error = element("p", "", "workspace-error");
   error.setAttribute("role", "alert");
-  const settings = button("", ctx.openHhSettings);
   const check = button(tr("Обновить hh.ru", "Refresh hh.ru"), async () => {
     if (check.disabled) return;
     check.disabled = true;
@@ -62,11 +61,8 @@ export function trackerHhTools(ctx, refresh) {
     }
   });
   if (ctx.syncHh) actions.append(check);
-  if (ctx.openHhSettings) actions.append(settings);
 
   function update(state, cause) {
-    settings.textContent = state?.connected || cause
-      ? tr("Настроить hh.ru", "Manage hh.ru") : tr("Подключить hh.ru", "Connect hh.ru");
     check.hidden = !state?.connected || state.needsLogin;
     error.textContent = cause ? providerError(cause, ctx.lang) : "";
     const info = [];

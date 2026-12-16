@@ -15,7 +15,9 @@ CareerAssist is a desktop app for managing your job search. It matches job requi
 
 Your collection lives on your computer. You can compare jobs, draft applications and track replies without an account or an AI provider.
 
-![CareerAssist home screen showing seven applications sent, three first responses and two active interviews, with a breakdown by source](docs/screenshots/home-en.png)
+**30-second demo** · [Home screen](docs/screenshots/home-en.png) · [Sample report](docs/screenshots/sample-en.png)
+
+![How to review the match report for a job, tailor your résumé and track the application in CareerAssist.](docs/screenshots/demo-en.gif)
 
 ## Install
 
@@ -27,7 +29,7 @@ Open the [latest release](https://github.com/ScarletVIS/CareerAssist/releases/la
 | macOS · Apple Silicon or Intel | `.dmg` | Drag CareerAssist into Applications. |
 | Ubuntu or Debian amd64 | `.deb` | Open the file in your package installer. |
 
-If the app opens in Russian, go to **Настройки → Интерфейс → Язык интерфейса** and choose **English**. See the [installation guide](docs/guide.md#install-the-desktop-app) for updates, test builds and security warnings on first launch.
+CareerAssist starts in dark mode. To switch themes, go to **Settings → General → Appearance**. If the app opens in Russian, go to **Настройки → Общие → Интерфейс → Язык интерфейса** and choose **English**. See the [installation guide](docs/guide.md#install-the-desktop-app) for updates, test builds and security warnings on first launch.
 
 ## Try the sample report
 
@@ -39,7 +41,7 @@ Choose **Getting started → Open a sample report**. In this example, a data ana
 
 1. In **Getting started**, choose **Add a case**. Describe a task, your contribution and the result. Tag the skills you used.
 2. Choose **Add a job** or **From text or a link**. Check the required skills and use the same skill names as in your case.
-3. Choose **Open report**. Follow a matching example to review it before an interview. **Vacancies → Experience gaps** shows which skills still need examples across several jobs.
+3. Choose **Open report**. Follow a matching example to review it before an interview. **Vacancies → Recommendations** shows which skills still need examples across several jobs.
 4. In the job’s **Documents** tab, choose **Tailor résumé** or **Write application message**. Review the selected cases, choose **Compose text** and save a version.
 5. After you apply, mark the version you sent. In **Applications**, set the next action and its due date.
 
@@ -51,7 +53,6 @@ Choose **Getting started → Open a sample report**. In this example, a data ana
 | Filter by company, skill, work arrangement or fit. Open a job to see its publication history. | Pick an application to revisit your documents, record a reply or prepare for an interview. |
 
 - **[Scheduled searches](docs/guide.md#scheduled-searches)** collect jobs while the app is running. Sources include LinkedIn, hh.ru, GeekJob, getmatch, Talanto, Greenhouse, Lever, Ashby and public Telegram channels.
-- **[Ready to apply](docs/guide.md#prepare-your-documents)** ranks jobs by profile fit. Edit the résumé and cover letter, then copy them or export DOCX files. **Apply** opens the posting and marks it in the tracker. Finish submitting on the employer’s site.
 - **[Interview notes](docs/guide.md#interviews)** stay with the job. On Linux you can record a call with the participants’ consent and transcribe it locally with Whisper.
 - **[Gmail](docs/guide.md#track-replies-and-deadlines)** can match incoming email headers to applications. **[Automatic applications](docs/guide.md#automatic-applications)** can send a résumé through supported employer forms or Telegram once you enable them and set a daily limit.
 
@@ -80,5 +81,7 @@ The desktop app uses Tauri 2 and shares its Rust matching logic with the CLI. In
 cargo install tauri-cli --version "=2.12.6" --locked
 cargo tauri dev
 ```
+
+On Linux, to run with a copy of your current data, quit CareerAssist completely, including the tray icon, and run `bash scripts/dev-with-profile.sh`. The script creates the copy under `~/.cache` and removes it along with any local changes when the command exits. Connected accounts remain active, so actions on external services can affect real data.
 
 [Packaging](docs/guide.md#build-from-source) · [Tests and development](docs/guide.md#development) · [Architecture (Russian)](docs/blueprints/architecture.md) · [MIT License](LICENSE)

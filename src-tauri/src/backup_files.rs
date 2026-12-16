@@ -97,6 +97,7 @@ pub(crate) fn restore_backup(
     pending: State<'_, Pending>,
 ) -> Result<backup::Summary, String> {
     let mut selection = pending.0.lock().map_err(|e| e.to_string())?;
+    let _catalog = crate::catalog::session::Store::open(&app)?;
     let summary = with_db(db, |conn| {
         backup::restore(conn, selection.selected(&token)?)
     })?;

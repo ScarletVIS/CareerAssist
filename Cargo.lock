@@ -315,12 +315,13 @@ dependencies = [
 
 [[package]]
 name = "careerassist-desktop"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.23.1",
  "careerassist",
  "dom_query",
  "flate2",
+ "futures-util",
  "getrandom 0.4.4",
  "gio",
  "httpdate",

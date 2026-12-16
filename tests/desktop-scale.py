@@ -164,8 +164,6 @@ def run(args, root):
     (schema_profile / filename).rename(db)
     version = seed(db, count)
     print(f"Schema {version}, {count} vacancies, {db.stat().st_size // 1024**2} MiB", flush=True)
-    if version < 29 and count > 100 and not args.baseline:
-        raise RuntimeError("Use --baseline with builds that render the entire inbox")
     results = {}
     memory = {}
     for turn in range(1 if args.baseline else 2):
@@ -196,26 +194,25 @@ def run(args, root):
                         f"Engineer {count}")
             if args.baseline:
                 break
-            inbox = find("Новые вакансии", "New vacancies", button=True)
-            measure(results, prefix + "inbox", inbox, "В избранное", "Favorite")
-            memory[prefix + "inbox"] = memory_mib(app.pid)
-            if not turn:
-                measure(results, "favorite", find("В избранное", "Favorite", button=True),
-                        "Избранное · 1", "Favorites · 1", refill=f"Engineer {count - 20}")
-            else:
-                measure(results, "reopen_favorites", find("Избранное · 1", "Favorites · 1", button=True),
-                        "Убрать из избранного", "Remove favorite")
-                find(f"Engineer {count}")
-                # Open the selected draft only. Never activate the submission button.
-                prepare = find("Подготовить отклик", "Prepare application", button=True)
-                measure(results, "prepared", prepare, "Открыть вакансию", "View job")
-                find(f"Engineer {count}")
+            recommendations = find("Рекомендации", "Recommendations", button=True)
+            measure(results, prefix + "recommendations", recommendations, "Все навыки · 5", "All skills · 5")
+            memory[prefix + "recommendations"] = memory_mib(app.pid)
+            find(f"Выбрать вакансии · {count}", f"Select vacancies · {count}")
+            measure(results, prefix + "missing", find("Без примеров · 4", "No examples · 4"), "Docker")
+            deadline = monotonic() + 5
+            while any(name == "Rust" for _, name in nodes(Atspi.get_desktop(0))):
+                if monotonic() > deadline:
+                    raise AssertionError("The missing examples filter must exclude Rust")
+                sleep(0.03)
+            if not find("Карточки", "Cards").do_action(0):
+                raise AssertionError("Cannot switch to cards")
+            measure(results, prefix + "examples", find("С примерами · 1", "With examples · 1"), "Rust")
         with sqlite3.connect(db) as conn:
             rows = conn.execute("SELECT vacancy_id FROM vacancy_inbox WHERE status='favorite'").fetchall()
-            if rows != [(count,)] or conn.execute("SELECT COUNT(*) FROM vacancy").fetchone()[0] != count:
+            if rows or conn.execute("SELECT COUNT(*) FROM vacancy").fetchone()[0] != count:
                 raise AssertionError(rows)
             if conn.execute("SELECT COUNT(*) FROM application").fetchone()[0] != len(range(1, count, 500)):
-                raise AssertionError("Opening a draft must leave the tracker unchanged")
+                raise AssertionError("Comparing vacancies must leave the tracker unchanged")
     print(json.dumps({"count": count, "schema": version, "milliseconds": results, "pssMiB": memory}), flush=True)
 
 
@@ -223,7 +220,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("target/release/careerassist-desktop"))
     parser.add_argument("--count", type=int, default=50_000)
-    parser.add_argument("--baseline", action="store_true", help="Skip the unbounded inbox on older builds")
+    parser.add_argument("--baseline", action="store_true", help="Skip recommendations on older builds")
     args = parser.parse_args()
     if args.count <= 20:
         parser.error("use at least 21 vacancies to check the second page")

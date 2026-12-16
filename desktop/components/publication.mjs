@@ -43,7 +43,7 @@ function label(text, input) {
   return node;
 }
 
-export async function renderPublication({site, email, token, lang, invoke, content, isCurrent, back, expired, drafts = new Map()}) {
+export async function renderPublication({site, email, sessionId, lang, invoke, content, isCurrent, back, expired, drafts = new Map()}) {
   const t = words[lang] ?? words.ru;
   function message(cause) {
     const [ru, en] = (cause instanceof Error ? cause.message : String(cause)).split(" / ");
@@ -85,12 +85,12 @@ export async function renderPublication({site, email, token, lang, invoke, conte
       for (const row of chosen) {
         if (stopped || !active()) break;
         try {
-          const result = await invoke("publish_vacancy", {site, token, item:row.item(), retry:row.retry.checked});
+          const result = await invoke("publish_vacancy", {sessionId, item:row.item(), retry:row.retry.checked});
           if (!active()) return;
           row.markLinked(result.remoteId, result.existing);
           if (result.existing) existing++; else ok++;
         } catch (cause) {
-          if (!active() || expired?.(cause)) return;
+          if (expired?.(cause) || !active()) return;
           const reason = message(cause);
           row.note.textContent = reason;
           if (/^(Сайт обнаружил дубликат\.|The site found a duplicate)/u.test(reason)) {
@@ -169,13 +169,13 @@ export async function renderPublication({site, email, token, lang, invoke, conte
       if (!Number.isSafeInteger(id) || id < 1) { remote.focus(); return; }
       setBusy(true);
       try {
-        const linked = await invoke("resolve_publication", {site, token, item:item(), remoteId:id});
+        const linked = await invoke("resolve_publication", {sessionId, item:item(), remoteId:id});
         if (active()) {
           changed = true;
           markLinked(linked);
         }
       } catch (cause) {
-        if (active() && !expired?.(cause)) note.textContent = message(cause);
+        if (!expired?.(cause) && active()) note.textContent = message(cause);
       } finally {
         setBusy(false);
         update();

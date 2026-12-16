@@ -1,6 +1,6 @@
 mod paging;
 pub(crate) use paging::{
-    ApplicationJob, Page, PageRequest, application_jobs, fill_ratings, install_invalidation, page,
+    ApplicationJob, Page, PageRequest, application_jobs, install_invalidation, page,
 };
 
 use super::{Result, fit, read_jobs};
@@ -41,12 +41,6 @@ pub(crate) struct Card {
     required_skills: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     requirements: Option<Requirements>,
-}
-
-impl Card {
-    pub(super) fn has_description(&self) -> bool {
-        !self.description.trim().is_empty()
-    }
 }
 
 #[derive(Serialize)]
@@ -127,7 +121,7 @@ fn source_previews(conn: &Connection, id: Option<i64>) -> Result<HashMap<i64, Pr
 
 // Older collections can contain several cards for the same posting. Only
 // equate generic URLs when the saved company and role also match.
-pub(crate) fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
+fn applied_ids(conn: &Connection, id: Option<i64>) -> Result<HashSet<i64>> {
     let mut query = conn.prepare(
         "WITH submitted(id) AS (
             SELECT vacancy_id FROM application WHERE status IN ('applied','interview','offer')
@@ -178,19 +172,12 @@ pub(crate) fn list(conn: &mut Connection, id: Option<i64>) -> Result<Vec<Card>> 
     Ok(cards)
 }
 
-pub(crate) fn page_cards(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<Vec<Card>> {
-    page_cards_with_status(tx, ids, &applied_ids(tx, None)?)
-}
-
-pub(super) fn page_cards_with_status(
-    tx: &rusqlite::Transaction<'_>,
-    ids: &[i64],
-    applied: &HashSet<i64>,
-) -> Result<Vec<Card>> {
+fn page_cards(tx: &rusqlite::Transaction<'_>, ids: &[i64]) -> Result<Vec<Card>> {
+    let applied = applied_ids(tx, None)?;
     let profile = fit::assessment_profile(tx)?;
     let mut result = Vec::with_capacity(ids.len());
     for &id in ids {
-        result.extend(cards(tx, Some(id), Some((&profile, applied)))?);
+        result.extend(cards(tx, Some(id), Some((&profile, &applied)))?);
     }
     Ok(result)
 }

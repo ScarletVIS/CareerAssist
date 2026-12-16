@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import test from "node:test";
 import {openSettings, renderSettings} from "../../desktop/components/settings.mjs";
+import {catalogExchange} from "../../desktop/components/catalog-exchange.mjs";
 
 class Element extends EventTarget {
   children = [];
@@ -28,7 +30,8 @@ function settingsScreen(t) {
     constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
-  return (invoke, settings, {transcription = false, focusTranscription = false, onWhisperInstallComplete,
+  return (invoke, settings, {lang = "en", transcription = false, focusTranscription = false, onWhisperInstallComplete,
+    focusJobAssist = false, openJobAssist, focusAi = false, onBackup, onCheckUpdates,
     focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
@@ -38,13 +41,345 @@ function settingsScreen(t) {
       if (!syncGmail && command === "gmail_state") return Promise.resolve({connected: false, signInAvailable: false});
       return invoke(command, args);
     };
-    const ready = renderSettings({toolbar: new Element("header"), content, lang: "en", invoke: settingsInvoke,
+    const ready = renderSettings({toolbar: new Element("header"), content, lang, invoke: settingsInvoke,
+      focusJobAssist, openJobAssist, focusAi, onBackup, onCheckUpdates,
       isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
       focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
-    const label = [...content.walk()].find(node => node.textContent === "Codex model");
-    return {codex: label.querySelector("select"), label, content, ready};
+    const label = [...content.walk()].find(node => node.textContent === (lang === "en" ? "Codex model" : "Модель Codex"));
+    return {codex: label.querySelector("select"), label, content, ready, settingsInvoke};
   };
 }
+
+function whisperNodes(view) {
+  const card = [...view.content.walk()].find(node => node.tagName === "section" &&
+    node.querySelector("h2")?.id === "settings-whisper-title");
+  return [...card.walk()];
+}
+
+test("Settings tabs keep edits and switch with arrow keys, Home and End", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  const invoke = async command => {
+    if (command === "interview_whisper_get") return {supported: true};
+    if (command === "search_limits") return {fetch:3, analysis:1, telegramDelayMs:1000};
+    assert.equal(command, "load_ai_preferences");
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {transcription: true,
+    onBackup: () => calls.push("backup"), onCheckUpdates: () => calls.push("updates")});
+  await view.ready;
+  const all = [...view.content.walk()];
+  const tabs = all.filter(node => node.attributes.role === "tab");
+  assert.deepEqual(tabs.map(node => node.textContent), ["General", "Connections", "AI and transcription", "Performance"]);
+  const checkActive = selected => tabs.forEach((tab, index) => {
+    assert.equal(tab.attributes["aria-selected"], String(index === selected));
+    assert.equal(tab.tabIndex, index === selected ? 0 : -1);
+    const panel = all.find(node => node.id === tab.attributes["aria-controls"]);
+    assert.equal(panel.attributes["aria-labelledby"], tab.id);
+    assert.equal(panel.hidden, index !== selected);
+  });
+  checkActive(0);
+  all.find(node => node.textContent === "Manage backups").onclick();
+  all.find(node => node.textContent === "Check for updates").onclick();
+  assert.deepEqual(calls, ["backup", "updates"]);
+  const key = (i, key) => tabs[i].onkeydown({key, preventDefault() {}});
+  key(0, "ArrowLeft");
+  checkActive(3);
+  assert.ok(tabs[3].focused);
+  key(3, "ArrowLeft");
+  checkActive(2);
+  assert.ok(tabs[2].focused);
+  const input = all.find(node => node.id === "settings-whisper-model");
+  input.value = "/tmp/unsaved-model";
+  input.oninput();
+  key(2, "ArrowRight");
+  checkActive(3);
+  key(3, "ArrowRight");
+  checkActive(0);
+  tabs[1].onclick();
+  checkActive(1);
+  key(1, "End");
+  checkActive(3);
+  assert.equal([...view.content.walk()].find(node => node.id === input.id).value, "/tmp/unsaved-model");
+  key(3, "Home");
+  checkActive(0);
+  const direct = screen(invoke, settings, {focusAi: true});
+  await direct.ready;
+  assert.equal([...direct.content.walk()].find(node => node.id === "settings-panel-ai").hidden, false);
+});
+
+test("Performance loads on demand, keeps unsaved edits and reopens with saved limits", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let saved = {fetch: 3, analysis: 1, telegramDelayMs: 1000};
+  let fail = true;
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    calls.push([command, args]);
+    if (command === "search_limits") return saved;
+    assert.equal(command, "set_search_limits");
+    if (fail) throw Error("Нет доступа / Access denied");
+    return saved = args.limits;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  async function open() {
+    const view = screen(invoke, settings);
+    await view.ready;
+    const find = id => [...view.content.walk()].find(node => node.id === id);
+    const activate = () => find("settings-tab-performance").onclick();
+    assert.equal(find("settings-panel-performance").children.length, 0);
+    activate();
+    await Promise.resolve();
+    const panel = find("settings-panel-performance");
+    const form = panel.querySelector("form");
+    const inputs = [...form.walk()].filter(node => node.tagName === "input");
+    return {form, inputs, activate, find, save: form.querySelector("button"),
+      submit: () => form.onsubmit({preventDefault() {}}),
+      alert: [...panel.walk()].find(node => node.attributes.role === "alert"),
+      status: [...panel.walk()].find(node => node.attributes.role === "status")};
+  }
+  const view = await open();
+  const {inputs, save, form} = view;
+  assert.deepEqual(inputs.map(input => [input.name, input.value, input.min, input.max, input.step, input.required]),
+    [["fetch", "3", 1, 8, 1, true], ["analysis", "1", 1, 4, 1, true], ["telegramDelayMs", "1000", 100, 60000, 1, true]]);
+  assert.equal(save.disabled, true);
+  inputs[0].value = "8";
+  inputs[1].value = "2";
+  inputs[2].value = "1500";
+  form.oninput();
+  view.find("settings-tab-general").onclick();
+  view.activate();
+  assert.equal(save.disabled, false);
+  assert.deepEqual(calls, [["search_limits", undefined]]);
+  const saving = view.submit();
+  assert.ok(inputs.every(input => input.disabled));
+  await view.submit();
+  await saving;
+  assert.equal(calls.length, 2);
+  assert.equal(view.alert.textContent, "Access denied");
+  assert.equal(save.disabled, false);
+  assert.deepEqual(inputs.map(input => input.value), ["8", "2", "1500"]);
+  fail = false;
+  await view.submit();
+  assert.deepEqual(calls.at(-1), ["set_search_limits", {limits: {fetch: 8, analysis: 2, telegramDelayMs: 1500}}]);
+  assert.equal(save.disabled, true);
+  assert.equal(view.alert.textContent, "");
+  assert.equal(view.status.textContent, "Limits saved.");
+  assert.deepEqual((await open()).inputs.map(input => input.value), ["8", "2", "1500"]);
+});
+
+test("Performance allows retry after a failed read without overwriting stored limits", async t => {
+  const screen = settingsScreen(t);
+  let attempts = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    assert.equal(command, "search_limits");
+    if (!attempts++) throw Error("Ошибка чтения / Read failed");
+    return {fetch: 1, analysis: 2, telegramDelayMs: 500};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {lang: "ru"});
+  await ready;
+  assert.equal(attempts, 0);
+  const find = caption => [...content.walk()].find(node => node.textContent === caption);
+  find("Производительность").onclick();
+  await Promise.resolve();
+  assert.ok(find("Ошибка чтения"));
+  assert.equal(find("Сохранить лимиты").disabled, true);
+  const retry = find("Загрузить повторно");
+  assert.equal(retry.hidden, false);
+  await retry.onclick();
+  assert.equal(retry.hidden, true);
+  assert.equal(find("Ошибка чтения"), undefined);
+  assert.equal(attempts, 2);
+  assert.equal([...content.walk()].find(node => node.id === "settings-limit-fetch").value, "1");
+});
+
+test("only Connect jobAssist is available before sign-in and returning to Settings focuses its card", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  const invoke = async command => {
+    if (command !== "load_ai_preferences") calls.push(command);
+    return null;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const openJobAssist = () => calls.push("open");
+  const view = screen(invoke, settings, {openJobAssist});
+  await view.ready;
+  const card = [...view.content.walk()].find(el => el.className?.includes("settings-jobassist"));
+  assert.equal(card.querySelector("h2").textContent, "jobAssist");
+  assert.equal(card.querySelector("button").textContent, "Connect jobAssist");
+  assert.deepEqual(calls, []);
+  const visible = [...card.walk()].filter(node => node.tagName === "button" && !node.hidden);
+  assert.deepEqual(visible.map(node => node.textContent), ["Connect jobAssist"]);
+  assert.ok(![...card.walk()].some(node => node.tagName === "input" || node.textContent === "Sign in by email"));
+  const reopened = screen(invoke, settings, {focusJobAssist: true, openJobAssist});
+  await reopened.ready;
+  const heading = [...reopened.content.walk()].find(el => el.textContent === "jobAssist");
+  assert.equal([...reopened.content.walk()].find(el => el.id === "settings-panel-connections").hidden, false);
+  assert.equal(heading.focused, true);
+  assert.deepEqual(heading.scrolled, {block: "start"});
+  assert.deepEqual(calls, []);
+});
+
+test("jobAssist website connection, consent, sync time and logout stay on the Settings card", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let finish, fail = false;
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    calls.push([command, args]);
+    if (command === "catalog_open_login") return new Promise(resolve => { finish = resolve; });
+    if (command === "catalog_outbox") return {cursor: 0, items: []};
+    if (command === "catalog_list") {
+      if (fail) throw Error("Ошибка обмена / Sync failed");
+      return {lastPage: 1, items: []};
+    }
+    if (command === "catalog_synced") return 1730000000000;
+    if (command === "catalog_logout") return true;
+    throw Error(command);
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusJobAssist: true, openJobAssist: () => calls.push(["open"])});
+  await view.ready;
+  const state = catalogExchange(view.settingsInvoke);
+  t.after(state.stop);
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
+  const signIn = find("Connect jobAssist").onclick();
+  assert.ok(find("Cancel sign-in"));
+  assert.equal(find("Sign in by email"), undefined);
+  finish({email: "user@example.test", sessionId: "desktop", lastSync: null});
+  await signIn;
+  assert.ok(find("user@example.test"));
+  assert.ok(find("No syncs yet."));
+  assert.deepEqual(calls.map(([name]) => name), ["catalog_open_login"]);
+  assert.equal(calls[0][1].lang, "en");
+  assert.ok(card.querySelector("p").textContent.includes("All site users"));
+  await find("Enable exchange").onclick();
+  const lastSync = state.lastSync;
+  assert.equal(lastSync, 1730000000000);
+  assert.deepEqual(calls.at(-1), ["catalog_synced", {sessionId: "desktop"}]);
+  const label = "Last synced " + new Date(lastSync).toLocaleString("en") + ".";
+  assert.ok(find(label));
+  fail = true;
+  await find("Sync now").onclick();
+  assert.ok(find("Sync failed"));
+  assert.equal(state.lastSync, lastSync);
+  await find("Disable exchange").onclick();
+  assert.ok(find(label));
+  find("Open catalog").onclick();
+  assert.deepEqual(calls.at(-1), ["open"]);
+  await find("Disconnect jobAssist").onclick();
+  assert.deepEqual(calls.at(-1), ["catalog_logout", {sessionId: "desktop"}]);
+  assert.equal(state.lastSync, null);
+  assert.equal(find(label), undefined);
+  assert.ok(find("Connect jobAssist"));
+});
+
+test("jobAssist retries local session reads and failed local logout without opening the browser", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let read = 0, logout = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    calls.push(command);
+    if (command === "catalog_state" && read++) return {sessionId:"saved", email:"user@example.test", lastSync:1730000000123};
+    if (command === "catalog_logout" && logout++) return true;
+    throw Error("Local storage unavailable");
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusJobAssist: true});
+  await view.ready;
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
+  const state = catalogExchange(view.settingsInvoke);
+  await state.restore();
+  assert.ok(find("Local storage unavailable"));
+  await find("Retry loading connection").onclick();
+  assert.ok(find("user@example.test"));
+  assert.ok(find("Last synced " + new Date(1730000000123).toLocaleString("en") + "."));
+  assert.ok(find("Enable exchange"));
+  assert.equal(find("Local storage unavailable"), undefined);
+  const leaving = find("Disconnect jobAssist").onclick();
+  assert.ok(find("Disconnect jobAssist").disabled);
+  assert.ok(find("Enable exchange").disabled);
+  await leaving;
+  assert.ok(find("Local storage unavailable"));
+  assert.ok(find("user@example.test"));
+  assert.equal(find("Disconnect jobAssist").disabled, false);
+  await find("Disconnect jobAssist").onclick();
+  assert.ok(find("Connect jobAssist"));
+  assert.deepEqual(calls, ["catalog_state", "catalog_state", "catalog_logout", "catalog_logout"]);
+});
+
+test("jobAssist shows a connected account even when the website omits its email", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async command => command === "catalog_open_login" ? {email:"", sessionId:"example", lastSync:null} : null;
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusJobAssist: true});
+  await view.ready;
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  await card.querySelector("button").onclick();
+  assert.equal(card.querySelector("strong").textContent, "Connected");
+  assert.ok([...card.walk()].some(node => node.textContent === "Open catalog" && !node.hidden));
+});
+
+test("jobAssist sign-in can be cancelled and retried after an error in Settings", async t => {
+  const screen = settingsScreen(t);
+  let finish, attempt;
+  const invoke = async (command, args) => {
+    if (command === "catalog_open_login" && !finish) return new Promise(resolve => { finish = resolve; });
+    if (command === "catalog_open_login") throw "Время истекло. / Sign-in timed out.";
+    if (command === "catalog_cancel_login") attempt = args.attempt;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusJobAssist: true});
+  await view.ready;
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
+  const login = find("Connect jobAssist").onclick();
+  await find("Cancel sign-in").onclick();
+  assert.ok(attempt);
+  finish({email: "late@example.test", sessionId: "late", lastSync: null});
+  await login;
+  assert.equal(find("late@example.test"), undefined);
+  await find("Connect jobAssist").onclick();
+  assert.ok(find("Sign-in timed out."));
+  assert.ok(find("Connect jobAssist"));
+});
+
+test("An expired jobAssist session clears the account in Settings without reloading the page", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async command => command === "catalog_open_login" ? {email:"test@example.org",sessionId:"fictional",lastSync:null} : null;
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusJobAssist: true});
+  await view.ready;
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const state = catalogExchange(view.settingsInvoke);
+  await state.signInViaWebsite("en");
+  assert.equal(card.querySelector("strong").textContent, "test@example.org");
+  await state.disconnect();
+  assert.equal(card.querySelector("strong").textContent, "Signed out");
+  assert.deepEqual([...card.walk()].filter(n => n.tagName === "button" && !n.hidden).map(n => n.textContent), ["Connect jobAssist"]);
+});
+
+test("Slow Gmail metadata does not steal focus after switching to General", async t => {
+  const screen = settingsScreen(t);
+  let finish;
+  const invoke = async command => {
+    if (command === "gmail_state") return new Promise(resolve => { finish = resolve; });
+    return null;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const view = screen(invoke, settings, {focusGmail: true, syncGmail() {}});
+  const all = [...view.content.walk()];
+  all.find(node => node.id === "settings-tab-general").onclick();
+  finish({connected: false, signInAvailable: false});
+  await view.ready;
+  assert.equal(all.find(node => node.id === "settings-panel-general").hidden, false);
+  assert.equal(all.find(node => node.id === "settings-gmail-title").focused, undefined);
+});
 
 test("Job sites focuses hh.ru and routes public LinkedIn search independently of sign-in", async t => {
   const screen = settingsScreen(t);
@@ -156,7 +491,7 @@ test("Whisper paths are chosen or entered, retained on failure, and loaded on re
   executable.value = "/broken";
   executable.oninput();
   await save.onclick();
-  assert.equal(find(view, node => node.attributes.role === "alert" && !node.hidden).textContent, "Choose a Whisper executable.");
+  assert.equal(whisperNodes(view).find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Choose a Whisper executable.");
   assert.equal(model.value, "/models/multilingual.bin");
   executable.value = "/opt/whisper/whisper-cli";
   executable.oninput();
@@ -189,10 +524,11 @@ test("Whisper is downloaded only after a click and becomes available without man
   const installActions = nodes.find(node => node.className?.includes("settings-whisper-install"));
   const install = nodes.find(node => node.textContent === "Install Whisper");
   const progress = nodes.find(node => node.tagName === "progress");
-  const manual = nodes.find(node => node.tagName === "details");
+  const manual = whisperNodes(view).find(node => node.className?.includes("settings-whisper-manual"));
   assert.equal(installs, 0);
   assert.equal(installActions.hidden, false);
-  assert.equal(manual.open, false);
+  assert.equal(manual.hidden, false);
+  assert.equal(whisperNodes(view).some(node => node.tagName === "details"), false);
   assert.equal(title.focused, true);
   assert.deepEqual(title.scrolled, {block: "start"});
   const operation = install.onclick();
@@ -207,6 +543,8 @@ test("Whisper is downloaded only after a click and becomes available without man
   assert.deepEqual(outcomes, [true]);
   assert.equal(progress.hidden, true);
   assert.equal(installActions.hidden, true);
+  assert.equal(manual.hidden, false);
+  assert.equal(nodes.find(node => node.id === "settings-whisper-model").value, "/managed/ggml-base.bin");
   assert.equal(nodes.find(node => node.textContent === "Whisper is ready to transcribe").hidden, false);
 });
 
@@ -236,7 +574,7 @@ test("failed installation can be retried and preserves an existing manual setup"
   assert.equal(install.disabled, false);
   assert.equal(model.value, saved.modelPath);
   assert.equal(nodes.find(node => node.textContent === "Whisper is ready to transcribe").hidden, false);
-  assert.equal(nodes.find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Model download failed.");
+  assert.equal(whisperNodes(view).find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Model download failed.");
   await install.onclick();
   assert.equal(installs, 2);
 });
@@ -256,13 +594,26 @@ test("an unreadable Whisper preferences file can be repaired in Settings", async
   const nodes = [...view.content.walk()];
   const model = nodes.find(node => node.id === "settings-whisper-model");
   const save = nodes.find(node => node.textContent === "Save Whisper settings");
-  assert.equal(nodes.find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Invalid preferences");
+  assert.equal(whisperNodes(view).find(node => node.attributes.role === "alert" && !node.hidden).textContent, "Invalid preferences");
   assert.equal(model.disabled, false);
   model.value = "/models/fixed.bin";
   model.oninput();
   await save.onclick();
   assert.equal(model.value, "/models/fixed.bin");
   assert.equal(save.disabled, true);
+});
+
+test("the desktop starts dark and restores valid themes before native settings load", async () => {
+  const html = readFileSync(new URL("../../desktop/index.html", import.meta.url), "utf8");
+  assert.match(html, /<html\b[^>]*\bdata-theme="dark"/);
+  for (const [stored, expected] of [[null, "dark"], ["unknown", "dark"], ["dark", "dark"],
+    ["light", "light"], ["system", "system"]]) {
+    const storage = {getItem: key => key === "careerassist.theme" ? stored : null};
+    const root = {dataset: {}};
+    const loading = openSettings(storage, root, async () => null);
+    assert.equal(root.dataset.theme, expected);
+    assert.equal((await loading).theme, expected);
+  }
 });
 
 test("appearance and AI defaults reopen without the Claude session key", async () => {
@@ -279,10 +630,10 @@ test("appearance and AI defaults reopen without the Claude session key", async (
   };
   const root = {dataset: {}};
   const settings = await openSettings(storage, root, invoke);
-  assert.equal(root.dataset.theme, "system");
-  assert.equal(settings.aiPreferences.provider, "ollama");
-  settings.setTheme("dark");
   assert.equal(root.dataset.theme, "dark");
+  assert.equal(settings.aiPreferences.provider, "ollama");
+  settings.setTheme("light");
+  assert.equal(root.dataset.theme, "light");
   const models = {claude: "demo-claude", claudeCode: "", ollama: "demo:3b", codex: ""};
   await settings.setAiPreferences({provider: "claude", models, apiKey: ""});
   await settings.setAiPreferences({provider: "claude", models, apiKey: "synthetic-test-key"});
@@ -290,7 +641,7 @@ test("appearance and AI defaults reopen without the Claude session key", async (
 
   const restartedRoot = {dataset: {}};
   const restarted = await openSettings(storage, restartedRoot, invoke);
-  assert.equal(restartedRoot.dataset.theme, "dark");
+  assert.equal(restartedRoot.dataset.theme, "light");
   assert.deepEqual(restarted.aiPreferences, {provider: "claude", models, apiKey: ""});
   assert.deepEqual(writes, [{provider: "claude", models}]);
   assert.equal(values.has("careerassist.aiPreferences"), false);

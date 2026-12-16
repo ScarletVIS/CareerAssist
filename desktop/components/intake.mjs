@@ -3,10 +3,10 @@ import {providerNames} from "./ai-draft.mjs";
 import {parseVacancies} from "./vacancy-parser.mjs";
 import {editRequirements, editVacancyTerms} from "./fit.mjs";
 import {text} from "../i18n.mjs";
+import {directoryIcon} from "./directory-icon.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {renderVacancySearches} from "./vacancy-searches.mjs";
 import {catalogExamples, companyBoardExamples} from "./vacancy-providers.mjs";
-import {setSelectOptions} from "./paged-select.mjs";
 
 const providers = {
   paste: ["Текст или CSV", "Text or CSV"],
@@ -19,9 +19,6 @@ const providers = {
   greenhouse: ["Greenhouse", "Greenhouse"],
   lever: ["Lever", "Lever"],
   ashby: ["Ashby", "Ashby"],
-  wwr: ["We Work Remotely", "We Work Remotely"],
-  himalayas: ["Himalayas", "Himalayas"],
-  custom: ["Свой источник", "Custom source"],
 };
 
 const postingPaths = {
@@ -97,9 +94,11 @@ function revertSuggestions(current, before, suggested) {
 }
 
 function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, options, autoAnalyze, refineTitle,
-  dismissScheduled, selectOnlyWithDescriptions = false}, notify) {
+  dismissScheduled, selectOnlyWithDescriptions = false, compact = false}, notify) {
   const summary = node("h2", tr("Предпросмотр", "Preview") + " · " + rows.length);
-  panel.replaceChildren(summary);
+  const heading = compact ? node("div", null, "feed-preview-heading") : summary;
+  if (compact) heading.append(summary);
+  panel.replaceChildren(heading);
   if (!rows.length) {
     panel.append(node("p", dismissScheduled ? tr("Новых вакансий для просмотра нет.", "No new vacancies to review.")
         : tr("Вакансий по этому запросу нет.", "No vacancies matched this request.")));
@@ -133,11 +132,12 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     let selectWhenFilled = selectOnlyWithDescriptions && !description.value.trim();
     if (selectWhenFilled) checked.checked = false;
     const terms = node("div", null, "workspace-fields");
-    const caption = linkedIn ? node("small") : null;
+    const caption = linkedIn || compact ? node("small") : null;
     if (caption) {
-      card.append(caption, linkedInViewer({invoke, lang, input: () => linkedInPostingUrl(url.value)}));
+      card.append(caption);
       company.oninput = terms.oninput = updateCaption;
     }
+    if (linkedIn) card.append(linkedInViewer({invoke, lang, input: () => linkedInPostingUrl(url.value)}));
     const requirements = node("div", null, "intake-requirements");
     detail.append(terms, requirements);
     const baseline = {...item.metadata};
@@ -160,8 +160,17 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     editTerms(baseline, {});
     baseTerms = readTerms();
 
-    const skills = field(card, tr("Обязательные навыки через запятую", "Required skills, comma-separated"));
+    const skills = field(compact ? detail : card, tr("Обязательные навыки через запятую", "Required skills, comma-separated"));
     skills.value = item.skills.join(", ");
+    if (compact) {
+      const skillSummary = node("small", null, "feed-skills");
+      skills.oninput = () => {
+        skillSummary.textContent = skills.value;
+        skillSummary.hidden = !skills.value.trim();
+      };
+      skills.oninput();
+      card.append(skillSummary);
+    }
     const analysis = field(card, text(lang, "vacancyAnalysis"), "textarea");
     analysis.rows = 5;
     analysis.maxLength = 4000;
@@ -220,6 +229,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
           }
           if (!company.value.trim()) company.value = posting.company;
           skills.value = mergeSkills(readSkills(skills.value), posting.skills).join(", ");
+          skills.oninput?.();
           const conditions = readRequirements();
           if (posting.publishedAt) item.publishedAt = posting.publishedAt;
           editTerms(suggestedTerms(readTerms(), posting.metadata ?? {}), conditions);
@@ -285,6 +295,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       title.oninput();
       const mergedSkills = mergeSkills(previousSkills, result.skills ?? []);
       skills.value = mergedSkills.join(", ");
+      skills.oninput?.();
       const suggestions = result.conditions ?? {};
       editTerms(suggestedTerms(known, result.metadata ?? {}), {
         months: conditions.months ?? suggestions.months,
@@ -299,6 +310,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
         if (company.value === appliedCompany) company.value = previousCompany;
         title.oninput();
         skills.value = readSkills(skills.value).filter(skill => !addedSkills.has(skill)).join(", ");
+        skills.oninput?.();
         const currentTerms = readTerms();
         const terms = revertSuggestions(currentTerms, known, appliedTerms);
         const payKeys = ["salaryMin", "salary", "currency", "period", "salaryNet", "salaryBasisUnknown"];
@@ -328,6 +340,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     if (!name) return;
     for (const entry of entries.filter(e => e.checked.checked && !e.done)) {
       entry.skills.value = mergeSkills(readSkills(entry.skills.value), [name]).join(", ");
+      entry.skills.oninput?.();
     }
     common.value = "";
   });
@@ -344,13 +357,19 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
   const hint = node("small", tr("Отметьте вакансии LinkedIn без описания. Между запросами проходит не меньше минуты.",
     "Select LinkedIn jobs with missing descriptions. Requests are at least a minute apart."));
   reviewActions.append(hint);
+  if (compact && options) reviewActions.append(node("small", analysisHint(options, tr)));
   const analyze = button(reviewActions, tr("Анализировать выбранные", "Analyze selected"), () => runAnalysis());
-  const stop = button(reviewActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
+  const stop = button(compact ? heading : reviewActions, tr("Остановить после текущей", "Stop after this vacancy"), () => {
     stopRequested = true;
     stop.disabled = true;
   });
   stop.hidden = true;
-  panel.append(controls, reviewActions, progress, cards);
+  if (compact) {
+    const extra = node("details", null, "feed-batch");
+    extra.append(node("summary", tr("Действия с выбранными", "Selection tools")), controls, reviewActions);
+    heading.append(extra);
+    panel.append(progress, cards);
+  } else panel.append(controls, reviewActions, progress, cards);
   const canAnalyze = entry => !entry.done && !entry.analysis.value && (!entry.linkedIn || entry.description.value.trim());
   function needsDescription(entry) {
     return entry.loadDescription && !entry.done && !entry.description.value.trim() && entry.url.value.trim() === entry.originalUrl;
@@ -359,6 +378,11 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     loadSelected.hidden = hint.hidden = !batch || running || !entries.some(needsDescription);
     loadSelected.disabled = !entries.some(entry => entry.checked.checked && needsDescription(entry));
     analyze.hidden = !options || running || !entries.some(canAnalyze);
+    if (compact) {
+      const count = entries.filter(entry => entry.checked.checked && !entry.done).length;
+      selectedCount.textContent = " · " + count;
+      save.disabled = !count;
+    }
   }
   function setRunning(value, canStop = false) {
     running = value;
@@ -487,6 +511,11 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
     } catch (cause) { if (isCurrent()) notify(errorText(cause,lang)); }
     finally { saving = false; setBusy(false); panel.inert = false; updateReviewControls(); }
   }, "primary");
+  const selectedCount = node("span");
+  if (compact) {
+    save.append(selectedCount);
+    for (const entry of entries) entry.checked.onchange = updateReviewControls;
+  }
   if (dismissScheduled) {
     button(decisions, tr("Пропустить выбранные", "Dismiss selected"), async () => {
       if (saving || running || !isCurrent()) return;
@@ -545,6 +574,15 @@ export async function renderLinkedInInbox({content, toolbar, lang, invoke, back,
   }
 }
 
+function analysisHint(options, tr) {
+  return !options ? tr("Подключите провайдера в настройках, чтобы извлекать условия из объявления.",
+    "Connect a provider in Settings to extract requirements from the posting.")
+    : options.provider === "ollama" ? tr("Текст объявления обрабатывает локальная модель Ollama.",
+      "The local Ollama model processes the posting text.")
+      : tr(`Текст объявления отправляется в ${providerNames[options.provider]}.`,
+        `The posting text is sent to ${providerNames[options.provider]}.`);
+}
+
 const savedKey = "careerassist.publicFeeds";
 function readFeeds() {
   try {
@@ -553,21 +591,184 @@ function readFeeds() {
   } catch { return []; }
 }
 
+const feedUrls = {
+  wwr: "https://weworkremotely.com/remote-jobs.rss",
+  himalayas: "https://himalayas.app/jobs/rss",
+};
+
+function feedAddresses(input, tr) {
+  const invalid = tr("Укажите от 1 до 10 публичных HTTPS-ссылок.", "Enter 1 to 10 public HTTPS URLs.");
+  const urls = new Set();
+  for (const line of input.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let url;
+    try { url = new URL(line.trim()); } catch { throw new Error(invalid); }
+    if (url.protocol !== "https:" || url.username || url.password) throw new Error(invalid);
+    urls.add(url.href);
+  }
+  if (!urls.size || urls.size > 10) throw new Error(invalid);
+  return [...urls];
+}
+
+function customFeedFields(form, tr, lang, notify, reset) {
+  const input = field(form, tr("Ссылки на ленты или страницы вакансий", "Feed or vacancy page URLs"), "textarea");
+  input.rows = 3;
+  input.required = true;
+  input.placeholder = "https://example.org/jobs.xml";
+  input.oninput = reset;
+  input.parentElement.append(node("small", tr("До 10 публичных HTTPS-ссылок на RSS, Atom или JobPosting, по одной на строку.",
+    "Up to 10 public HTTPS URLs for RSS, Atom or JobPosting, one per line."), "directory-note"));
+  const pair = node("div", null, "directory-pair feed-remember");
+  const name = field(pair, tr("Название ленты", "Feed name"));
+  name.placeholder = tr("Моя лента", "My feed");
+  const saved = node("section", null, "feed-saved");
+  function showSaved(feeds) {
+    saved.hidden = !feeds.length;
+    saved.replaceChildren(node("h3", tr("Мои ленты", "My feeds")));
+    for (const feed of feeds) {
+      const row = node("div");
+      const pick = button(row, feed.name, () => {
+        input.value = feed.url;
+        name.value = feed.name;
+        reset();
+        input.focus();
+      }, "directory-minor");
+      pick.title = feed.url;
+      const remove = button(row, tr("Удалить", "Remove"), () => {
+        save(readFeeds().filter(item => item.url !== feed.url), tr("Лента удалена из списка.", "Feed removed from list."));
+      }, "directory-minor");
+      remove.setAttribute("aria-label", tr("Удалить ленту ", "Remove feed ") + feed.name);
+      saved.append(row);
+    }
+  }
+  function save(feeds, message) {
+    try {
+      localStorage.setItem(savedKey, JSON.stringify(feeds));
+      showSaved(feeds);
+      notify(message);
+    } catch (cause) { notify(errorText(cause, lang), true); }
+  }
+  button(pair, tr("Запомнить ленту", "Save feed"), () => {
+    try {
+      const addresses = feedAddresses(input.value, tr);
+      if (addresses.length !== 1 || !name.value.trim()) {
+        throw new Error(tr("Чтобы запомнить ленту, укажите одну ссылку и название.", "Enter a single URL and a name to save a feed."));
+      }
+      const url = addresses[0];
+      save([{name: name.value.trim(), url}, ...readFeeds().filter(feed => feed.url !== url)],
+        tr("Лента сохранена.", "Feed saved."));
+    } catch (cause) { notify(errorText(cause, lang), true); }
+  });
+  form.append(pair, saved);
+  showSaved(readFeeds());
+  return input;
+}
+
+async function loadFeeds(addresses, filter, limit, {invoke, isCurrent, lang, tr}) {
+  const rows = [], failures = [], seen = new Set();
+  for (const [index, input] of addresses.entries()) {
+    if (!isCurrent() || rows.length >= limit) break;
+    try {
+      const batch = await invoke("board_vacancies", {provider: "custom", input, filter, limit});
+      for (const row of batch) {
+        if (row.url && seen.has(row.url)) continue;
+        if (row.url) seen.add(row.url);
+        rows.push(row);
+        if (rows.length === limit) break;
+      }
+    } catch (cause) { failures.push("#" + (index + 1) + " · " + errorText(cause, lang)); }
+  }
+  const message = failures.length ? tr("Ошибки источников", "Source errors") + " · " + failures.join(" · ") : "";
+  if (message && !rows.length) throw new Error(message);
+  return {rows, message};
+}
+
+export function createFeedPanel({provider, lang, invoke, isCurrent, refresh, aiPreferences, setBusy}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const form = node("form", null, "workspace-form directory-form feed-form");
+  const preview = node("section", null, "card workspace-form intake-review feed-preview");
+  preview.hidden = true;
+  const status = node("p", null, "directory-note");
+  status.setAttribute("role", "status");
+  function notify(message, error = false) {
+    status.textContent = message;
+    status.className = error ? "workspace-error" : "directory-note";
+    status.hidden = !message;
+  }
+  let generation = 0, busy = false;
+  function lock(value) {
+    if (busy === value) return;
+    busy = form.inert = value;
+    setBusy?.(value);
+  }
+  function reset() {
+    ++generation;
+    preview.replaceChildren();
+    preview.hidden = true;
+    notify("");
+  }
+  const input = provider === "custom" ? customFeedFields(form, tr, lang, notify, reset) : null;
+  if (!input) {
+    const address = node("div", tr("Адрес ленты", "Feed URL"), "feed-address");
+    address.append(node("small", feedUrls[provider], "directory-note"));
+    form.append(address);
+  }
+  const filter = field(form, tr("Слова в названии (необязательно)", "Words in the title (optional)"));
+  filter.placeholder = tr("Например, Backend", "For example, Backend");
+  const limit = field(form, tr("Максимум вакансий", "Maximum vacancies"));
+  Object.assign(limit, {type: "number", min: 1, max: 100, value: 20, required: true});
+  limit.oninput = filter.oninput = reset;
+  const options = vacancyAnalysisOptions(aiPreferences);
+  const enabled = node("input");
+  enabled.type = "checkbox";
+  enabled.checked = false;
+  enabled.disabled = !options;
+  const toggle = node("label", null, "directory-toggle");
+  toggle.append(enabled, node("span", tr("Разобрать вакансии с ИИ", "Analyze vacancies with AI")));
+  const hint = node("small", analysisHint(options, tr), "feed-analysis-hint");
+  enabled.onchange = () => { hint.hidden = Boolean(options) && !enabled.checked; };
+  enabled.onchange();
+  const submit = node("button", tr("Показать вакансии", "Show vacancies"), "primary");
+  submit.type = "submit";
+  submit.prepend(directoryIcon("box"));
+  form.append(toggle, hint, submit, status);
+  notify("");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (busy || !isCurrent()) return;
+    reset();
+    const serial = generation;
+    const current = () => isCurrent() && serial === generation;
+    try {
+      const addresses = input ? feedAddresses(input.value, tr) : [feedUrls[provider]];
+      lock(true);
+      notify(tr("Загружаем вакансии…", "Loading vacancies…"));
+      const {rows, message} = await loadFeeds(addresses, filter.value.trim(), Number(limit.value),
+        {invoke, isCurrent: current, lang, tr});
+      if (!current()) return;
+      notify(message, Boolean(message));
+      const rendered = review(rows, preview, {tr, lang, invoke, isCurrent: current, refresh, setBusy: lock,
+        options, autoAnalyze: enabled.checked, compact: true}, notify);
+      preview.hidden = false;
+      preview.scrollIntoView?.({block: "nearest"});
+      await rendered;
+    } catch (cause) {
+      if (current()) notify(errorText(cause, lang), true);
+    } finally { lock(false); }
+  };
+  return {form, preview};
+}
+
 export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view,
   backLabel, initialProvider, enableAnalysisByDefault = true}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
   const manual = view === "manual";
-  const feedsOnly = view === "feeds";
-  const heading = feedsOnly ? tr("Импорт из лент", "Import from feeds")
-    : tr("Добавление вакансий", "Add vacancies");
-  toolbar.replaceChildren(node("h1",heading));
-  button(toolbar, backLabel ?? (feedsOnly ? tr("К поиску по расписанию", "Back to scheduled search")
-    : tr("К вакансиям","Back to vacancies")), back, "section-back");
+  toolbar.replaceChildren(node("h1", tr("Добавление вакансий", "Add vacancies")));
+  button(toolbar, backLabel ?? tr("К вакансиям","Back to vacancies"), back, "section-back");
   const form = node("form",null,"card workspace-form intake-form");
   const source = node("div", null, "intake-source");
   const provider = field(source,tr("Источник","Source"),"select");
-  const available = feedsOnly ? ["wwr", "himalayas", "custom"]
-    : manual ? ["paste", ...Object.keys(postingPaths)] : Object.keys(providers);
+  const available = Object.keys(providers);
   for (const id of available) provider.add(new Option(tr(...providers[id]),id));
   if (available.includes(initialProvider)) provider.value = initialProvider;
   const config = node("section",null,"intake-config");
@@ -580,14 +781,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   enabled.checked = Boolean(options) && enableAnalysisByDefault;
   enabled.disabled = !options;
   ai.append(enabled, node("span", tr("Анализировать вакансии с ИИ", "Analyze vacancies with AI")));
-  const aiHint = !options ? tr("Подключите провайдера в настройках, чтобы извлекать условия из объявления.",
-    "Connect a provider in Settings to extract requirements from the posting.")
-    : options.provider === "ollama" ? tr("Текст объявления обрабатывает локальная модель Ollama.",
-      "The local Ollama model processes the posting text.")
-      : tr(`Текст объявления отправляется в ${providerNames[options.provider]}.`,
-        `The posting text is sent to ${providerNames[options.provider]}.`);
   const sourceOptions = node("div", null, "intake-analysis-options");
-  sourceOptions.append(ai, node("small", aiHint));
+  sourceOptions.append(ai, node("small", analysisHint(options, tr)));
   source.append(sourceOptions);
   const editor = node("div", null, "intake-input");
   const actions = node("div", null, "actions import-decisions");
@@ -699,57 +894,10 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       greenhouse: [companyBoardExamples.greenhouse,tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
       lever: [companyBoardExamples.lever,tr("Страница компании или вакансии Lever","Lever board or posting URL")],
       ashby: [companyBoardExamples.ashby,tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
-      wwr: ["https://weworkremotely.com/remote-jobs.rss",tr("Лента We Work Remotely","We Work Remotely feed")],
-      himalayas: ["https://himalayas.app/jobs/rss",tr("Лента Himalayas","Himalayas feed")],
-      custom: ["https://example.org/jobs.xml",tr("Публичная HTTPS-ссылка на RSS, Atom или страницу JobPosting","Public HTTPS URL of an RSS feed, Atom feed or JobPosting page")],
     };
-    const input = field(config,hints[id][1],id === "custom" ? "textarea" : "input");
+    const input = field(config,hints[id][1]);
     const catalog = Boolean(catalogExamples[id]);
     input.placeholder = hints[id][0]; input.required = !catalog;
-    const presetFeed = id === "wwr" || id === "himalayas";
-    if (presetFeed) {
-      input.value = hints[id][0];
-      input.readOnly = true;
-      const source = node("a",providers[id][0]);
-      source.href = new URL(input.value).origin;
-      source.target = "_blank"; source.rel = "noopener noreferrer";
-      config.append(source);
-    }
-    if (id === "custom") {
-      input.rows = 3;
-      config.append(node("small",tr("Для общего предпросмотра вставьте до 10 ссылок, по одной на строку. Запомнить можно одну ссылку за раз.",
-        "Paste up to 10 links, one per line, for a combined preview. Save one source link at a time.")));
-      const name = field(config,tr("Название для сохранения источника","Name for saved source"));
-      const label = tr("Мои источники","My sources");
-      const saved = field(config,label,"select");
-      let feeds = readFeeds();
-      function options(value = "") {
-        setSelectOptions(saved, [["", tr("Выберите источник","Choose a source")],
-          ...feeds.map(feed => [feed.url, feed.name])], {lang, value, label});
-      }
-      options();
-      saved.onchange = () => { if (saved.value) { input.value = saved.value; name.value = feeds.find(f=>f.url===saved.value).name; } resetPreview(); };
-      const actions = node("div",null,"actions");
-      config.append(actions);
-      button(actions,tr("Запомнить источник","Save source"),() => {
-        try {
-          if (/[\r\n]/.test(input.value.trim())) throw new Error(tr("Для сохранения выберите одну ссылку.","Choose one URL to save."));
-          const url = new URL(input.value.trim());
-          if (!name.value.trim() || url.protocol!=="https:" || url.username || url.password) throw new Error(tr("Введите название и публичный HTTPS-адрес.","Enter a name and a public HTTPS URL."));
-          const next = [...feeds.filter(f=>f.url!==url.href),{name:name.value.trim(),url:url.href}];
-          localStorage.setItem(savedKey,JSON.stringify(next)); feeds=next; options(url.href);
-          notify(tr("Источник сохранён.","Source saved."));
-        } catch (err) { notify(errorText(err,lang)); }
-      });
-      button(actions,tr("Убрать из моих источников","Remove saved source"),() => {
-        if (!saved.value) return;
-        try {
-          const next = feeds.filter(f=>f.url!==saved.value);
-          localStorage.setItem(savedKey,JSON.stringify(next)); feeds=next; options();
-          notify(tr("Источник удалён из списка.","Source removed from list."));
-        } catch (err) { notify(errorText(err,lang)); }
-      });
-    }
     if (id === "telegram") {
       config.append(node("small",tr("Канал возвращает последние доступные текстовые посты. Выберите среди них вакансии.",
         "A channel returns its latest public text posts. Select the ones that are vacancies.")));
@@ -765,8 +913,8 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     const readSearch = () => ({input: input.value, limit: Number(limit.value)});
     if (id === "linkedin") {
       config.append(node("small", tr(
-        "«Загрузить вакансии» использует публичный поиск. Чтобы смотреть вакансии с аккаунтом, подключите LinkedIn в разделе «Настройки → Площадки».",
-        "Load vacancies uses public search. To browse with your account, connect LinkedIn in Settings → Job sites.")),
+        "«Загрузить вакансии» использует публичный поиск. Чтобы смотреть вакансии с аккаунтом, подключите LinkedIn в разделе «Настройки → Подключения → Площадки».",
+        "Load vacancies uses public search. To browse with your account, connect LinkedIn in Settings → Connections → Job sites.")),
         linkedInViewer({invoke, lang, search: true, input: () => input.value.trim()}));
       offerLinkedInPaste(input);
       action.textContent=tr("Загрузить вакансии","Load vacancies");
@@ -793,33 +941,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       return;
     }
     const filter = field(config,tr("Слова в названии (необязательно)","Words in the title (optional)"));
-    const request = (address, remaining) => run("board_vacancies", {
-      provider:presetFeed ? "custom" : id, input:address, filter:filter.value, limit:remaining
-    });
-    load = async () => {
-      if (id !== "custom") return request(input.value, Number(limit.value));
-      const addresses = [...new Set(input.value.trim().split(/\r?\n/).map(s=>s.trim()).filter(Boolean))];
-      if (!addresses.length || addresses.length > 10) throw new Error(tr("Введите от 1 до 10 адресов.","Enter 1 to 10 source URLs."));
-      const rows = [], failures = [], seen = new Set();
-      for (const [index,address] of addresses.entries()) {
-        if (!isCurrent() || rows.length >= Number(limit.value)) break;
-        try {
-          const batch = await request(address, Number(limit.value));
-          for (const row of batch) {
-            if (row.url && seen.has(row.url)) continue;
-            if (row.url) seen.add(row.url);
-            rows.push(row);
-            if (rows.length === Number(limit.value)) break;
-          }
-        } catch (err) { failures.push("#" + (index+1) + " · " + errorText(err,lang)); }
-      }
-      if (failures.length) {
-        const message = tr("Ошибки источников","Source errors") + " · " + failures.join(" · ");
-        if (!rows.length) throw new Error(message);
-        return {rows,message};
-      }
-      return rows;
-    };
+    load = () => run("board_vacancies", {provider: id, input: input.value, filter: filter.value, limit: Number(limit.value)});
   }
   provider.onchange = () => { action.disabled = false; configure(); };
   config.oninput = () => { resetPreview(); action.disabled = false; };

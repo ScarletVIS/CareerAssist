@@ -22,6 +22,37 @@ fn open() -> Connection {
 }
 
 #[test]
+fn queued_urls_follow_the_scan_order_and_recheck_imports_and_revision_before_analysis() {
+    let mut conn = open();
+    let channel = "engineering_jobs";
+    save(&conn, channel, 30, "", true).unwrap();
+    let check = begin(&conn, channel, 1, false).unwrap().unwrap();
+    let first = listing(channel, 10, "Build Rust tools.");
+    let second = listing(channel, 11, "Build Android apps.");
+    complete(&mut conn, &check, 2, Ok(&[second.clone(), first.clone()])).unwrap();
+    let urls = pending_urls(&conn, &check, Some(2)).unwrap();
+    assert_eq!(urls, [first.url.clone(), second.url.clone()]);
+    assert_eq!(
+        pending_urls(&conn, &check, None).unwrap(),
+        [second.url.clone(), first.url.clone()]
+    );
+    assert!(pending_urls(&conn, &check, Some(0)).unwrap().is_empty());
+    intake::save(&mut conn, &first).unwrap();
+    assert!(pending_draft(&conn, &check, &urls[0]).unwrap().is_none());
+    assert_eq!(
+        pending_urls(&conn, &check, Some(1)).unwrap(),
+        [second.url.as_str()]
+    );
+    assert_eq!(
+        pending_draft(&conn, &check, &urls[1]).unwrap(),
+        Some(second)
+    );
+    save(&conn, channel, 60, "", true).unwrap();
+    assert!(pending_urls(&conn, &check, None).is_err());
+    assert!(pending_draft(&conn, &check, &urls[1]).is_err());
+}
+
+#[test]
 fn scheduled_channel_retry_leaves_a_post_pending_and_yields_to_untried_posts() {
     let mut conn = open();
     save(&conn, "@engineering_jobs", 5, "", true).unwrap();
@@ -287,7 +318,7 @@ fn automatic_post_outcomes_persist_and_only_unfinished_posts_retry() {
         finish_post(&mut conn, &check, &posting, None).unwrap(),
         PostResult::Existing
     ));
-    record_check(&conn, &check, 27, Some("Model unavailable")).unwrap();
+    record_analysis_error(&conn, &check, "Model unavailable").unwrap();
     drop(conn);
 
     let mut conn = store::open(&path).unwrap();
@@ -435,4 +466,26 @@ fn an_unrelated_review_link_cannot_claim_a_pending_post_as_a_republication() {
     );
     assert_eq!(find_duplicate(&db, &other).unwrap(), None);
     assert!(is_pending(&db, &check, &other.url).unwrap());
+}
+
+#[test]
+fn telegram_filter_validation_counts_displayed_separators_and_rejects_other_controls() {
+    let db = open();
+    let longest = format!("Go\x1f{}", "я".repeat(195));
+    save(&db, "example_jobs", 60, &longest, true).unwrap();
+    let mut backup = snapshot(&db).unwrap();
+    validate(&backup, true).unwrap();
+    for invalid in [
+        &format!("{longest}я")[..],
+        "Go\x1f\x1fRust",
+        "Go\x1f ",
+        "\x1fGo",
+        "Go\x1fRu\x1est",
+        "Go\x1fRust\n",
+        "Go\tRust",
+    ] {
+        assert!(save(&db, "example_jobs", 60, invalid, true).is_err());
+        backup.channels[0].filter = invalid.into();
+        assert!(validate(&backup, true).is_err());
+    }
 }

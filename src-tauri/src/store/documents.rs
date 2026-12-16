@@ -87,37 +87,6 @@ fn sources_for(tx: &Transaction<'_>, case_ids: &[i64]) -> Result<Vec<Source>> {
     Ok(sources)
 }
 
-/// Manual browser handoff saves the exact pair the applicant reviewed.
-pub(super) fn record_prepared(
-    tx: &Transaction<'_>,
-    vacancy_id: i64,
-    resume: &str,
-    letter: &str,
-    cases: &[i64],
-    letter_cases: &[i64],
-) -> Result<()> {
-    mark_applied(tx, vacancy_id)?;
-    let now = tx.query_row("SELECT unixepoch()", [], |row| row.get(0))?;
-    for (kind, body, ids) in [
-        (Kind::Resume, resume, cases),
-        (Kind::Letter, letter, letter_cases),
-    ] {
-        insert(
-            tx,
-            &Document {
-                id: 0,
-                vacancy_id: Some(vacancy_id),
-                kind,
-                body: body.to_owned(),
-                sources: sources_for(tx, ids)?,
-                sent_at: Some(now),
-            },
-            None,
-        )?;
-    }
-    Ok(())
-}
-
 /// Capture exactly the résumé body delivered and advance only a planned application.
 pub(super) fn record_sent_resume(
     tx: &Transaction<'_>,

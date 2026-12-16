@@ -48,7 +48,7 @@ pub(crate) async fn get(input: &str) -> Result<Vec<u8>, String> {
     checked_bytes(request(input).await?).await
 }
 
-pub(super) async fn request(input: &str) -> Result<reqwest::Response, String> {
+pub(crate) async fn request(input: &str) -> Result<reqwest::Response, String> {
     let url = public_url(input)?;
     let client = public_client(&url).await?.build().map_err(|_| CONNECT)?;
     client.get(url).send().await.map_err(|_| CONNECT.into())
@@ -75,7 +75,7 @@ pub(crate) async fn public_client(url: &Url) -> Result<reqwest::ClientBuilder, S
         .timeout(Duration::from_secs(35)))
 }
 
-pub(super) async fn checked_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn checked_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!(

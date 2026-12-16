@@ -1,3 +1,4 @@
+import {displayTelegramFilter, saveTelegramFilter} from "./telegram-filter.mjs";
 import {providerNames} from "./ai-draft.mjs";
 import {localizeError} from "../i18n.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
@@ -90,7 +91,7 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
     address.value = channel ? `https://t.me/${channel.channel}` : "";
     address.readOnly = Boolean(channel);
     interval.value = channel?.intervalMinutes ?? 60;
-    filter.value = channel?.filter ?? "";
+    filter.value = displayTelegramFilter(channel?.filter);
     enabled.checked = channel?.enabled ?? true;
     save.textContent = channel ? tr("Сохранить", "Save") : tr("Добавить канал", "Add channel");
     cancel.hidden = !channel;
@@ -230,7 +231,7 @@ export async function renderTelegramChannels({content, toolbar, lang, invoke, is
     return mutate(async () => {
       const creating = !editChannel;
       const saved = await invoke("save_telegram_channel", {input: address.value, intervalMinutes: Number(interval.value),
-        filter: filter.value, enabled: enabled.checked});
+        filter: saveTelegramFilter(filter.value, editChannel?.filter), enabled: enabled.checked});
       if (isCurrent()) edit();
       if (creating) {
         settings.setTelegramAnalysis(saved.id, true);

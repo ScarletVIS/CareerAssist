@@ -160,10 +160,10 @@ test("Home compares current application statuses and links to collection and sou
   assert.deepEqual(totals.children.map(row => row.children[1].textContent), [new Intl.NumberFormat("ru").format(50000), "2", "3"]);
   assert.deepEqual(ui.all(node => node.tag === "progress").map(bar => [bar.value, bar.max]),
     [[1, 8], [3, 8], [1, 8], [1, 8], [2, 8]]);
-  for (const label of ["Вакансии", "Кейсы", "К откликам", "Поиск по расписанию", "Новые вакансии"]) {
+  for (const label of ["Вакансии", "Кейсы", "К откликам", "Поиск по расписанию"]) {
     ui.find(node => node.tag === "button" && node.textContent === label).onclick();
   }
-  assert.deepEqual(opened, ["vacancies", "experience", "applications", "scheduled-search", "vacancy-inbox"]);
+  assert.deepEqual(opened, ["vacancies", "experience", "applications", "scheduled-search"]);
 });
 
 test("a source error does not hide weekly statistics and can be retried", async t => {

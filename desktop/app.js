@@ -2,17 +2,16 @@ import {text, localizePage, localizeError} from "./i18n.mjs";
 import {renderIntake, renderLinkedInInbox} from "./components/intake.mjs";
 import {renderScheduledSources, scheduledQueryLabel} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
+import {catalogExchange, startCatalogExchange} from "./components/catalog-exchange.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
 import {createDocumentWorkspace} from "./components/document-workspace.mjs";
 import {createInterviewGeneration, renderInterview} from "./components/interview.mjs";
 import {providerError} from "./components/ai-draft.mjs";
-import {renderPreparedApplications} from "./components/prepared-applications.mjs";
 import {gmailSync, renderGmail} from "./components/gmail.mjs";
 import {renderApplicationSummary} from "./components/application-summary.mjs";
 import {renderAutoApply} from "./components/auto-apply.mjs";
 import {renderExperienceGaps} from "./components/experience-gaps.mjs";
-import {renderVacancyInbox} from "./components/vacancy-inbox.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
 import {appliedBadge, createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
@@ -28,6 +27,9 @@ import {createSkillPicker} from "./components/skill-picker.mjs";
 import {renderExperience} from "./components/experience.mjs";
 import {editCaseDetails} from "./components/case-details.mjs";
 import {openSettings, renderSettings} from "./components/settings.mjs";
+import {bindSidebarAccount} from "./components/sidebar-account.mjs";
+import {renderSourceDirectory} from "./components/source-directory.mjs";
+import {searchProfile, telegramSearchOffer} from "./components/telegram-directory.mjs";
 import {renderOnboarding} from "./components/onboarding.mjs";
 import {createOnboardingProgress} from "./components/onboarding-progress.mjs";
 const byId = id => document.getElementById(id);
@@ -39,10 +41,14 @@ async function invoke(command, args) {
   }
 }
 let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
-const settings = await openSettings(localStorage, document.documentElement, invoke);
+const [settings] = await Promise.all([
+  openSettings(localStorage, document.documentElement, invoke),
+  catalogExchange(invoke).restore(),
+]);
 const onboarding = createOnboardingProgress(localStorage);
 const documentWorkspace = createDocumentWorkspace(localStorage);
 const t = key => text(lang, key);
+const sidebarAccount = bindSidebarAccount({byId, invoke, t});
 const pages = {home: "home", jobs: "vacancies", "scheduled-search": "scheduled-search", experience: "experience",
   "experience-chat": "experience-chat",
   profile: "profile", applications: "applications", settings: "settings", onboarding: "onboarding"};
@@ -61,10 +67,8 @@ let reloadVacancyCollection;
 let closeVacancyAddMenu;
 let closeScheduledSources;
 let refreshAutoApplyView;
-let refreshPrepared;
 let refreshGmail;
 let refreshHh;
-let refreshInbox;
 let refreshHome;
 let documentsView;
 let experienceChat;
@@ -195,7 +199,7 @@ document.addEventListener("visibilitychange", () => {
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
 function navigate(next, id = null, {versionId = null, exampleKey = null, restoreVacancyFocus = true,
-  initialVacancyId = null, hhThread = null, addLinkedIn = false} = {}) {
+  initialVacancyId = null, hhThread = null, directoryMode, initialProvider, addedSourceKey} = {}) {
   if (callRecordingPending) {
     notice(t("finishScreeningRecording"));
     return;
@@ -210,7 +214,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       byId("discard-interview").onclick = () => {
         interviewDraftPending = false;
         leaveInterview.close();
-        navigate(next, id, {versionId, exampleKey, initialVacancyId, hhThread, addLinkedIn});
+        navigate(next, id, {versionId, exampleKey, initialVacancyId, hhThread, directoryMode, initialProvider, addedSourceKey});
       };
       leaveInterview.showModal();
     }
@@ -224,7 +228,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     ? `linkedin-${activeId}` : undefined;
   if (inVacancy && !wasInVacancy) {
     vacancyOriginThread = page === "applications" ? hhThread : null;
-    vacancyOrigin = ["applications", "prepared", "vacancy-inbox", "onboarding", "catalog"].includes(page) ? page : "vacancies";
+    vacancyOrigin = ["applications", "onboarding", "catalog"].includes(page) ? page : "vacancies";
   }
   page = next;
   activeId = id;
@@ -235,10 +239,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   closeScheduledSources?.();
   closeScheduledSources = undefined;
   refreshAutoApplyView = undefined;
-  refreshPrepared = undefined;
   refreshGmail = undefined;
   refreshHh = undefined;
-  refreshInbox = undefined;
+  catalogExchange(invoke).changed = undefined;
   refreshHome = undefined;
   documentsView?.abort();
   documentsView = undefined;
@@ -266,13 +269,13 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   byId("toolbar").replaceChildren();
   let owner = page;
   if (inVacancy) owner = vacancyOrigin;
-  if (["catalog", "intake", "vacancy-inbox", "experience-gaps"].includes(page)) owner = "vacancies";
+  if (["intake", "experience-gaps"].includes(owner)) owner = "vacancies";
+  if (owner === "catalog") owner = "settings";
   const onboardingIntake = page === "intake" && id === "onboarding";
   if (page === "onboarding-sample" || onboardingIntake) owner = "onboarding";
-  if (["auto-apply", "prepared", "gmail"].includes(owner)) owner = "applications";
-  if (page === "saved-feeds" || page === "linkedin-inbox") owner = "scheduled-search";
+  if (["auto-apply", "gmail"].includes(owner)) owner = "applications";
+  if (page === "linkedin-inbox" || page === "source-directory") owner = "scheduled-search";
   if (page === "documents" && id == null) owner = "profile";
-  if (owner === "vacancy-inbox" || owner === "catalog") owner = "vacancies";
   for (const [tab, target] of Object.entries(pages)) {
     const active = target === owner;
     if (active) byId(tab).setAttribute("aria-current", "page");
@@ -290,27 +293,31 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     const choices = page === "applications" || page === "experience-gaps" ? await invoke("vacancy_choices") : null;
     if (isCurrent()) return render({...context, library: choices ? {...library, vacancies: choices} : library});
   };
-  const originBack = () => navigate(vacancyOrigin, vacancyOrigin === "prepared" ? id : null,
+  const originBack = () => navigate(vacancyOrigin, null,
     {hhThread: vacancyOriginThread});
   const backToApplications = () => navigate("applications");
   const openApplication = vacancyId => {
     applicationView.id = vacancyId;
     backToApplications();
   };
-  const backLabelFor = origin => origin === "prepared" ? (lang === "en" ? "← Back to shortlist" : "← К подборке") : t({
-    vacancy: "backToVacancy", applications: "backToApplications", "vacancy-inbox": "backToVacancyInbox",
-    onboarding: "backToOnboarding", catalog: "catalog",
+  const backLabelFor = origin => t({
+    vacancy: "backToVacancy", applications: "backToApplications",
+    onboarding: "backToOnboarding", catalog: "backToJobAssist",
   }[origin] ?? "backToJobs");
   if (inVacancy) {
     context.back = originBack;
     context.backLabel = backLabelFor(vacancyOrigin);
   }
-  renderSectionNavigation(next, inVacancy ? id : null);
+  const sectionNavigation = renderSectionNavigation(next, inVacancy ? id : null);
   const showError = error => { if (isCurrent()) message("error", String(error)); };
   const notifyCollection = collectionNotifier();
+  const openDirectory = mode => navigate("source-directory", null, {directoryMode: mode});
+  const searchOffer = (profile, canLeave = () => true) => telegramSearchOffer({...context,
+    openProfile: () => navigate("profile"), openDirectory: mode => { if (canLeave()) openDirectory(mode); }}, profile);
   const openCv = () => openCvImport({
     lang, invoke, notice, aiPreferences: () => settings.aiPreferences,
     async afterImport(result) {
+      if (result.profileUpdated) void sidebarAccount.refresh();
       notifyCollection({title: ["Импорт резюме завершён", "Résumé import complete"], detail: importDetails(result),
         open: () => openTaskPage(result.profileUpdated && !result.added ? "profile" : "experience")});
       try {
@@ -324,11 +331,13 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     if (!experienceChat.startWith("")) notice(t("waitExperienceChat"));
   };
   if (page === "onboarding") {
-    withLibrary(view => {
+    withLibrary(async view => {
+      const profile = await invoke("get_profile").catch(() => null);
+      if (!isCurrent()) return;
       const [vacancy] = view.library.vacancies;
       const reportVacancy = view.library.vacancies.find(item => item.skills.length);
       const hasCase = view.library.cases.length > 0;
-      const heading = renderOnboarding({...view, hasCase, hasVacancy: Boolean(vacancy),
+      const heading = renderOnboarding({...view, searchOffer: profile && searchOffer(profile), hasCase, hasVacancy: Boolean(vacancy),
         reportViewed: hasCase && Boolean(reportVacancy) && onboarding.reportViewed,
         onDemo: () => navigate("onboarding-sample"),
         onAddCase: () => edit("cases"),
@@ -359,13 +368,6 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       title.tabIndex = -1;
       title.focus({preventScroll: true});
     }
-  } else if (page === "vacancy-inbox") {
-    renderVacancyInbox({...context, back: null,
-      openVacancy: vacancyId => navigate("vacancy", vacancyId),
-      prepareApplication: vacancyId => navigate("prepared", vacancyId),
-      onChanged: refresh,
-      openScheduled: () => navigate("scheduled-search"),
-    }).then(reload => { if (isCurrent()) refreshInbox = reload; }).catch(showError);
   } else if (page === "experience-gaps") {
     withLibrary(async view => {
       const favoriteIds = await invoke("vacancy_inbox_favorite_ids");
@@ -381,15 +383,6 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
         },
       });
     }).catch(showError);
-  } else if (page === "prepared") {
-    renderPreparedApplications({...context, initialId: id,
-      openVacancy: vacancyId => navigate("vacancy", vacancyId),
-      openResumes: () => navigate("documents"), openSources: () => navigate("scheduled-search"),
-      async afterApplied(vacancyId) {
-        applicationView.id = vacancyId;
-        await Promise.all([refresh().catch(showError), refreshReminders()]);
-      },
-    }).then(reload => { if (isCurrent()) refreshPrepared = reload; }).catch(showError);
   } else if (page === "gmail") {
     renderGmail({...context, sync: syncGmail, openTracker: backToApplications,
       openSettings: () => navigate("settings", "gmail")})
@@ -413,9 +406,24 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
         openSection: target => navigate(target)})).catch(showError);
     };
     refreshHome();
+  } else if (page === "source-directory") {
+    renderSourceDirectory({...context, settings, mode: directoryMode, initialProvider, refresh: refreshImportedVacancies,
+      onSourceSaved(source) {
+        navigate("scheduled-search", null, {addedSourceKey: `${source.provider}-${source.id}`});
+        notice(lang === "en" ? "Source added." : "Источник добавлен.");
+        void syncScheduledSources();
+      },
+      back: () => navigate("scheduled-search"),
+      openProfile: () => navigate("profile"), openSettings: () => navigate("settings", "ai"),
+      onAdded(count) {
+        navigate("scheduled-search");
+        notice(lang === "en" ? `Telegram channels added · ${count}` : `Подключено Telegram-каналов · ${count}`);
+        void syncScheduledSources();
+      },
+    });
   } else if (page === "scheduled-search") {
     closeScheduledSources = renderScheduledSources({...context, settings, returnFocusKey,
-      addLinkedIn, onImported: refreshScheduledVacancies,
+      addedSourceKey, sectionNavigation, onImported: refreshScheduledVacancies,
       onAnalysisChanged: syncScheduledSources,
       onScanComplete({source, found, imported, linkedinReady, error}) {
         const title = error ? ["Ошибка проверки источника", "Source check reported an error"]
@@ -430,14 +438,12 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
         notifyCollection({title, detail, open: () => !error && linkedinReady
           ? openTaskPage("linkedin-inbox", source.id) : openTaskPage("scheduled-search")});
       },
-      openSettings: () => navigate("settings"), openFeeds: () => navigate("saved-feeds"),
+      openSettings: () => navigate("settings", "ai"),
       openLinkedInInbox: id => navigate("linkedin-inbox", id)});
   } else if (page === "linkedin-inbox") {
     renderLinkedInInbox({...context, refresh, back: () => navigate("scheduled-search")}, id);
-  } else if (page === "saved-feeds") {
-    renderIntake({...context, refresh: refreshImportedVacancies, view: "feeds", back: () => navigate("scheduled-search")});
   } else if (page === "catalog") {
-    renderCatalog({...context, async afterBatchImport() {
+    renderCatalog({...context, back: () => navigate("settings", "jobassist"), async afterBatchImport() {
       await refreshImportedVacancies();
       refreshHome?.(true);
       if (page === "vacancies") await reloadVacancyCollection?.();
@@ -455,7 +461,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   } else if (page === "experience-chat") {
     experienceChat ??= createExperienceChat({
       invoke, getAiPreferences: () => settings.aiPreferences, afterSave: refresh,
-      openExperience: tab => navigate("experience", tab), openSettings: () => navigate("settings"),
+      openExperience: tab => navigate("experience", tab), openSettings: () => navigate("settings", "ai"),
       onReply({id, failed, hasDraft, error}) {
         notifyCollection({title: failed ? ["Не удалось получить ответ в чате с ИИ", "AI chat could not get a reply"]
           : hasDraft ? ["В чате об опыте готов черновик", "Draft ready in experience chat"]
@@ -475,10 +481,13 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       if (id != null && isCurrent() && !chat.openChat(id)) notice(t("waitExperienceChat"));
     }).catch(showError);
   } else if (page === "settings") renderSettings({...context, settings, onLanguageChange: changeLanguage,
+    onAnalysisChanged: () => void invoke("invalidate_search_analysis").catch(showError),
+    focusAi: id === "ai", onCheckUpdates: updates.open, onBackup: backups.open,
+    focusJobAssist: id === "jobassist", openJobAssist: () => navigate("catalog"),
     focusGmail: id === "gmail", syncGmail, openGmail: () => navigate("gmail"),
     focusHh: id === "hh", registerHhRefresh, openTracker: backToApplications,
     focusLinkedIn: id === "linkedin", openLinkedInIntake: () => navigate("intake", "linkedin"),
-    openLinkedInSearch: () => navigate("scheduled-search", null, {addLinkedIn: true}),
+    openLinkedInSearch: () => navigate("source-directory", null, {initialProvider: "linkedin"}),
     onHhChange(state, error) {
       if (revision !== collectionRevision) return;
       if (error) return reportHhError(error, revision);
@@ -490,8 +499,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       taskNotifications.push({title: succeeded ? ["Whisper установлен", "Whisper installed"]
         : ["Не удалось установить Whisper", "Could not install Whisper"], collection: false,
       open() {
-        if (page === "settings") focusTaskSection("settings-whisper-title");
-        else navigate("settings", "transcription");
+        if (page === "settings") {
+          byId("settings-tab-ai")?.click();
+          focusTaskSection("settings-whisper-title");
+        } else navigate("settings", "transcription");
       }});
     },
   }).then(reload => { if (isCurrent()) refreshGmail = reload; }).catch(showError);
@@ -507,21 +518,11 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     renderInterview({...context, id, exampleKey, interviewGeneration,
       loadExamples: async () => (await loadReport(id, lang)).getElementById("interview-examples"),
       getAiPreferences: () => settings.aiPreferences,
-      openSettings: () => navigate("settings"),
+      openSettings: () => navigate("settings", "ai"),
       openTranscriptionSettings: () => navigate("settings", "transcription"),
       setDraftPending(pending) { if (isCurrent()) interviewDraftPending = pending; },
-      setScreeningWritePending(pending) {
-        if (!isCurrent()) return;
-        screeningWritePending = pending;
-        byId("open-backup").disabled = callRecordingPending || screeningWritePending;
-      },
-      setRecordingPending(pending) {
-        if (!isCurrent()) return;
-        callRecordingPending = pending;
-        byId("open-backup").disabled = callRecordingPending || screeningWritePending;
-        byId("check-updates").disabled = pending;
-        byId("view-update").disabled = pending;
-      },
+      setScreeningWritePending(pending) { if (isCurrent()) screeningWritePending = pending; },
+      setRecordingPending(pending) { if (isCurrent()) callRecordingPending = pending; },
       onScreeningTaskComplete({kind, succeeded, vacancyTitle, company}) {
         const title = kind === "analysis" ? (succeeded ? ["Анализ HR-скрининга готов", "HR screening analysis ready"]
           : ["Не удалось проанализировать HR-скрининг", "Could not analyze the HR screening"])
@@ -544,7 +545,19 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       back: id == null ? () => navigate("profile") : originBack})
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
-    withLibrary(view => renderWorkspace(next, {...view, notice, refresh, applicationView, initialVacancyId,
+    let profileOffer;
+    withLibrary(view => renderWorkspace(next, {...view, notice, applicationView, initialVacancyId,
+      offerSearch(profile, canLeave, focus) {
+        profileOffer?.remove();
+        if (!searchProfile(profile)) return;
+        profileOffer = searchOffer(profile, canLeave);
+        content.prepend(profileOffer);
+        if (focus) profileOffer.querySelector("button").focus();
+      },
+      refresh: async () => {
+        if (next === "profile") void sidebarAccount.refresh();
+        await refresh();
+      },
       onTrackerChange: refreshReminders,
       openVacancy: id => navigate("vacancy", id), openDocuments: (id, versionId) => navigate("documents", id, {versionId}),
       openInterview: id => navigate("interview", id),
@@ -558,7 +571,6 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
           throw error;
         }
       },
-      openHhSettings: () => navigate("settings", "hh"),
       openHhVacancy: (vacancyId, externalId) => navigate("vacancy", vacancyId, {hhThread: externalId}),
       setReply: (id, replied) => invoke("set_application_reply", {id, replied})}))
       .then(canImport => {
@@ -606,18 +618,22 @@ function renderSectionNavigation(view, vacancyId) {
       ["report", t("vacancyReport")], ["documents", t("documents")],
       ["chat", t("vacancyChat")], ["interview", t("interview")],
     ];
-  } else if (["vacancies", "vacancy-inbox", "experience-gaps", "catalog"].includes(view)) {
+  } else if (["vacancies", "experience-gaps"].includes(view)) {
     label = t("vacancies");
     sections = [
       ["vacancies", lang === "en" ? "Collection" : "Коллекция"],
-      ["vacancy-inbox", t("newVacancyInbox")], ["experience-gaps", t("experienceGaps")],
-      ["catalog", t("catalog")],
+      ["experience-gaps", t("experienceGaps")],
     ];
-  } else if (["applications", "auto-apply", "prepared", "gmail"].includes(view)) {
+  } else if (["scheduled-search", "source-directory"].includes(view)) {
+    label = t("scheduledSearch");
+    sections = [
+      ["scheduled-search", lang === "en" ? "Sources" : "Источники"],
+      ["source-directory", lang === "en" ? "Channel directory" : "Каталог каналов"],
+    ];
+  } else if (["applications", "auto-apply", "gmail"].includes(view)) {
     label = t("applications");
     sections = [
       ["applications", lang === "en" ? "Tracker" : "Трекер"],
-      ["prepared", lang === "en" ? "Ready to apply" : "Готовые отклики"],
       ["auto-apply", lang === "en" ? "Automatic applications" : "Автоотклики"],
       ["gmail", "Gmail"],
     ];
@@ -633,11 +649,12 @@ function renderSectionNavigation(view, vacancyId) {
   }
   container.append(navigation);
   if (restoreFocus) navigation.querySelector("[aria-current]").focus();
+  return navigation;
 }
 
 function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
   const menu = createVacancyAddMenu({lang, add: () => edit("vacancies"), paste: () => navigate("intake"),
-    importFile: () => importCollection("vacancy"), openCatalog: () => navigate("catalog")});
+    importFile: () => importCollection("vacancy")});
   closeVacancyAddMenu = menu.close;
   toolbar.append(node("h1", t("vacancies")), menu.element);
   const collection = createVacancyCollection({lang, layout: settings.vacancyLayout, filters: vacancyFilters,
@@ -651,8 +668,6 @@ async function refreshScheduledVacancies() {
   await refresh();
   refreshHome?.(true);
   if (page === "vacancies") await reloadVacancyCollection?.();
-  if (page === "prepared") await refreshPrepared?.();
-  if (page === "vacancy-inbox") await refreshInbox?.();
 }
 async function refreshImportedVacancies() {
   vacancyCollectionView.start = 0;
@@ -668,7 +683,7 @@ async function syncScheduledSources() {
     try {
       const {imported, linkedinReady} = await invoke("sync_scheduled_sources", {options, language, linkedinOnly, telegramAnalysisChannels});
       if (imported) notifyCollection({title: ["Автопоиск добавил вакансии", "Scheduled search added vacancies"],
-        detail: [`Добавлено — ${imported}`, `Added — ${imported}`], open: () => navigate("vacancy-inbox")});
+        detail: [`Добавлено — ${imported}`, `Added — ${imported}`], open: () => navigate("vacancies")});
       for (const {id, name, count} of linkedinReady) {
         notifyCollection({title: ["Новые вакансии LinkedIn на проверку", "New LinkedIn vacancies ready for review"],
           detail: [`${name} · Новых — ${count}`, `${name} · New — ${count}`], open: () => navigate("linkedin-inbox", id)});
@@ -708,11 +723,6 @@ async function showVacancy(context, id) {
     button(t("edit"), () => edit("vacancies", item)),
     removal.trigger
   );
-  if (!item.applied) {
-    const prepare = button(lang === "en" ? "Prepare application" : "Подготовить отклик", () => navigate("prepared", id));
-    prepare.id = "prepare-current";
-    actions.prepend(prepare);
-  }
   const tracker = button(t(item.tracked ? "openApplication" : "addApplication"),
     () => navigate("applications", null, {initialVacancyId: id}), "primary");
   tracker.id = "track-current";
@@ -867,26 +877,28 @@ for (const [tab, target] of Object.entries(pages)) {
   };
 }
 const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, language: () => lang,
-  onAvailable({version, open}) {
-    taskNotifications.push({title: ["Доступно обновление CareerAssist", "CareerAssist update available"], detail: version, collection: false,
+  onNoticeChange(release) {
+    taskNotifications.setUpdate(release && {version: release.version,
       open() {
         if (callRecordingPending) { notice(t("finishScreeningRecording")); return; }
         if (screeningWritePending) { notice(t("waitScreeningWrite")); return; }
-        if (!open()) notice(lang === "en" ? "This release is no longer offered." : "Эта версия больше не предлагается к установке.");
+        release.open();
       }});
   },
 });
 localizePage(lang);
+void sidebarAccount.refresh({reset: true});
 void invoke("set_tray_language", {language: lang}).catch(console.error);
 function changeLanguage(value) {
   lang = value;
   localStorage.setItem("careerassist.language", lang);
   localizePage(lang);
+  sidebarAccount.render();
   taskNotifications.refreshLanguage();
   void invoke("set_tray_language", {language: lang}).catch(console.error);
   updates.render();
   showReminders();
-  navigate(page, activeId, {versionId: activeVersion});
+  navigate(page, page === "settings" ? null : activeId, {versionId: activeVersion});
   byId("settings-language")?.focus();
 }
 const initialLibrary = refresh();
@@ -905,6 +917,23 @@ updates.checkInBackground();
 setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
 syncScheduledSources();
 setInterval(syncScheduledSources, 30_000);
+const prepareCatalogRestore = startCatalogExchange({
+  invoke,
+  async onImported() {
+    await refresh();
+    refreshHome?.(true);
+    if (page === "vacancies") await reloadVacancyCollection?.();
+  },
+  onComplete({added, published}, error) {
+    taskNotifications.push({
+      title: error ? ["Ошибка обмена с jobAssist", "jobAssist exchange error"]
+        : ["Обмен с jobAssist завершён", "jobAssist exchange complete"],
+      detail: error ? [providerError(error, "ru"), providerError(error, "en")]
+        : [`Добавлено — ${added} · Опубликовано — ${published}`, `Added — ${added} · Published — ${published}`],
+      open: () => openTaskPage("catalog"),
+    });
+  },
+});
 
 function refreshOpenTracker() {
   if (page === "applications" && !document.querySelector(".application-editor:not([hidden]), [data-reply-action]:disabled")) {
@@ -994,7 +1023,6 @@ async function refreshVacancyApplication() {
   const identity = byId("toolbar").querySelector(".vacancy-identity");
   if (item.applied && identity && !identity.querySelector(".vacancy-applied")) {
     identity.append(appliedBadge(lang));
-    byId("prepare-current")?.remove();
   }
 }
 
@@ -1024,14 +1052,18 @@ function startApplicationScheduler(channel, command) {
 startApplicationScheduler("external", "external_apply_tick");
 startApplicationScheduler("telegram", "telegram_apply_tick");
 
-bindBackupDialog({
+const backups = bindBackupDialog({
   byId, invoke, notice, t,
-  beforeRestore: documentWorkspace.settleWrites,
+  async beforeRestore() {
+    await documentWorkspace.settleWrites();
+    await prepareCatalogRestore();
+  },
   afterExport() {
     taskNotifications.push({title: [text("ru", "backupSaved"), text("en", "backupSaved")], collection: false});
   },
   async afterRestore() {
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
+    void sidebarAccount.refresh({reset: true});
     library = {vacancyCount: 0, vacancies: [], cases: [], skills: []};
     experienceCaseView.id = experienceCaseView.reveal = applicationView.id = null;
     gapSelection.ids = null;
@@ -1045,6 +1077,7 @@ bindBackupDialog({
     vacancyCollectionView.start = 0;
     updateCounts();
     navigate("vacancies", null, {restoreVacancyFocus: false});
+    await catalogExchange(invoke).restore();
     try {
       await refresh();
       navigate("vacancies");

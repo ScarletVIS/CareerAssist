@@ -1,17 +1,19 @@
 const deferredKey = "careerassist.deferredUpdate";
 
-export function bindUpdateDialog({byId, invoke, storage, t, language, onAvailable}) {
+export function bindUpdateDialog({byId, invoke, storage, t, language, onNoticeChange}) {
   const dialog = byId("update-dialog");
   const close = byId("close-update");
-  const announcedVersions = new Set();
+  let pinnedVersion = null;
   let phase = "idle", installed = "", update = null, error = "", deferred = "";
   try { deferred = storage.getItem(deferredKey) || ""; } catch { /* Storage may be unavailable. */ }
 
   function render() {
     const available = update ? t("availableVersion") + " " + update.version : "";
-    const showNotice = !!update && update.version !== deferred && !dialog.open;
-    byId("update-notification").hidden = !showNotice;
-    byId("update-announcement").textContent = showNotice ? available : "";
+    const version = update && update.version !== deferred ? update.version : null;
+    if (version !== pinnedVersion) {
+      pinnedVersion = version;
+      onNoticeChange?.(version ? {version, open: () => showAvailable(version)} : null);
+    }
     byId("update-current").textContent = installed ? t("currentVersion") + " " + installed : "";
 
     const status = {
@@ -49,25 +51,19 @@ export function bindUpdateDialog({byId, invoke, storage, t, language, onAvailabl
       phase = "checkFailed";
     }
     render();
-    const version = update?.version;
-    if (version && version !== deferred && !announcedVersions.has(version)) {
-      announcedVersions.add(version);
-      onAvailable?.({version, open: () => version !== deferred && showAvailable(version)});
-    }
   }
 
   function showAvailable(version) {
-    if (!update || version !== update.version || dialog.open) return false;
+    if (!update || version !== pinnedVersion || dialog.open) return false;
     dialog.showModal();
     render();
     return true;
   }
 
-  byId("check-updates").onclick = () => {
+  function open() {
     if (!dialog.open) dialog.showModal();
     return check();
-  };
-  byId("view-update").onclick = () => showAvailable(update?.version);
+  }
   byId("retry-update").onclick = check;
   byId("defer-update").onclick = () => {
     if (phase !== "available") return;
@@ -102,5 +98,5 @@ export function bindUpdateDialog({byId, invoke, storage, t, language, onAvailabl
     if (phase === "confirm") phase = "available";
     render();
   });
-  return {render, checkInBackground: () => { if (!dialog.open) return check(); }};
+  return {open, render, checkInBackground: () => { if (!dialog.open) return check(); }};
 }

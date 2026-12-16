@@ -1,21 +1,5 @@
 use super::*;
-
-#[test]
-fn code_verification_only_accepts_the_access_token_of_an_authenticated_user() {
-    assert_eq!(
-        access_token(
-            br#"{"result":"authenticated","accessToken":"access","refreshToken":"refresh"}"#
-        )
-        .unwrap(),
-        "access"
-    );
-    for result in ["registration_required", "deletion_scheduled", "unknown"] {
-        let body = json!({"result":result,"accessToken":"unused","registrationToken":"unused"});
-        assert!(access_token(&serde_json::to_vec(&body).unwrap()).is_err());
-    }
-    assert!(access_token(br#"{"result":"authenticated","refreshToken":"refresh"}"#).is_err());
-    assert!(access_token(b"<html>login</html>").is_err());
-}
+use serde_json::json;
 
 #[test]
 fn site_produces_one_origin_and_bearer_goes_only_in_headers() {

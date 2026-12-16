@@ -15,7 +15,6 @@ pub(crate) mod intake;
 pub(crate) mod interview;
 pub(crate) mod interview_audio;
 pub(crate) mod linkedin_searches;
-pub(crate) mod prepared_apply;
 pub(crate) mod profile_context;
 pub(crate) mod publications;
 mod report;
@@ -41,7 +40,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 33;
+const SCHEMA_VERSION: i64 = 34;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -107,6 +106,10 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 33 {
         tx.execute_batch(include_str!("schema-v33.sql"))?;
+    }
+    if version < 34 {
+        tx.execute_batch(include_str!("schema-v34.sql"))?;
+        telegram_channels::spread_first_checks(&tx, 0)?;
     }
     tx.commit()?;
     Ok(())
@@ -207,7 +210,17 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v34_columns(conn: &Connection) {
+    conn.execute_batch(
+        "ALTER TABLE telegram_channel DROP COLUMN next_at;
+         ALTER TABLE telegram_channel DROP COLUMN retry_fetch;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v33_tables(conn: &Connection) {
+    drop_v34_columns(conn);
     conn.execute_batch(
         "DROP TRIGGER clear_linkedin_on_restore;
          DROP TABLE linkedin_connection;

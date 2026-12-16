@@ -70,6 +70,50 @@ fn failed_edit_rolls_back_record_and_links() {
 }
 
 #[test]
+fn v34_preserves_checked_deadlines_and_staggers_only_unchecked_telegram_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v33.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    drop_v34_columns(&db);
+    db.execute_batch(
+        "PRAGMA user_version=33;
+         INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled,last_checked)
+         VALUES('checked_jobs',60,'',1,100),('paused_jobs',60,'',0,NULL);
+         WITH RECURSIVE jobs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM jobs WHERE n<10)
+         INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled)
+         SELECT 'new_jobs_' || n,60,'',1 FROM jobs;
+         CREATE TRIGGER fail_backfill BEFORE UPDATE ON telegram_channel
+         BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        33
+    );
+    assert!(db.prepare("SELECT next_at FROM telegram_channel").is_err());
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    db.execute_batch("DROP TRIGGER fail_backfill").unwrap();
+    drop(db);
+    let mut first_deadline = None;
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        let rows = scheduled_sources::list(&db).unwrap();
+        assert_eq!(rows[0].next_run, Some(3700));
+        assert_eq!(rows[1].next_run, None);
+        let first = *first_deadline.get_or_insert_with(|| rows[2].next_run.unwrap());
+        for (index, row) in rows[2..].iter().enumerate() {
+            assert_eq!(row.next_run, Some(first + index as i64 * 360));
+        }
+    }
+}
+
+#[test]
 fn v33_preserves_hh_history_and_report_and_reopens_the_linkedin_session() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v32.sqlite");

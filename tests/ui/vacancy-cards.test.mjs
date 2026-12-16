@@ -32,13 +32,13 @@ class Element extends EventTarget {
   contains(node) { return this === node || this.descendants().includes(node); }
 }
 
-test("the add button opens and dismisses all four existing vacancy actions", t => {
+test("the add menu offers manual, pasted and file imports without jobAssist settings", t => {
   globalThis.document = Object.assign(new EventTarget(), {createElement: tag => new Element(tag)});
   t.after(() => { delete globalThis.document; });
   const actions = [];
   const {element, close} = createVacancyAddMenu({lang:"en",
     add: () => actions.push("manual"), paste: () => actions.push("paste"),
-    importFile: () => actions.push("file"), openCatalog: () => actions.push("catalog")});
+    importFile: () => actions.push("file")});
   const [trigger, options] = element.children;
   assert.equal(trigger.textContent, "Add vacancy");
   assert.equal(options.hidden, true);
@@ -61,7 +61,7 @@ test("the add button opens and dismisses all four existing vacancy actions", t =
     option.onclick();
     assert.equal(options.hidden, true);
   }
-  assert.deepEqual(actions, ["manual", "paste", "file", "catalog"]);
+  assert.deepEqual(actions, ["manual", "paste", "file"]);
 
   trigger.onclick();
   close();

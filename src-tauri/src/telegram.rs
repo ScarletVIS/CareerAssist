@@ -1,4 +1,7 @@
-use crate::boards::{Listing, get};
+use crate::{
+    boards::{Listing, network},
+    search_limits::Queues,
+};
 use dom_query::Document;
 use std::collections::BTreeMap;
 
@@ -126,22 +129,53 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn telegram_vacancies(input: String) -> Result<Vec<Listing>, String> {
+pub(crate) async fn telegram_vacancies(
+    queues: tauri::State<'_, Queues>,
+    input: String,
+) -> Result<Vec<Listing>, String> {
     let target = Target::parse(&input)?;
-    fetch(&target).await
+    if let Some(deadline) = queues.telegram_deadline() {
+        let minutes = ((deadline - crate::linkedin_searches::now()).max(1) as u64).div_ceil(60);
+        return Err(format!(
+            "Telegram ограничил запросы. Повторите через {minutes} мин. / Telegram rate limit. Retry in {minutes} min."
+        ));
+    }
+    let _permit = queues
+        .fetch(crate::store::scheduled_sources::Provider::Telegram, true)
+        .await;
+    fetch(&queues, &target).await
 }
 
-pub(crate) async fn channel_vacancies(channel: &str) -> Result<Vec<Listing>, String> {
+pub(crate) async fn channel_vacancies(
+    queues: &Queues,
+    channel: &str,
+) -> Result<Vec<Listing>, String> {
     let channel = channel_name(channel)?;
-    fetch(&Target {
-        channel,
-        post: None,
-    })
+    fetch(
+        queues,
+        &Target {
+            channel,
+            post: None,
+        },
+    )
     .await
 }
 
-async fn fetch(target: &Target) -> Result<Vec<Listing>, String> {
-    let bytes = get(&target.preview_url()).await?;
+async fn fetch(queues: &Queues, target: &Target) -> Result<Vec<Listing>, String> {
+    let response = network::request(&target.preview_url()).await?;
+    let retry = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok());
+    if let Some(until) = crate::source_requests::cooldown(
+        response.status(),
+        retry,
+        crate::linkedin_searches::now(),
+        crate::source_requests::schedule_jitter(),
+    ) {
+        queues.block_telegram(until);
+    }
+    let bytes = network::checked_bytes(response).await?;
     let html = std::str::from_utf8(&bytes).map_err(
         |_| "Страница Telegram имеет неверную кодировку. / The Telegram page is not valid UTF-8.",
     )?;

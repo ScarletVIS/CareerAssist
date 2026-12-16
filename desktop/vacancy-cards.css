@@ -1,4 +1,4 @@
-:is(.vacancy-collection, .vacancy-inbox) {
+:is(.vacancy-collection, .source-directory, .scheduled-list) {
   --vacancy-tag-fill: #edf1f8;
   --vacancy-tag-ink: #344c66;
   --vacancy-match-fill: #deefe7;
@@ -12,7 +12,7 @@
   --vacancy-code-ink: #633e8f;
 }
 
-:root[data-theme=dark] :is(.vacancy-collection, .vacancy-inbox) {
+:root[data-theme=dark] :is(.vacancy-collection, .source-directory, .scheduled-list) {
   --vacancy-tag-fill: #30394c;
   --vacancy-tag-ink: #ccd9ef;
   --vacancy-match-fill: #233e35;
@@ -27,7 +27,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root[data-theme=system] :is(.vacancy-collection, .vacancy-inbox) {
+  :root[data-theme=system] :is(.vacancy-collection, .source-directory, .scheduled-list) {
     --vacancy-tag-fill: #30394c;
     --vacancy-tag-ink: #ccd9ef;
     --vacancy-match-fill: #233e35;

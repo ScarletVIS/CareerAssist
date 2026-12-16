@@ -66,12 +66,7 @@ fn quota_persists_until_the_next_local_day_and_sent_snapshot_restores() {
     assert_eq!(apps[0].status, workspace::Status::Applied);
     let card = store::vacancy_cards::list(&mut db, Some(apps[0].vacancy_id)).unwrap();
     assert!(card[0].applied);
-    assert!(
-        store::prepared_apply::candidates(&mut db)
-            .unwrap()
-            .cards
-            .is_empty()
-    );
+    assert!(workspace::tracker_blocks_source(&db, &work.hh_url).unwrap());
     assert_eq!(
         store::documents::list(&db, Some(apps[0].vacancy_id)).unwrap()[0].body,
         "Developer résumé"
@@ -88,6 +83,32 @@ fn quota_persists_until_the_next_local_day_and_sent_snapshot_restores() {
     backup::restore(&mut db, &json).unwrap();
     assert!(!load(&db).unwrap().enabled);
     assert_eq!(store::documents::sent_versions(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn manual_application_on_a_regional_hh_link_blocks_pending_dispatch() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 242);
+    let work = next(&mut db).unwrap().unwrap();
+    let draft = intake::Draft {
+        url: "https://spb.hh.ru/vacancy/242?from=search".into(),
+        ..work.draft.clone()
+    };
+    let vacancy_id = intake::save(&mut db, &draft).unwrap().id;
+    workspace::save_tracked_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id,
+            status: workspace::Status::Applied,
+            next_action: String::new(),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(workspace::tracker_blocks_source(&db, &work.hh_url).unwrap());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
 }
 
 #[test]

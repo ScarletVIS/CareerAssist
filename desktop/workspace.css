@@ -76,26 +76,57 @@
 .profile-row{padding:.85rem;border:1px solid var(--line);border-radius:var(--radius-inset);background:var(--inset)}
 .profile-form .profile-check{display:flex;align-items:center;gap:.45rem;font-weight:400}
 
-.settings-page {
+.settings-page { container-type: inline-size; }
+.settings-tabs button[aria-selected=true] { color: var(--accent); font-weight: 650; }
+.settings-tabs button[aria-selected=true]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 3px;
+  border-radius: 2px 2px 0 0;
+  background: currentColor;
+}
+.settings-panel {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.1rem;
-  align-items: start;
-  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  min-width: 0;
 }
-.settings-section {
-  grid-column: 1 / -1;
+.settings-general, .settings-ai, .settings-performance { max-width: 66rem; }
+.settings-limit-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  gap: .8rem 1rem;
+  align-items: end;
 }
+.settings-maintenance { padding-block: 0; }
+.settings-action {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .75rem 1.5rem;
+  align-items: center;
+  padding-block: 1.2rem;
+}
+.settings-action + .settings-action { border-top: 1px solid var(--line); }
+.settings-action h2 { font-size: var(--section-title); }
+.settings-action p { margin: .35rem 0 0; color: var(--sub); font-size: .9rem; }
+.settings-action button { justify-self: start; }
+.settings-section :is(h2, h3) { scroll-margin-block-start: 1rem; }
 .settings-section{padding:clamp(1rem,2vw,1.4rem);min-width:0}
 .settings-section h2{margin-bottom:1rem;font-size:var(--section-title)}
-.settings-section .workspace-form{gap:.85rem}
+.settings-section .workspace-form{gap:.75rem}
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form>button{justify-self:start}
 .settings-section .workspace-form [role=status]:empty{display:none}
-.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
+.settings-jobassist strong,.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
 .settings-appearance>.workspace-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}
-@container (min-width: 54rem) {
-  .settings-section:not(.settings-appearance) { grid-column: auto; }
+@container (min-width: 46rem) {
+  .settings-connections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-platforms { grid-column: 1 / -1; }
+  .settings-platforms > .workspace-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-ai:has(> .settings-section:nth-child(2):not([hidden])) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .settings-appearance {
     display: grid;
     grid-template-columns: minmax(10rem, 1fr) minmax(0, 2fr);
@@ -103,19 +134,14 @@
     align-items: start;
   }
   .settings-appearance h2 { margin: .2rem 0 0; }
-  .settings-page:not(:has(> .settings-section[hidden])) > .settings-gmail {
-    grid-column: 1 / -1;
-  }
 }
 .settings-section .settings-whisper-install{gap:.5rem .8rem}
 .settings-section .settings-whisper-ready{color:var(--ink);font-weight:600}
 .settings-whisper-progress{width:min(100%,20rem);height:.7rem;accent-color:var(--accent)}
-.settings-whisper-manual{border-top:1px solid var(--line);padding-top:.65rem}
-.settings-whisper-manual>summary{cursor:pointer;font-weight:550}
-.settings-whisper-manual[open]>.workspace-form{margin-top:.75rem}
+.settings-whisper-manual{border-top:1px solid var(--line);padding-top:.75rem}
 .settings-whisper-path{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:.35rem .6rem}
 @container(max-width:34rem){
-  .settings-appearance>.workspace-form,.settings-whisper-path{grid-template-columns:minmax(0,1fr)}
+  .settings-appearance>.workspace-form,.settings-whisper-path,.settings-action{grid-template-columns:minmax(0,1fr)}
   .settings-whisper-path>button{justify-self:start}
 }
 

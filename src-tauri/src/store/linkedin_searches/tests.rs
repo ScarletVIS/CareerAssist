@@ -704,7 +704,6 @@ fn failed_queue_rotation_rolls_back_both_the_pause_and_streak() {
 #[test]
 fn inactive_hidden_or_changed_sources_cannot_accept_in_flight_details() {
     use store::scheduled_sources::{Mode, Provider, set_mode};
-    use store::vacancy_inbox::{Status, set_status};
     let mut conn = store::open(Path::new(":memory:")).unwrap();
     let id = seed_queue(&mut conn, &[post(1)]);
     let mut request = next_detail(&conn, 3).unwrap().unwrap();
@@ -717,10 +716,18 @@ fn inactive_hidden_or_changed_sources_cannot_accept_in_flight_details() {
     }
     assert!(!finish_detail(&mut conn, &request, 7).unwrap());
     let current = next_detail(&conn, 7).unwrap().unwrap();
-    set_status(&mut conn, None, Some(&post(1).url), Status::Hidden).unwrap();
+    conn.execute(
+        "INSERT INTO linkedin_inbox_state(url,status) VALUES(?,'hidden')",
+        [&post(1).url],
+    )
+    .unwrap();
     assert!(next_detail(&conn, 8).unwrap().is_none());
     assert!(!finish_detail(&mut conn, &current, 8).unwrap());
-    set_status(&mut conn, None, Some(&post(1).url), Status::Favorite).unwrap();
+    conn.execute(
+        "UPDATE linkedin_inbox_state SET status='favorite' WHERE url=?",
+        [&post(1).url],
+    )
+    .unwrap();
     assert!(next_detail(&conn, 9).unwrap().is_some());
     remove(&conn, id).unwrap();
     assert!(!finish_detail(&mut conn, &current, 9).unwrap());

@@ -40,12 +40,12 @@ export function bindBackupDialog({byId, invoke, beforeRestore, afterRestore, aft
     }
   }
 
-  byId("open-backup").onclick = () => {
+  function open() {
     if (busy) return;
     showSelection(null);
     error.hidden = true;
     dialog.showModal();
-  };
+  }
   save.onclick = () => perform(async () => {
     if (await invoke("export_backup")) {
       dialog.close();
@@ -75,4 +75,5 @@ export function bindBackupDialog({byId, invoke, beforeRestore, afterRestore, aft
   cancel.onclick = () => { if (!busy) dialog.close(); };
   dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); });
   dialog.addEventListener("close", () => showSelection(null));
+  return {open};
 }

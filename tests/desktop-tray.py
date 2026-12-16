@@ -64,7 +64,9 @@ def run(binary, profile):
         check_menu(menu, ["Открыть", "Закрыть"])
         ui["find"]("Перейти к вакансиям")
         ui["find"]("Настройки", button=True).do_action(0)
-        ui["find"]("English", button=True).do_action(0)
+        # WebKit exposes the collapsed selector with its current language.
+        language = ui["find"]("Язык интерфейса Русский")
+        ui["type_number"](language, "e")
         ui["find"]("Settings")
         open_id, close_id = check_menu(menu, ["Open", "Close"], language_changed=True)
         menu.Event(open_id, "clicked", 0, 0)

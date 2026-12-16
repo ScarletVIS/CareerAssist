@@ -1,3 +1,4 @@
+use crate::catalog::{login::SITE, session};
 use crate::{Db, catalog, store, with_db};
 
 fn mark_existing(
@@ -31,16 +32,18 @@ fn mark_existing(
 
 #[tauri::command]
 pub(crate) async fn catalog_list(
-    db: Db<'_>,
-    site: String,
-    token: String,
+    app: tauri::AppHandle,
+    session_id: String,
     page: u32,
 ) -> Result<catalog::CatalogPage, String> {
-    let mut result = catalog::list(&site, &token, page).await?;
-    with_db(db, |conn| {
+    let mut result = session::read(&app, &session_id, |token| async move {
+        catalog::list(SITE, &token, page).await
+    })
+    .await?;
+    session::with_current(&app, &session_id, |conn| {
         let tx = conn.transaction()?;
         for entry in &mut result.items {
-            mark_existing(&tx, &site, entry)?;
+            mark_existing(&tx, SITE, entry)?;
         }
         tx.commit()?;
         Ok(result)
@@ -49,53 +52,46 @@ pub(crate) async fn catalog_list(
 
 #[tauri::command]
 pub(crate) async fn catalog_detail(
-    db: Db<'_>,
-    site: String,
-    token: String,
+    app: tauri::AppHandle,
+    session_id: String,
     id: i64,
 ) -> Result<catalog::CatalogEntry, String> {
-    let mut entry = catalog::detail(&site, &token, id).await?;
-    with_db(db, |conn| {
+    let mut entry = session::read(&app, &session_id, |token| async move {
+        catalog::detail(SITE, &token, id).await
+    })
+    .await?;
+    session::with_current(&app, &session_id, |conn| {
         let tx = conn.transaction()?;
-        mark_existing(&tx, &site, &mut entry)?;
+        mark_existing(&tx, SITE, &mut entry)?;
         tx.commit()?;
         Ok(entry)
     })
 }
 
 #[tauri::command]
-pub(crate) async fn catalog_logout(site: String, token: String) -> Result<(), String> {
-    catalog::logout(&site, &token).await
-}
-
-#[tauri::command]
-pub(crate) async fn catalog_request_code(site: String, email: String) -> Result<(), String> {
-    catalog::request_code(&site, &email).await
-}
-
-#[tauri::command]
-pub(crate) async fn catalog_verify_code(
-    site: String,
-    email: String,
-    code: String,
-) -> Result<String, String> {
-    catalog::verify_code(&site, &email, &code).await
+pub(crate) async fn catalog_logout(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<bool, String> {
+    let token = session::Store::open(&app)?.remove(&session_id)?;
+    let Some(token) = token else { return Ok(true) };
+    Ok(token.revoke().await.is_ok())
 }
 
 #[tauri::command]
 pub(crate) fn catalog_import(
-    db: Db<'_>,
-    site: String,
+    app: tauri::AppHandle,
+    session_id: String,
     remote_id: i64,
     item: store::Job,
     description: String,
     url: Option<String>,
     published_at: Option<String>,
 ) -> Result<store::catalog::Imported, String> {
-    with_db(db, |conn| {
+    session::with_current(&app, &session_id, |conn| {
         store::catalog::import_dated(
             conn,
-            &site,
+            SITE,
             remote_id,
             item,
             &description,

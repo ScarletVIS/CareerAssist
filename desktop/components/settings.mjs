@@ -1,9 +1,10 @@
 import {bindProvider, createProviderFields, providerError, providerNames} from "./ai-draft.mjs";
 import {renderGmailSettings} from "./gmail.mjs";
-import {element} from "./application-fields.mjs";
+import {button, element, field} from "./application-fields.mjs";
 import {renderBrowserSetup} from "./browser-settings.mjs";
 import {renderLinkedInSettings} from "./linkedin-account.mjs";
 import {renderHhSettings} from "./hh-sync.mjs";
+import {catalogExchange, catalogStatus} from "./catalog-exchange.mjs";
 import {text} from "../i18n.mjs";
 
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
@@ -23,6 +24,10 @@ function publicAiPreferences(data) {
 }
 
 export async function openSettings(storage, root, invoke) {
+  const storedTheme = storage.getItem(themeKey);
+  let theme = Object.hasOwn(themes, storedTheme) ? storedTheme : "dark";
+  root.dataset.theme = theme;
+
   let legacyAi;
   try {
     const stored = JSON.parse(storage.getItem(legacyAiPreferencesKey));
@@ -42,10 +47,7 @@ export async function openSettings(storage, root, invoke) {
   catch { storedChannels = null; }
   const analysisChannels = new Set(Array.isArray(storedChannels)
     ? storedChannels.filter(id => Number.isSafeInteger(id) && id > 0) : []);
-  const storedTheme = storage.getItem(themeKey);
-  let theme = Object.hasOwn(themes, storedTheme) ? storedTheme : "system";
   let vacancyLayout = storage.getItem(vacancyLayoutKey) === "cards" ? "cards" : "list";
-  root.dataset.theme = theme;
 
   return {
     get theme() { return theme; },
@@ -114,7 +116,7 @@ function selectField(id, title, options, value, onChange) {
   return label;
 }
 
-function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}) {
+function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel}) {
   const t = key => text(lang, key);
   const status = document.createElement("p");
   status.setAttribute("role", "status");
@@ -143,20 +145,15 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
   progress.className = "settings-whisper-progress";
   progress.setAttribute("aria-label", t("installingWhisper"));
   progress.hidden = true;
-  const manual = document.createElement("details");
-  manual.className = "settings-whisper-manual";
+  const manual = document.createElement("div");
+  manual.className = "workspace-form settings-whisper-manual";
   manual.hidden = true;
-  const manualTitle = document.createElement("summary");
-  manualTitle.textContent = t("whisperManualSetup");
-  const controls = document.createElement("div");
-  controls.className = "workspace-form";
-  manual.append(manualTitle, controls);
   const command = pathField("executable", "whisperExecutable", "chooseWhisperExecutable");
   const model = pathField("model", "whisperModelPath", "chooseWhisperModel");
   const saveActions = document.createElement("div");
   saveActions.className = "actions";
   saveActions.append(save);
-  controls.append(help, command.field, model.field, saveActions);
+  manual.append(help, command.field, model.field, saveActions);
   const card = section(t("transcriptionSettings"), ready, installActions, progress, status, error, retry, manual);
   const title = card.querySelector("h2");
   title.id = "settings-whisper-title";
@@ -226,7 +223,6 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
   }
 
   function show(next) {
-    if (!saved || loadFailed) manual.open = !next.installSupported || loadFailed;
     saved = next;
     card.hidden = !next.supported;
     installActions.hidden = !next.installSupported || Boolean(next.managedInstalled);
@@ -260,8 +256,7 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
       loadFailed = false;
       retry.hidden = true;
       show(next);
-      manual.open = false;
-      title.focus();
+      if (!panel.hidden) title.focus();
     });
   }
 
@@ -286,7 +281,7 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
     });
     if (!isCurrent()) return;
     retry.hidden = !loadFailed;
-    if (focusTranscription && !card.hidden) {
+    if (focusTranscription && !card.hidden && !panel.hidden) {
       focusTranscription = false;
       title.focus();
       title.scrollIntoView({block: "start"});
@@ -312,14 +307,193 @@ function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onW
   return card;
 }
 
-export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange,
-  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
+function performanceSettings({lang, invoke, isCurrent}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const help = element("p", tr(
+    "Загрузка вакансий и ИИ-разбор идут в отдельных очередях. Лимиты действуют для ручных и автоматических проверок источников. Уже начатые задачи завершатся.",
+    "Downloads and AI analysis run in separate queues. Limits apply to manual and scheduled source checks. Tasks already in progress will finish."));
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const error = element("div", null, "workspace-error");
+  error.setAttribute("role", "alert");
+  const form = element("form", null, "workspace-form");
+  const fields = element("div", null, "settings-limit-fields");
+  const inputs = [
+    ["fetch", tr("Одновременных загрузок", "Concurrent downloads"), 1, 8],
+    ["analysis", tr("Одновременных ИИ-разборов", "Concurrent AI analyses"), 1, 4],
+    ["telegramDelayMs", tr("Пауза между запусками запросов к Telegram, мс", "Minimum time between Telegram request starts, ms"), 100, 60000],
+  ].map(([name, caption, min, max]) => field(fields, `${caption} (${min}–${max})`, "input",
+    {id: "settings-limit-" + name, name, type: "number", min, max, step: 1, required: true}));
+  const save = element("button", tr("Сохранить лимиты", "Save limits"), "primary");
+  save.type = "submit";
+  const retry = button(tr("Загрузить повторно", "Retry loading"), () => request());
+  form.append(fields, save);
+  const card = section(tr("Поиск вакансий", "Job search"), help, form, error, retry, status);
+  let saved;
+  let busy = false;
+
+  function update() {
+    save.disabled = busy || !saved || inputs.every(input => Number(input.value) === saved[input.name]);
+    for (const input of inputs) input.disabled = busy;
+    retry.hidden = busy || Boolean(saved);
+    form.hidden = !saved;
+  }
+
+  async function request(limits) {
+    if (busy || !isCurrent()) return;
+    busy = true;
+    update();
+    error.textContent = "";
+    status.textContent = limits ? tr("Сохраняем…", "Saving…") : tr("Загружаем лимиты…", "Loading limits…");
+    try {
+      const result = limits ? await invoke("set_search_limits", {limits}) : await invoke("search_limits");
+      if (!isCurrent()) return;
+      saved = result;
+      for (const input of inputs) input.value = String(saved[input.name]);
+      status.textContent = limits ? tr("Лимиты сохранены.", "Limits saved.") : "";
+    } catch (cause) {
+      if (!isCurrent()) return;
+      status.textContent = "";
+      error.textContent = providerError(cause, lang);
+    } finally {
+      busy = false;
+      if (isCurrent()) update();
+    }
+  }
+
+  form.oninput = () => {
+    error.textContent = status.textContent = "";
+    update();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (save.disabled) return;
+    return request(Object.fromEntries(inputs.map(input => [input.name, Number(input.value)])));
+  };
+  void request();
+  return card;
+}
+
+function settingsTabs(content, lang, initial, createPerformance) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const bar = element("div", null, "section-navigation settings-tabs");
+  bar.setAttribute("role", "tablist");
+  bar.setAttribute("aria-label", text(lang, "settings"));
+  content.append(bar);
+  const tabs = [
+    ["general", tr("Общие", "General")],
+    ["connections", tr("Подключения", "Connections")],
+    ["ai", tr("ИИ и расшифровка", "AI and transcription")],
+    ["performance", tr("Производительность", "Performance")],
+  ].map(([id, caption], index) => {
+    const tab = button(caption, () => select(index));
+    const panel = element("div", null, "settings-panel settings-" + id);
+    tab.id = "settings-tab-" + id;
+    panel.id = "settings-panel-" + id;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-controls", panel.id);
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tab.id);
+    tab.onkeydown = event => {
+      const next = {Home: 0, End: tabs.length - 1, ArrowRight: (index + 1) % tabs.length,
+        ArrowLeft: (index + tabs.length - 1) % tabs.length}[event.key];
+      if (next == null || event.altKey || event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      select(next);
+      tabs[next].tab.focus();
+    };
+    bar.append(tab);
+    content.append(panel);
+    return {id, tab, panel};
+  });
+  function select(index) {
+    // Keep the forms mounted so changing tabs never resets an edit or restarts a sign-in.
+    tabs.forEach(({tab, panel}, i) => {
+      tab.setAttribute("aria-selected", String(i === index));
+      tab.tabIndex = i === index ? 0 : -1;
+      panel.hidden = i !== index;
+    });
+    const {id, panel} = tabs[index];
+    if (id === "performance" && !panel.children.length) panel.append(createPerformance());
+  }
+  select(tabs.findIndex(({id}) => id === initial));
+  return Object.fromEntries(tabs.map(({id, panel}) => [id, panel]));
+}
+
+function jobAssistSettings({lang, invoke, isCurrent, openJobAssist}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const exchange = catalogExchange(invoke);
+  const account = element("strong");
+  account.setAttribute("role", "status");
+  const help = element("p");
+  help.id = "jobassist-exchange-help";
+  const actions = element("div", null, "actions");
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const error = element("p", null, "workspace-error");
+  error.setAttribute("role", "alert");
+  const connect = button(tr("Подключить jobAssist", "Connect jobAssist"), () => exchange.signInViaWebsite(lang));
+  connect.className = "primary";
+  const cancel = button(tr("Отменить вход", "Cancel sign-in"), exchange.cancelLogin);
+  const toggle = button("", () => exchange.enabled ? exchange.stop() : exchange.enable());
+  toggle.setAttribute("aria-describedby", help.id);
+  const sync = button(tr("Синхронизировать сейчас", "Sync now"), exchange.sync);
+  const catalog = button(tr("Открыть каталог", "Open catalog"), openJobAssist);
+  const disconnect = button(tr("Отключить jobAssist", "Disconnect jobAssist"), exchange.signOut);
+  const retry = button(tr("Проверить подключение", "Retry loading connection"), () => exchange.restore());
+  actions.append(connect, cancel, retry, toggle, sync, catalog, disconnect);
+  const card = section("jobAssist", account, help, actions, status, error);
+  card.className += " settings-jobassist";
+  function refresh() {
+    if (!isCurrent()) return;
+    const {connected, enabled, email} = catalogStatus(invoke);
+    const waiting = Boolean(exchange.loginAttempt);
+    account.textContent = exchange.restoring ? tr("Проверяем подключение…", "Loading connection…")
+      : exchange.restoreError ? tr("Не удалось проверить подключение", "Could not load connection")
+      : exchange.signingOut ? tr("Отключаем jobAssist…", "Disconnecting jobAssist…")
+      : waiting ? tr("Завершите вход в браузере", "Finish signing in in your browser")
+      : connected ? email || tr("Аккаунт подключён", "Connected")
+      : tr("Вход не выполнен", "Signed out");
+    help.textContent = connected ? tr(
+      "При включённом обмене каждые 5 минут CareerAssist загружает вакансии из каталога и публикует на сайте новые вакансии из вашей коллекции. Название, компанию, описание и ссылку увидят все пользователи сайта.",
+      "With exchange enabled, CareerAssist imports jobs every 5 minutes and shares new jobs from your collection. All site users can see the title, company, description and link.")
+      : text(lang, "jobAssistHelp");
+    connect.hidden = connected || waiting || Boolean(exchange.restoreError);
+    retry.hidden = !exchange.restoreError;
+    connect.disabled = exchange.signingOut || exchange.restoring;
+    catalog.disabled = disconnect.disabled = exchange.signingOut;
+    cancel.hidden = !waiting;
+    catalog.hidden = toggle.hidden = disconnect.hidden = !connected;
+    toggle.disabled = exchange.signingOut || (!enabled && exchange.running);
+    toggle.textContent = enabled ? tr("Выключить обмен", "Disable exchange") : tr("Включить обмен", "Enable exchange");
+    sync.hidden = !enabled;
+    sync.disabled = exchange.running;
+    const when = exchange.lastSync && new Date(exchange.lastSync).toLocaleString(lang);
+    status.textContent = !connected ? "" : exchange.running ? tr("Идёт синхронизация…", "Syncing…")
+      : when ? tr(`Последняя синхронизация — ${when}.`, `Last synced ${when}.`)
+      : tr("Синхронизаций пока не было.", "No syncs yet.");
+    const cause = exchange.restoreError || exchange.loginError || exchange.error;
+    error.textContent = cause ? providerError(cause, lang) : "";
+  }
+  exchange.changed = refresh;
+  refresh();
+  return card;
+}
+
+export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, onAnalysisChanged,
+  focusAi, onBackup, onCheckUpdates,
+  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist,
   focusHh, registerHhRefresh, onHhChange, openTracker, focusLinkedIn, openLinkedInSearch, openLinkedInIntake}) {
   const t = key => text(lang, key);
+  const tr = (ru, en) => lang === "en" ? en : ru;
   const heading = document.createElement("h1");
   heading.textContent = t("settings");
   toolbar.append(heading);
   content.className = "settings-page";
+  const initial = focusGmail || focusHh || focusLinkedIn || focusJobAssist ? "connections"
+    : focusAi || focusTranscription ? "ai" : "general";
+  const {general, connections, ai} = settingsTabs(content, lang, initial,
+    () => performanceSettings({lang, invoke, isCurrent}));
 
   const themeOptions = Object.entries(themes).map(([id, name]) => [id, t(name)]);
   const languages = [["ru", "Русский", "ru"], ["en", "English", "en"]];
@@ -329,6 +503,20 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
     selectField("settings-theme", t("theme"), themeOptions, settings.theme, settings.setTheme),
     languageField);
   appearance.className += " settings-appearance";
+  general.append(appearance);
+  const maintenance = element("section", null, "card settings-maintenance");
+  for (const [title, description, caption, action] of [
+    [t("backups"), t("backupHelp"), tr("Управление копиями", "Manage backups"), onBackup],
+    [t("updates"), tr("Узнайте, доступна ли новая версия приложения.", "See if a newer version of CareerAssist is available."),
+      t("checkUpdates"), onCheckUpdates],
+  ]) {
+    const row = element("div", null, "settings-action");
+    const info = element("div");
+    info.append(element("h2", title), element("p", description));
+    row.append(info, button(caption, action));
+    maintenance.append(row);
+  }
+  general.append(maintenance);
 
   const controls = createProviderFields(lang, true);
   const {request, status} = controls;
@@ -346,7 +534,9 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
       keyHelp.hidden = controls.keyField.hidden;
       status.textContent = "";
       try {
-        await settings.setAiPreferences(provider.preferences());
+        const saved = settings.setAiPreferences(provider.preferences());
+        onAnalysisChanged?.();
+        await saved;
       } catch {
         if (current === saveRequest && isCurrent()) status.textContent = t("settingsSaveFailed");
       }
@@ -378,6 +568,9 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const gmailTitle = gmail.querySelector("h2");
   gmailTitle.id = "settings-gmail-title";
   gmailTitle.tabIndex = -1;
+  const jobAssist = jobAssistSettings({lang, invoke, isCurrent, openJobAssist});
+  const jobAssistTitle = jobAssist.querySelector("h2");
+  jobAssistTitle.tabIndex = -1;
   const platforms = section(lang === "en" ? "Job sites" : "Площадки");
   platforms.className += " settings-platforms";
   const sites = platforms.querySelector("div");
@@ -393,19 +586,20 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   linkedIn.append(linkedInTitle);
   const setup = element("div", null, "browser-setup");
   sites.append(setup, hh, linkedIn);
-  content.append(appearance, transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete}),
-    section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status), gmail, platforms);
+  connections.append(jobAssist, gmail, platforms);
+  ai.append(section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
+    transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}));
   renderBrowserSetup({content: setup, lang, invoke, isCurrent});
   void renderHhSettings({content: hh, lang, invoke, isCurrent, registerHhRefresh, onHhChange, openTracker});
   void renderLinkedInSettings({content: linkedIn, lang, invoke, isCurrent, openLinkedInSearch, openLinkedInIntake});
-  if ((focusHh || focusLinkedIn) && isCurrent()) {
-    const target = focusLinkedIn ? linkedInTitle : hhTitle;
+  if ((focusHh || focusLinkedIn || focusJobAssist) && isCurrent()) {
+    const target = focusJobAssist ? jobAssistTitle : focusLinkedIn ? linkedInTitle : hhTitle;
     target.focus();
     target.scrollIntoView({block: "start"});
   }
   const refreshGmail = await renderGmailSettings({content: gmail.querySelector("div"), lang, invoke, isCurrent,
     sync: syncGmail, openReplies: openGmail});
-  if (focusGmail && isCurrent()) {
+  if (focusGmail && isCurrent() && !connections.hidden) {
     gmailTitle.focus();
     gmailTitle.scrollIntoView({block: "start"});
   }

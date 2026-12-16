@@ -136,6 +136,23 @@ pub(crate) struct Application {
     pub next_action: String,
 }
 
+// A manual or catalog import may use a regional host or tracking parameters.
+// Honor a user action on that copy before an automatic sender reserves the URL.
+pub(super) fn tracker_blocks_source(conn: &Connection, url: &str) -> Result<bool> {
+    let Some(key) = crate::catalog_identity::url_key(url) else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vacancy_exchange_key k
+         WHERE k.kind='url' AND k.value=?1 AND (
+          EXISTS(SELECT 1 FROM application WHERE vacancy_id=k.vacancy_id AND status<>'planned')
+          OR EXISTS(SELECT 1 FROM application_event WHERE vacancy_id=k.vacancy_id AND status<>'planned')
+          OR EXISTS(SELECT 1 FROM document_version WHERE vacancy_id=k.vacancy_id AND sent_at IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM vacancy_inbox WHERE vacancy_id=k.vacancy_id AND status='hidden')))",
+        [key], |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn list_applications(conn: &Connection) -> Result<Vec<Application>> {
     let mut stmt = conn.prepare(
         "SELECT vacancy_id,status,next_action FROM application ORDER BY vacancy_id DESC",

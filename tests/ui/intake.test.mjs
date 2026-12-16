@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {renderIntake, renderLinkedInInbox} from "../../desktop/components/intake.mjs";
+import {createFeedPanel, renderIntake, renderLinkedInInbox} from "../../desktop/components/intake.mjs";
 import {renderScheduledSources} from "../../desktop/components/scheduled-sources.mjs";
 import {renderTelegramChannels} from "../../desktop/components/telegram-channels.mjs";
 import {openSettings} from "../../desktop/components/settings.mjs";
@@ -45,7 +45,8 @@ function installDom(t) {
   const previousGlobals = new Map(["document", "Option", "localStorage"].map(key =>
     [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const globals = {
-    document: {createElement: tag => new Element(tag), createTextNode: text => new Element("#text", text)},
+    document: {createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
+      createTextNode: text => new Element("#text", text)},
     Option: class extends Element {
       constructor(text, value) { super("option", text); this.value = value; }
     },
@@ -826,7 +827,7 @@ test("Telegram source analysis preserves the previous choice and updates it only
     {provider: "telegram", id: 7, query: "https://t.me/existing", limit: 20, interval: 30, mode: "active"},
     {provider: "telegram", id: 8, query: "https://t.me/enabled", limit: 20, interval: 30, mode: "active"},
   ];
-  t.after(renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+  const context = {content, toolbar, lang: "en", isCurrent: () => true,
     aiPreferences: {provider: "codex"},
     settings: {
       telegramAnalysisEnabled: id => channels.has(id),
@@ -837,7 +838,8 @@ test("Telegram source analysis preserves the previous choice and updates it only
       if (command === "scheduled_sources") return rows;
       calls.push([command, args]);
       if (command === "save_scheduled_source") {
-        const row = {...args.source, id: args.source.id ?? 9, mode: "active"};
+        assert.equal(args.source.id, 7);
+        const row = {...args.source, mode: "active"};
         rows = [...rows.filter(existing => existing.id !== row.id), row];
         return row;
       }
@@ -846,7 +848,8 @@ test("Telegram source analysis preserves the previous choice and updates it only
         return;
       }
       assert.equal(command, "scan_scheduled_source");
-    }}));
+    }};
+  t.after(renderScheduledSources(context));
   await Promise.resolve();
   const card = id => tree(content).find(el => el.dataset.sourceKey === "telegram-" + id);
   const button = (root, title) => tree(root).find(el => el.tag === "button" && el.textContent === title);
@@ -870,20 +873,10 @@ test("Telegram source analysis preserves the previous choice and updates it only
   await button(card(7), "Run now").onclick();
   assert.equal(calls.at(-1)[1].analyzeTelegram, true);
 
-  button(toolbar, "Add source").onclick();
-  assert.equal(checkbox().parentElement.hidden, true);
-  const source = tree(content).find(el => el.tag === "select");
-  source.value = "telegram";
-  source.onchange();
-  assert.equal(checkbox().parentElement.hidden, false);
-  assert.equal(checkbox().checked, true);
-  tree(content).find(el => el.type === "url").value = "https://t.me/new_jobs";
-  await submit();
-  assert.deepEqual(changed, [[8, 7], [8, 7, 9]]);
-
+  assert.equal(button(toolbar, "Add source"), undefined);
   button(card(7), "Remove source").onclick();
   await button(card(7), "Remove").onclick();
-  assert.deepEqual(changed, [[8, 7], [8, 7, 9], [8, 9]]);
+  assert.deepEqual(changed, [[8, 7], [8]]);
 });
 
 test("LinkedIn schedules persist settings and review queued vacancies before storing them", async t => {
@@ -1113,30 +1106,67 @@ test("the Telegram preview filters original post text before confirmation", asyn
   assert.equal(ui.calls.length, 1);
 });
 
-test("a custom feed is selectable and removable in a newly opened form", async t => {
+const feedLabel = "Feed or vacancy page URLs";
+
+function setupFeed(provider, respond, aiPreferences) {
+  const calls = [], busy = [];
+  let active = true, refreshes = 0;
+  const {form, preview} = createFeedPanel({provider, lang: "en", aiPreferences, isCurrent: () => active,
+    refresh() { refreshes++; }, setBusy(value) { busy.push(value); },
+    async invoke(command, args) { calls.push([command, args]); return respond(command, args); }});
+  const content = new Element("div");
+  content.append(form, preview);
+  const field = (label, root = content) => tree(root).find(el => el.tag === "label" && el.textContent === label).children[0];
+  const click = label => tree(content).find(el => el.tag === "button" && el.textContent === label).onclick();
+  return {calls, busy, form, preview, field, click, content,
+    status: () => tree(form).find(el => el.role === "status").textContent,
+    cards: () => tree(preview).filter(el => el.tag === "article"),
+    submit: () => form.onsubmit({preventDefault() {}}),
+    refreshes: () => refreshes, leave: () => {active = false;}};
+}
+
+test("a custom feed is selectable and removable in a newly opened directory panel", async t => {
   installDom(t);
   const storage = new Map();
   globalThis.localStorage = {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)};
-  const first = setup(() => {throw new Error("Saving a source must stay local.");});
-  first.provider("custom");
+  const first = setupFeed("custom", () => {throw new Error("Saving a feed must stay local.");});
   const url = "https://jobs.example/public.xml";
-  const sourceLabel = "Public HTTPS URL of an RSS feed, Atom feed or JobPosting page";
-  first.field(sourceLabel).value = url;
-  first.field("Name for saved source").value = "Our jobs";
-  await first.click("Save source");
-  const second = setup(() => []);
-  second.provider("custom");
-  const select = second.field("My sources");
-  assert.ok(select.children.some(option => option.value === url && option.textContent === "Our jobs"));
-  select.value = url;
-  select.onchange();
-  assert.equal(second.field(sourceLabel).value, url);
+  first.field(feedLabel).value = url;
+  first.field("Feed name").value = "Our jobs";
+  await first.click("Save feed");
+  assert.deepEqual(first.calls, []);
+  assert.deepEqual(JSON.parse(storage.get("careerassist.publicFeeds")), [{name: "Our jobs", url}]);
+  const second = setupFeed("custom", () => []);
+  await second.click("Our jobs");
+  assert.equal(second.field(feedLabel).value, url);
+  assert.equal(second.field("Feed name").value, "Our jobs");
   await second.submit();
   assert.deepEqual(second.calls[0], ["board_vacancies", {provider: "custom", input: url, filter: "", limit: 20}]);
-  await second.click("Remove saved source");
-  const third = setup(() => []);
-  third.provider("custom");
-  assert.ok(third.field("My sources").children.every(option => option.value !== url));
+  assert.equal(second.preview.hidden, false);
+  assert.ok(tree(second.preview).some(el => el.textContent === "No vacancies matched this request."));
+  await second.click("Remove");
+  const third = setupFeed("custom", () => []);
+  assert.ok(!tree(third.form).some(el => el.textContent === "Our jobs"));
+  assert.deepEqual(JSON.parse(storage.get("careerassist.publicFeeds")), []);
+});
+
+test("the custom feed form rejects invalid, credentialed or oversized lists before importing or saving", async t => {
+  installDom(t);
+  const ui = setupFeed("custom", () => []);
+  ui.field("Feed name").value = "Private";
+  for (const value of ["", "http://jobs.example/", "https://user:token@jobs.example/", "invalid",
+    Array.from({length: 11}, (_, i) => "https://jobs.example/" + i).join("\n")]) {
+    ui.field(feedLabel).value = value;
+    await ui.submit();
+    assert.match(ui.status(), /1 to 10 public HTTPS URLs/);
+    await ui.click("Save feed");
+    assert.match(ui.status(), /1 to 10 public HTTPS URLs/);
+    assert.equal(ui.preview.hidden, true);
+  }
+  ui.field(feedLabel).value = "https://jobs.example/one\nhttps://jobs.example/two";
+  await ui.click("Save feed");
+  assert.match(ui.status(), /single URL and a name/);
+  assert.deepEqual(ui.calls, []);
 });
 
 test("combined feeds keep successes, skip repeated addresses and fill the limit with distinct jobs", async t => {
@@ -1144,17 +1174,142 @@ test("combined feeds keep successes, skip repeated addresses and fill the limit 
   const feeds = ["first", "unavailable", "overlap", "beyond-limit"].map(id => "https://jobs.example/" + id);
   const jobs = ["Shared", "Another", "Beyond limit"].map((title, id) =>
     ({title, company: "", description: "", skills: [], url: "https://jobs.example/role/" + id}));
-  const ui = setup((name, args) => {
+  const ui = setupFeed("custom", (name, args) => {
     assert.equal(name, "board_vacancies");
     if (args.input === feeds[1]) throw new Error("Недоступно / Temporarily unavailable");
     return (args.input === feeds[0] ? jobs.slice(0, 1) : jobs).slice(0, args.limit);
   });
-  ui.provider("custom");
-  ui.field("Public HTTPS URL of an RSS feed, Atom feed or JobPosting page").value =
-    [feeds[0], feeds[0], ...feeds.slice(1)].join("\n");
-  ui.field("Maximum results").value = "2";
+  ui.field(feedLabel).value = [feeds[0], feeds[0], ...feeds.slice(1)].join("\n");
+  ui.field("Maximum vacancies").value = "2";
   await ui.submit();
   assert.deepEqual(ui.calls.map(([, args]) => args.input), feeds.slice(0, 3));
   assert.deepEqual(ui.cards().map(card => ui.field("Vacancy title", card).value), ["Shared", "Another"]);
   assert.match(ui.status(), /Source errors.*#2.*Temporarily unavailable/);
+  ui.field(feedLabel).oninput();
+  assert.equal(ui.preview.hidden, true);
+  assert.equal(ui.cards().length, 0);
+});
+
+test("preset feeds show a real editable preview and only analyze and save the selected jobs", async t => {
+  installDom(t);
+  const jobs = ["Rust developer", "Rust lead"].map((title, id) =>
+    ({title, company: "Example", description: "Build Rust tools.", skills: [], url: "https://jobs.example/" + id}));
+  for (const [provider, input] of [["wwr", "https://weworkremotely.com/remote-jobs.rss"], ["himalayas", "https://himalayas.app/jobs/rss"]]) {
+    const ui = setupFeed(provider, command => {
+      if (command === "board_vacancies") return jobs;
+      if (command === "ai_analyze_vacancy") return {analysis: "Build tools.", skills: ["Rust"]};
+      assert.equal(command, "save_intake");
+      return {id: 1, existing: false};
+    }, {provider: "codex"});
+    assert.ok(tree(ui.form).some(el => el.textContent === input));
+    assert.equal(ui.preview.hidden, true);
+    ui.field("Words in the title (optional)").value = "Rust";
+    await ui.submit();
+    assert.deepEqual(ui.calls, [["board_vacancies", {provider: "custom", input, filter: "Rust", limit: 20}]]);
+    assert.equal(ui.preview.hidden, false);
+    assert.equal(ui.cards().length, 2);
+    tree(ui.cards()[1]).find(el => el.type === "checkbox").checked = false;
+    ui.field("Company").value = "Reviewed";
+    await ui.click("Analyze selected");
+    assert.equal(ui.calls[1][0], "ai_analyze_vacancy");
+    assert.equal(ui.calls[1][1].posting.company, "Reviewed");
+    assert.equal(ui.field("AI analysis").value, "Build tools.");
+    await ui.click("Save selected");
+    assert.deepEqual(ui.calls.slice(2), [["save_intake", {item: {...jobs[0], company: "Reviewed", skills: ["Rust"]},
+      original: jobs[0], analysis: "Build tools."}]]);
+    assert.equal(ui.refreshes(), 1);
+    assert.deepEqual(ui.busy, [true, false, true, false, true, false]);
+    assert.equal(ui.form.inert, false);
+    await ui.click("Save selected");
+    assert.equal(ui.calls.length, 3);
+  }
+});
+
+test("feed analysis requires opt-in, preserves a failed save and releases the directory after retry", async t => {
+  installDom(t);
+  const job = {title: "QA", company: "Example", description: "Test apps.", skills: [], url: "https://jobs.example/qa"};
+  let fail = true;
+  const ui = setupFeed("wwr", command => {
+    if (command === "board_vacancies") return [job];
+    if (command === "ai_analyze_vacancy") return {analysis: "Testing."};
+    if (fail) throw new Error("Cannot save");
+    return {existing: true};
+  }, {provider: "codex"});
+  const ai = tree(ui.form).find(el => el.type === "checkbox");
+  assert.equal(ai.checked, false);
+  ai.checked = true;
+  await ui.submit();
+  assert.deepEqual(ui.calls.map(([command]) => command), ["board_vacancies", "ai_analyze_vacancy"]);
+  assert.deepEqual(ui.busy, [true, false]);
+  ui.field("Vacancy title").value = "QA Engineer";
+  await ui.click("Save selected");
+  assert.ok(tree(ui.preview).some(el => el.textContent === "Cannot save"));
+  assert.equal(ui.field("Vacancy title").value, "QA Engineer");
+  assert.equal(ui.form.inert, false);
+  fail = false;
+  await ui.click("Save selected");
+  assert.equal(ui.calls.at(-1)[1].item.title, "QA Engineer");
+  assert.equal(ui.refreshes(), 1);
+  assert.match(ui.status(), /already present · 1/);
+});
+
+test("leaving a feed preview stops the pending batch before the next URL and drops the late result", async t => {
+  installDom(t);
+  let finish;
+  const ui = setupFeed("custom", () => new Promise(resolve => { finish = resolve; }));
+  ui.field(feedLabel).value = "https://jobs.example/one\nhttps://jobs.example/two";
+  const pending = ui.submit();
+  await ui.submit();
+  assert.equal(ui.form.inert, true);
+  ui.leave();
+  finish([]);
+  await pending;
+  assert.equal(ui.preview.hidden, true);
+  assert.equal(ui.calls.length, 1);
+  assert.deepEqual(ui.busy, [true, false]);
+});
+
+test("cached directory panels retain independent URLs, selections and edits when switched", async t => {
+  installDom(t);
+  const job = {title: "QA", company: "Example", description: "Test apps.", skills: ["Rust"], url: "https://jobs.example/qa"};
+  const custom = setupFeed("custom", () => [job]);
+  const preset = setupFeed("wwr", () => [job]);
+  const directory = new Element("div");
+  const mount = panel => directory.replaceChildren(panel.form, panel.preview);
+  mount(custom);
+  custom.field(feedLabel).value = "https://jobs.example/qa.xml";
+  await custom.submit();
+  custom.field("Company").value = "My edit";
+  await custom.click("Clear selection");
+  mount(preset);
+  await preset.submit();
+  assert.equal(preset.field("Company").value, "Example");
+  assert.equal(tree(preset.cards()[0]).find(el => el.type === "checkbox").checked, true);
+  mount(custom);
+  assert.equal(custom.field(feedLabel).value, "https://jobs.example/qa.xml");
+  assert.equal(custom.field("Company").value, "My edit");
+  assert.equal(tree(custom.cards()[0]).find(el => el.type === "checkbox").checked, false);
+  assert.equal(custom.calls.length, 1);
+});
+
+test("a feed listing reflects downloaded LinkedIn skills and the selected count", async t => {
+  installDom(t);
+  const listing = {title: "Engineer", company: "Example", skills: ["SQL"], description: "",
+    url: "https://www.linkedin.com/jobs/view/456"};
+  const ui = setupFeed("wwr", command => {
+    if (command === "board_vacancies") return [listing];
+    assert.equal(command, "linkedin_vacancies");
+    return {rows: [{...listing, description: "Sample", skills: ["Rust"]}]};
+  });
+  await ui.submit();
+  await ui.click("Load description");
+  const row = tree(ui.cards()[0]);
+  assert.equal(row.find(el => el.className === "feed-skills").textContent, "SQL, Rust");
+  const save = tree(ui.preview).find(el => el.textContent === "Save selected");
+  assert.equal(save.children[0].textContent, " · 1");
+  const checkbox = row.find(el => el.type === "checkbox");
+  checkbox.checked = false;
+  checkbox.onchange();
+  assert.equal(save.disabled, true);
+  assert.equal(save.children[0].textContent, " · 0");
 });

@@ -99,14 +99,22 @@ export function vacancySkillKey(name) {
   return name.trim().replace(/\s+/gu, " ").normalize("NFKC").toLowerCase();
 }
 
-function sourceBadge(item, lang) {
-  const {label, icon} = vacancySource(item, lang);
+export function sourceBadge(item, lang, {iconOnly = false} = {}) {
+  return badgeFor(vacancySource(item, lang), iconOnly);
+}
+
+export function providerIcon(provider) {
+  return badgeFor(sources.find(source => source.key === provider) ?? {label: provider, icon: "web"}, true);
+}
+
+function badgeFor({label, icon}, iconOnly) {
   const badge = node("span", null, "vacancy-source-badge");
   const mark = node("span", sourceMarks[icon], "vacancy-source-mark");
   mark.setAttribute("aria-hidden", "true");
   mark.setAttribute("data-source-icon", icon);
   badge.title = label;
-  badge.append(mark, node("span", label));
+  badge.append(mark);
+  if (!iconOnly) badge.append(node("span", label));
   return badge;
 }
 

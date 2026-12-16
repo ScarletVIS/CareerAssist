@@ -244,7 +244,7 @@ test("incomplete configuration points to Settings and leaves the draft available
     const draft = nodes.draft.value;
     await nodes.request.onclick();
     assert.equal(calls.length, 0);
-    assert.match(nodes.status.textContent, /«Настройки» → «Подключение ИИ»/);
+    assert.match(nodes.status.textContent, /«Настройки» → «ИИ и расшифровка»/);
     assert.equal(nodes.draft.value, draft);
   }
 });

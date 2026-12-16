@@ -1,6 +1,7 @@
 use crate::{
     ai::vacancy::{AutomaticAnalysisError, AutomaticAnalysisOptions, analyze_scheduled_posting},
     linkedin_searches::{self, now},
+    search_limits::Queues,
     store::{
         self,
         intake::Review,
@@ -10,6 +11,7 @@ use crate::{
     },
     telegram_channels, vacancy_searches, with_db,
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
@@ -25,7 +27,9 @@ const UNAVAILABLE: &str =
 const ANALYSIS_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 type Key = (Provider, i64);
-type Controls = HashMap<Key, Control>;
+// A background download and a saved-post batch may overlap, even for one source.
+// A manual check owns both stages and reports one combined result.
+type Controls = HashMap<(Key, CheckKind), Control>;
 
 struct Control {
     stop: watch::Sender<bool>,
@@ -37,6 +41,7 @@ struct CheckCounts {
     found: Option<usize>,
     imported: usize,
     linkedin_ready: Option<LinkedinReady>,
+    linkedin_urls: Vec<String>,
     analysis_failed: bool,
     error: Option<String>,
     cancelled: bool,
@@ -67,18 +72,23 @@ pub(crate) struct ScanResult {
     cancelled: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum CheckKind {
     Manual,
     Scheduled,
     Queued,
 }
 
+struct AnalysisRetry {
+    deadline: Instant,
+    message: String,
+}
+
 #[derive(Default)]
 struct QueueRetries {
     options: Option<AutomaticAnalysisOptions>,
     telegram_analysis_channels: BTreeSet<i64>,
-    retry_after: HashMap<Key, Instant>,
+    retry_after: HashMap<Key, AnalysisRetry>,
 }
 
 impl QueueRetries {
@@ -106,8 +116,18 @@ impl QueueRetries {
             generation.send_modify(|value| *value += 1);
         }
         self.retry_after
-            .retain(|_, deadline| *deadline > Instant::now());
+            .retain(|_, retry| retry.deadline > Instant::now());
         *generation.borrow()
+    }
+
+    fn defer(&mut self, key: Key, message: &str) {
+        self.retry_after.insert(
+            key,
+            AnalysisRetry {
+                deadline: Instant::now() + ANALYSIS_RETRY_DELAY,
+                message: message.chars().take(1000).collect(),
+            },
+        );
     }
 
     fn can_analyze(&self, key: Key) -> bool {
@@ -120,7 +140,6 @@ impl QueueRetries {
 #[derive(Default)]
 pub(crate) struct Runs {
     controls: Mutex<Controls>,
-    pub(crate) analysis: tokio::sync::Mutex<()>,
     sync: tokio::sync::Mutex<()>,
     sync_linkedin: tokio::sync::Mutex<()>,
     retries: Mutex<QueueRetries>,
@@ -144,6 +163,30 @@ impl Cancellation {
             .is_none_or(|(current, generation)| *current.borrow() == *generation)
     }
 
+    pub(crate) async fn analysis_slot<'a>(
+        &self,
+        queues: &'a Queues,
+        manual: bool,
+    ) -> Option<crate::search_limits::AnalysisSlot<'a>> {
+        let Some((current, version)) = &self.settings else {
+            return Some(queues.analysis_slot(manual).await);
+        };
+        let mut current = current.clone();
+        tokio::select! {
+            biased;
+            _ = current.wait_for(|value| value != version) => None,
+            permit = queues.analysis_slot(manual) => Some(permit),
+        }
+    }
+
+    pub(crate) fn phase(&self, phase: CheckPhase) {
+        self.progress.send_replace(CheckProgress {
+            phase,
+            processed: 0,
+            total: None,
+        });
+    }
+
     pub(crate) fn report_analysis(&self, processed: usize, total: usize) {
         self.report_progress(CheckPhase::Analyzing, processed, total);
     }
@@ -163,7 +206,7 @@ impl Cancellation {
 
 struct Running<'a> {
     runs: &'a Runs,
-    key: Key,
+    key: (Key, CheckKind),
 }
 
 impl Runs {
@@ -186,15 +229,22 @@ impl Runs {
     fn claim(
         &self,
         key: Key,
+        kind: CheckKind,
         generation: Option<u64>,
     ) -> Result<Option<(Running<'_>, Cancellation)>, String> {
         let mut controls = self.lock()?;
+        if controls.contains_key(&(key, CheckKind::Manual))
+            || (kind == CheckKind::Manual && controls_for(&controls, key).next().is_some())
+        {
+            return Ok(None);
+        }
+        let key = (key, kind);
         let Entry::Vacant(entry) = controls.entry(key) else {
             return Ok(None);
         };
         let (stop, receiver) = watch::channel(false);
         let (report, progress) = watch::channel(CheckProgress {
-            phase: CheckPhase::Fetching,
+            phase: CheckPhase::WaitingFetch,
             processed: 0,
             total: None,
         });
@@ -231,18 +281,23 @@ fn with_active_db<T>(
     })
 }
 
+fn controls_for(controls: &Controls, key: Key) -> impl Iterator<Item = &Control> {
+    [CheckKind::Manual, CheckKind::Scheduled, CheckKind::Queued]
+        .into_iter()
+        .filter_map(move |kind| controls.get(&(key, kind)))
+}
+
 fn is_running(controls: &Controls, key: Key) -> bool {
-    controls
-        .get(&key)
-        .is_some_and(|control| !*control.stop.borrow())
+    controls_for(controls, key).any(|control| !*control.stop.borrow())
 }
 
 fn apply_progress(source: &mut Source, controls: &Controls) {
-    let key = (source.provider, source.id);
-    source.running = is_running(controls, key);
-    if source.running {
-        source.progress = controls.get(&key).map(|control| *control.progress.borrow());
-    }
+    let mut active = controls_for(controls, (source.provider, source.id))
+        .filter(|control| !*control.stop.borrow())
+        .map(|control| *control.progress.borrow());
+    source.progress = active.next();
+    source.analysis_progress = active.next();
+    source.running = source.progress.is_some();
 }
 
 #[tauri::command]
@@ -250,10 +305,41 @@ pub(crate) fn scheduled_sources(app: AppHandle) -> Result<Vec<Source>, String> {
     let runs = app.state::<Runs>();
     let controls = runs.lock()?;
     let mut entries = with_db(app.state(), |conn| sources::list(conn))?;
+    let telegram_deadline = app.state::<Queues>().telegram_deadline();
+    let retries = runs.retries()?;
     for entry in &mut entries {
+        // A concurrent successful download can clear last_error before an AI retry.
+        if entry.last_error.is_none()
+            && entry.pending > 0
+            && let Some(retry) = retries.retry_after.get(&(entry.provider, entry.id))
+            && retry.deadline > Instant::now()
+        {
+            entry.last_error = Some(retry.message.clone());
+        }
+        if entry.provider == Provider::Telegram
+            && let Some(until) = telegram_deadline
+        {
+            entry.blocked_until = Some(until);
+            if entry.mode == Mode::Active {
+                entry.next_run = entry.next_run.max(Some(until));
+            }
+        }
         apply_progress(entry, &controls);
     }
     Ok(entries)
+}
+
+#[tauri::command]
+pub(crate) fn add_telegram_sources(
+    db: crate::Db<'_>,
+    channels: Vec<sources::TelegramSource>,
+    filter: String,
+    interval: i64,
+    limit: u32,
+) -> Result<Vec<Source>, String> {
+    with_db(db, |conn| {
+        sources::add_telegram_sources(conn, &channels, &filter, interval, limit)
+    })
 }
 
 #[tauri::command]
@@ -281,11 +367,15 @@ pub(crate) fn set_scheduled_source_mode(
     let key = (provider, id);
     with_db(app.state(), |conn| {
         let mut source = sources::set_mode(conn, provider, id, mode, now())?;
-        if mode == Mode::Stopped
-            && let Some(control) = controls.get(&key)
-        {
-            // Set the flag under the DB lock. An import already committed can remain visible.
-            control.stop.send_replace(true);
+        for control in controls_for(&controls, key) {
+            let waiting = matches!(
+                control.progress.borrow().phase,
+                CheckPhase::WaitingFetch | CheckPhase::WaitingAnalysis
+            );
+            if mode == Mode::Stopped || (mode == Mode::Paused && waiting) {
+                // Set the flag under the DB lock. An import already committed can remain visible.
+                control.stop.send_replace(true);
+            }
         }
         apply_progress(&mut source, &controls);
         Ok(source)
@@ -302,7 +392,7 @@ pub(crate) fn remove_scheduled_source(
     let controls = runs.lock()?;
     with_db(app.state(), |conn| {
         sources::remove(conn, provider, id)?;
-        if let Some(control) = controls.get(&(provider, id)) {
+        for control in controls_for(&controls, (provider, id)) {
             control.stop.send_replace(true);
         }
         Ok(())
@@ -345,21 +435,26 @@ async fn import_queue(
     options: Option<&AutomaticAnalysisOptions>,
     language: &str,
     stop: &Cancellation,
+    manual: bool,
     imported: &mut usize,
 ) -> Result<Option<String>, String> {
-    let runs = app.state::<Runs>();
     let Some(pending) = with_active_db(app, stop, |conn| {
-        sources::pending_board(conn, entry.provider, entry.id, entry.limit)
+        sources::pending_board_urls(conn, entry.provider, entry.id, entry.limit)
     })?
     else {
         return Ok(None);
     };
     let mut error = None;
     let total = pending.len();
-    for (processed, original) in pending.into_iter().enumerate() {
+    let queues = app.state::<Queues>();
+    for (processed, url) in pending.into_iter().enumerate() {
         let _analysis = if options.is_some() {
+            stop.report_progress(CheckPhase::WaitingAnalysis, processed, total);
+            let Some(slot) = stop.analysis_slot(&queues, manual).await else {
+                break;
+            };
             stop.report_analysis(processed, total);
-            Some(runs.analysis.lock().await)
+            Some(slot)
         } else {
             stop.report_progress(CheckPhase::Saving, processed, total);
             None
@@ -367,13 +462,13 @@ async fn import_queue(
         if !stop.uses_current_analysis_settings() {
             break;
         }
-        match with_active_db(app, stop, |conn| {
-            sources::board_post_pending(conn, entry.provider, entry.id, &original.url)
+        let original = match with_active_db(app, stop, |conn| {
+            sources::pending_board_draft(conn, entry.provider, entry.id, &url)
         })? {
-            Some(true) => (),
-            Some(false) => continue,
+            Some(Some(draft)) => draft,
+            Some(None) => continue,
             None => break,
-        }
+        };
         let defer = || {
             with_active_db(app, stop, |conn| {
                 sources::mark_attempt(conn, entry.provider, entry.id, &original.url, now())
@@ -442,13 +537,6 @@ async fn run_check(
     {
         return Ok(());
     }
-    if kind == CheckKind::Queued {
-        if options.is_some() {
-            stop.report_analysis(0, 0);
-        } else {
-            stop.report_progress(CheckPhase::Saving, 0, 0);
-        }
-    }
     let mut new_linkedin_urls = Vec::new();
     counts.error = if provider == Provider::Telegram {
         let Some(result) = telegram_channels::run_source(
@@ -471,6 +559,9 @@ async fn run_check(
         let fetch_error = if kind == CheckKind::Queued {
             None
         } else {
+            let queues = app.state::<Queues>();
+            let _fetch = queues.fetch(provider, manual).await;
+            stop.phase(CheckPhase::Fetching);
             match check_boards(app, &entry, manual, stop).await {
                 Ok(Some(checked)) => {
                     counts.found = checked.found;
@@ -491,7 +582,16 @@ async fn run_check(
         let import_without_ai =
             provider.can_import_without_ai() && app.state::<Runs>().retries()?.options.is_none();
         let analysis_error = if options.is_some() || import_without_ai {
-            import_queue(app, &entry, options, language, stop, &mut counts.imported).await?
+            import_queue(
+                app,
+                &entry,
+                options,
+                language,
+                stop,
+                manual,
+                &mut counts.imported,
+            )
+            .await?
         } else {
             None
         };
@@ -502,6 +602,7 @@ async fn run_check(
         if !new_linkedin_urls.is_empty() {
             let count = store::linkedin_searches::count_reviewable(conn, id, &new_linkedin_urls)?;
             if count > 0 {
+                counts.linkedin_urls = new_linkedin_urls;
                 counts.linkedin_ready = Some(LinkedinReady {
                     id,
                     name: if entry.name.is_empty() {
@@ -545,13 +646,20 @@ async fn run(
     generation: Option<u64>,
 ) -> Result<CheckCounts, String> {
     let runs = app.state::<Runs>();
-    let Some((_running, stop)) = runs.claim(key, generation)? else {
+    let Some((_running, stop)) = runs.claim(key, kind, generation)? else {
         return if kind == CheckKind::Manual {
             Err(BUSY.into())
         } else {
             Ok(CheckCounts::default())
         };
     };
+    if kind == CheckKind::Queued {
+        stop.phase(if options.is_some() {
+            CheckPhase::WaitingAnalysis
+        } else {
+            CheckPhase::Saving
+        });
+    }
     let mut signal = stop.stop.clone();
     let mut counts = CheckCounts::default();
     let result = tokio::select! {
@@ -625,6 +733,9 @@ pub(crate) async fn scan_scheduled_source(
         Some(generation),
     )
     .await?;
+    if options.is_some() && !counts.cancelled && !counts.analysis_failed && counts.imported > 0 {
+        runs.retries()?.retry_after.remove(&(provider, id));
+    }
     let source = (!counts.cancelled)
         .then(|| with_db(app.state(), |conn| sources::get(conn, provider, id)))
         .transpose()?;
@@ -636,6 +747,14 @@ pub(crate) async fn scan_scheduled_source(
         error: counts.error,
         cancelled: counts.cancelled,
     })
+}
+
+// A model name or key may still be mid-edit. Revoke queued requests immediately
+// without starting a new analysis from an incomplete setting on each keystroke.
+#[tauri::command]
+pub(crate) fn invalidate_search_analysis(runs: tauri::State<'_, Runs>) {
+    runs.analysis_generation
+        .send_modify(|generation| *generation += 1);
 }
 
 #[tauri::command]
@@ -677,18 +796,24 @@ async fn sync_sources(
     let Ok(_sync) = runs.sync_lock(linkedin_only).try_lock() else {
         return Ok(SyncResult::default());
     };
-    let (due, queued) = with_db(app.state(), |conn| {
+    let (mut due, queued) = with_db(app.state(), |conn| {
         let due = sources::due(conn, now())?;
         let queued = sources::queued(conn, options.is_none())?;
         Ok((due, queued))
     })?;
+    if app.state::<Queues>().telegram_deadline().is_some() {
+        due.retain(|(provider, _)| *provider != Provider::Telegram);
+    }
+    // Existing batches can proceed even while a new fetch is waiting for its turn.
+    // For a first fetch, pick up its newly persisted posts without waiting for a tick.
     let checks = queued
-        .into_iter()
-        .filter(|key| !due.contains(key))
+        .iter()
+        .copied()
+        .filter(|key| options.is_some() || !due.contains(key))
         .map(|key| (key, CheckKind::Queued))
         .chain(due.iter().copied().map(|key| (key, CheckKind::Scheduled)))
         .filter(|((provider, _), _)| (*provider == Provider::Linkedin) == linkedin_only);
-    let mut summary = SyncResult::default();
+    let mut pending = FuturesUnordered::new();
     for (key, kind) in checks {
         let can_analyze = {
             let retries = runs.retries()?;
@@ -701,17 +826,62 @@ async fn sync_sources(
             continue;
         }
         let options = options.filter(|_| can_analyze);
-        let Ok(counts) = run(app, key, kind, options, language, Some(generation)).await else {
-            continue;
-        };
+        let follow_up = kind == CheckKind::Scheduled && options.is_some() && !queued.contains(&key);
+        pending.push(async move {
+            let analysis = if kind == CheckKind::Queued {
+                options
+            } else {
+                None
+            };
+            let mut result = run(app, key, kind, analysis, language, Some(generation)).await;
+            if follow_up
+                && let Ok(counts) = &mut result
+                && counts.found.is_some()
+                && !counts.cancelled
+                && let Ok(batch) = run(
+                    app,
+                    key,
+                    CheckKind::Queued,
+                    options,
+                    language,
+                    Some(generation),
+                )
+                .await
+            {
+                counts.imported += batch.imported;
+                counts.analysis_failed = batch.analysis_failed;
+                if batch.analysis_failed {
+                    counts.error = batch.error;
+                }
+                if let Some(ready) = &mut counts.linkedin_ready {
+                    ready.count = with_db(app.state(), |conn| {
+                        store::linkedin_searches::count_reviewable(
+                            conn,
+                            key.1,
+                            &counts.linkedin_urls,
+                        )
+                    })
+                    .unwrap_or(ready.count);
+                    if ready.count == 0 {
+                        counts.linkedin_ready = None;
+                    }
+                }
+            }
+            (key, result)
+        });
+    }
+    drop(_sync);
+    let mut summary = SyncResult::default();
+    while let Some((key, result)) = pending.next().await {
+        let Ok(counts) = result else { continue };
         summary.imported += counts.imported;
         summary.linkedin_ready.extend(counts.linkedin_ready);
         if counts.analysis_failed && counts.imported == 0 {
             let mut retries = runs.retries()?;
-            if *runs.analysis_generation.borrow() == generation {
-                retries
-                    .retry_after
-                    .insert(key, Instant::now() + ANALYSIS_RETRY_DELAY);
+            if *runs.analysis_generation.borrow() == generation
+                && let Some(error) = counts.error
+            {
+                retries.defer(key, &error);
             }
         }
     }
@@ -740,10 +910,11 @@ mod tests {
         let ollama = serde_json::from_str(r#"{"provider":"ollama","model":"test"}"#).unwrap();
         let mut retries = runs.retries().unwrap();
         let generation = retries.configure(Some(codex.clone()), None, &runs.analysis_generation);
-        let (_running, stop) = runs.claim(key, Some(generation)).unwrap().unwrap();
-        retries
-            .retry_after
-            .insert(key, Instant::now() + ANALYSIS_RETRY_DELAY);
+        let (_running, stop) = runs
+            .claim(key, CheckKind::Scheduled, Some(generation))
+            .unwrap()
+            .unwrap();
+        retries.defer(key, "Offline");
         assert_eq!(
             retries.configure(Some(codex), None, &runs.analysis_generation),
             generation
@@ -772,7 +943,10 @@ mod tests {
             retries.configure(None, Some(BTreeSet::from([4])), &runs.analysis_generation);
         assert!(retries.can_analyze(telegram));
         assert!(!retries.can_analyze((Provider::Telegram, 5)));
-        let (_running, stop) = runs.claim(telegram, Some(generation)).unwrap().unwrap();
+        let (_running, stop) = runs
+            .claim(telegram, CheckKind::Scheduled, Some(generation))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             retries.configure(None, None, &runs.analysis_generation),
             generation
@@ -785,21 +959,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_channel_can_fetch_again_during_analysis_without_duplicate_jobs() {
+        let runs = Runs::default();
+        let key = (Provider::Telegram, 9);
+        let (_batch, analysis) = runs
+            .claim(key, CheckKind::Queued, Some(0))
+            .unwrap()
+            .unwrap();
+        let (_fetch, fetch) = runs
+            .claim(key, CheckKind::Scheduled, Some(0))
+            .unwrap()
+            .unwrap();
+        analysis.report_analysis(1, 3);
+        fetch.phase(CheckPhase::Fetching);
+        for kind in [CheckKind::Manual, CheckKind::Scheduled, CheckKind::Queued] {
+            assert!(runs.claim(key, kind, None).unwrap().is_none());
+        }
+        let controls = runs.lock().unwrap();
+        assert_eq!(controls_for(&controls, key).count(), 2);
+        for control in controls_for(&controls, key) {
+            control.stop.send_replace(true);
+        }
+        assert!(analysis.requested() && fetch.requested());
+        assert!(!is_running(&controls, key));
+    }
+
+    #[tokio::test]
+    async fn changing_consent_cancels_a_waiter_without_sending_to_the_old_model() {
+        let profile = tempfile::tempdir().unwrap();
+        let queues = Queues::load(profile.path());
+        let _busy = queues.analysis_slot(false).await;
+        let runs = Runs::default();
+        let key = (Provider::Telegram, 1);
+        let (_batch, stop) = runs
+            .claim(key, CheckKind::Queued, Some(0))
+            .unwrap()
+            .unwrap();
+        let mut waiting = Box::pin(stop.analysis_slot(&queues, false));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        runs.analysis_generation.send_replace(1);
+        assert!(waiting.await.is_none());
+    }
+
+    #[tokio::test]
     async fn stop_wakes_the_runner_and_blocks_another_check_until_the_first_releases() {
         let runs = Runs::default();
         let key = (Provider::Linkedin, 1);
-        let (running, stop) = runs.claim(key, None).unwrap().unwrap();
-        assert!(runs.claim(key, None).unwrap().is_none());
-        assert!(runs.lock().unwrap()[&key].progress.borrow().total.is_none());
+        let (running, stop) = runs
+            .claim(key, CheckKind::Scheduled, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            runs.claim(key, CheckKind::Scheduled, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            runs.lock().unwrap()[&(key, CheckKind::Scheduled)]
+                .progress
+                .borrow()
+                .total
+                .is_none()
+        );
         stop.report_analysis(2, 5);
         {
             let controls = runs.lock().unwrap();
-            let progress = controls[&key].progress.borrow();
+            let progress = controls[&(key, CheckKind::Scheduled)].progress.borrow();
             assert!(matches!(progress.phase, CheckPhase::Analyzing));
             assert_eq!((progress.processed, progress.total), (2, Some(5)));
         }
         let mut signal = stop.stop.clone();
-        runs.lock().unwrap()[&key].stop.send_replace(true);
+        runs.lock().unwrap()[&(key, CheckKind::Scheduled)]
+            .stop
+            .send_replace(true);
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
             signal.wait_for(|stopped| *stopped),
@@ -809,8 +1041,16 @@ mod tests {
         .unwrap();
         assert!(stop.requested());
         assert!(!is_running(&runs.lock().unwrap(), key));
-        assert!(runs.claim(key, None).unwrap().is_none());
+        assert!(
+            runs.claim(key, CheckKind::Scheduled, None)
+                .unwrap()
+                .is_none()
+        );
         drop(running);
-        assert!(runs.claim(key, None).unwrap().is_some());
+        assert!(
+            runs.claim(key, CheckKind::Scheduled, None)
+                .unwrap()
+                .is_some()
+        );
     }
 }

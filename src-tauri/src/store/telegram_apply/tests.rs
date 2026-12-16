@@ -103,12 +103,7 @@ fn filtered_new_posts_only_and_confirmed_resume_survives_backup() {
     assert_eq!(applications[0].status, workspace::Status::Applied);
     let card = store::vacancy_cards::list(&mut db, Some(applications[0].vacancy_id)).unwrap();
     assert!(card[0].applied);
-    assert!(
-        store::prepared_apply::candidates(&mut db)
-            .unwrap()
-            .cards
-            .is_empty()
-    );
+    assert!(workspace::tracker_blocks_source(&db, &work.post_url).unwrap());
     let sent = documents::list(&db, Some(applications[0].vacancy_id)).unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].body, "Fixture résumé");

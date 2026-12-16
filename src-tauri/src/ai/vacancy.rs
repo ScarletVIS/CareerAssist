@@ -364,12 +364,14 @@ async fn ask_about_posting(
     };
     let prompt =
         analysis_prompt(posting, language, telegram).map_err(AutomaticAnalysisError::Post)?;
-    generate(
+    // The scheduler holds a shared request guard and an analysis permit.
+    super::call_provider(
         app,
         options.provider,
         prompt,
         options.model.clone(),
         options.api_key.clone(),
+        super::DEFAULT_OUTPUT_TOKENS,
     )
     .await
     .map_err(AutomaticAnalysisError::Provider)

@@ -141,8 +141,7 @@ function renderOverview(context, {applications, schedules}, tr) {
   }
   const sources = element("div", null, "home-sources");
   const links = element("div", null, "home-heading");
-  links.append(link(tr("Поиск по расписанию", "Scheduled search"), "scheduled-search"),
-    link(tr("Новые вакансии", "New vacancies"), "vacancy-inbox"));
+  links.append(link(tr("Поиск по расписанию", "Scheduled search"), "scheduled-search"));
   sources.append(links);
   const sourceStatus = element("div");
   sources.append(sourceStatus);

@@ -130,7 +130,7 @@ function checklistRow({title, detail, action, label, alternate, done, recommende
 }
 
 export function renderOnboarding({content, lang, hasCase, hasVacancy, reportViewed,
-  onDemo, onAddCase, onAddVacancy, onPasteVacancy, onAddVacancySkills, onReport, onDismiss}) {
+  onDemo, onAddCase, onAddVacancy, onPasteVacancy, onAddVacancySkills, onReport, onDismiss, searchOffer}) {
   const t = lang === "en" ? copy.en : copy.ru;
   const reportDone = hasCase && hasVacancy && !onAddVacancySkills && reportViewed;
   const completed = [hasCase, hasVacancy, reportDone].filter(Boolean).length;
@@ -187,7 +187,9 @@ export function renderOnboarding({content, lang, hasCase, hasVacancy, reportView
   const end = node("div", null, "onboarding-end");
   end.append(node("p", t.privacy));
   if (completed === items.length) end.append(button(t.finish, onDismiss, "primary"));
-  guide.append(hero, steps, end);
+  guide.append(hero);
+  if (searchOffer) guide.append(searchOffer);
+  guide.append(steps, end);
   content.append(guide);
   return heading;
 }

@@ -9,7 +9,7 @@
     animation: overlay-enter var(--motion-feedback) var(--ease-enter);
   }
 
-  .scheduled-editor, .experience-form, .application-editor:not([hidden]) {
+  .scheduled-edit, .experience-form, .application-editor:not([hidden]) {
     --entry-offset: .25rem;
     animation: overlay-enter var(--motion-enter) var(--ease-enter);
   }

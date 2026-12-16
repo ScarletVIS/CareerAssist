@@ -20,9 +20,9 @@ Open the [latest release](https://github.com/ScarletVIS/CareerAssist/releases/la
 
 CI builds are unsigned on Windows and ship without an Apple Developer ID signature or notarization on macOS. Windows may show a SmartScreen warning, and macOS may block the app on first launch. [Windows signing](https://v2.tauri.app/distribute/sign/windows/) · [macOS signing and notarization](https://v2.tauri.app/distribute/sign/macos/)
 
-If your build has no update channel, including versions 0.6.0 and earlier, install a package from GitHub Releases over the existing installation. When CareerAssist offers an update, select **View update** to read the release notes, then choose **Defer this version** or **Install…**. Save open drafts before confirming. To check manually, select **Check for updates** in the sidebar. [Update setup and installation (in Russian)](blueprints/updates.md)
+If your build has no update channel, including versions 0.6.0 and earlier, install a package from GitHub Releases over the existing installation. Open **Notifications** in the sidebar. Available updates stay pinned at the top. Select **View update** to read the release notes, then choose **Defer this version** or **Install…**. Save open drafts before confirming. To check manually, select **Settings → General → Check for updates**. [Update setup and installation (in Russian)](blueprints/updates.md)
 
-In **Settings → Appearance**, choose the interface language and a light, dark, or system theme. CareerAssist remembers these choices on this device.
+CareerAssist uses the dark theme by default. In **Settings → General → Appearance**, you can switch to the light theme, follow your system theme or change the interface language. CareerAssist remembers these choices on this device.
 
 With a system tray available, closing the window keeps CareerAssist in the tray and scheduled searches continue. Open the tray icon’s context menu and choose **Open** to restore the window or **Close** to quit the app. On Linux, this requires a desktop panel that supports StatusNotifierItem. If the tray is unavailable, closing the window quits the app.
 
@@ -40,7 +40,7 @@ To create a report with your own data, return to **Getting started**.
 
 - **Profile** stores your name, professional headline, experience, job preferences, target roles and levels, contacts, languages and certificates, and education. Open **Profile → General résumé** and select **Compose general résumé** to draft one from your profile. You can include selected cases, edit the text, and save a version.
 - **Job fit** uses your profile and case skills, experience, languages, location and work arrangement, compensation, and seniority. Enter experience in months. CareerAssist compares pay only when both amounts use the same currency and pay period and are either both gross or both net. The report takes your city and preferred work arrangement from your profile.
-- **Experience gaps.** Open **Vacancies → Experience gaps** and select jobs to compare. Favorites are selected initially. Check how many roles ask for a skill, then open a related case or add the missing example.
+- **Recommendations.** Open **Vacancies → Recommendations** to compare your favorites or, if there are none, the whole collection. Use **Select vacancies** to change the selection. Switch between the list and cards and choose **No examples** to see which skills need a case.
 
 ### Import experience
 
@@ -64,11 +64,15 @@ If LinkedIn limits requests, select LinkedIn and open **Paste a LinkedIn posting
 
 Review the title, company, description, and skills in the preview. Deselect unwanted entries and click **Save selected**. You can fill in missing skills later. Reimporting the same URL preserves local edits. For entries without URLs, duplicates are detected by matching the confirmed fields. The report retains the description and source URL after restart.
 
-**Import from feeds** opens We Work Remotely, Himalayas, and your saved public RSS, Atom, and JobPosting URLs.
+For a one-time import, open **Scheduled search → Channel directory → Feeds**. Choose We Work Remotely, Himalayas, or **Custom feed**. You can enter up to 10 public HTTPS URLs for RSS, Atom, or JobPosting, one per line, and save individual links by name. Click **Show vacancies**, review the results and click **Save selected**. AI analysis is optional.
 
 ### Scheduled searches
 
-Open **Scheduled search → Add source**. For hh.ru, LinkedIn, GeekJob, getmatch, and Talanto, enter keywords or a public search URL. Leave the Talanto query blank to get recent public jobs. Locked postings are skipped. For Telegram, enter a public channel URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
+Open **Scheduled search → Channel directory**. Find a source by name or choose **Sites**. Set your criteria on the right and click **Enable scheduled search**. For hh.ru, LinkedIn, GeekJob, getmatch, and Talanto, enter keywords or a public search URL. Leave the Talanto query blank to get recent public jobs. Locked postings are skipped. To add a channel by URL, choose **Telegram → Custom channel** and enter its public URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
+
+In **Scheduled search → Channel directory → Telegram**, browse categories or search by channel name or @handle. Select individual channels or all results. You can [review example posts](telegram-directory.md) without joining channels.
+
+To search across the directory, open **Getting started → Complete profile**. Save a professional headline, desired roles or skills. Choose **Suggest filter with AI** to share those fields with the configured provider and preview one filter for all new channels. You can also enter phrases manually. For example, `PHP | Laravel | Symfony` matches posts containing any of these terms. Review the list and choose **Enable scheduled search**. Existing schedules stay unchanged. AI analysis processes all matching posts in batches and may incur provider charges. Turn it off to keep posts in the local queue. Automatic applications require separate setup.
 
 While the app is open, CareerAssist automatically downloads missing job descriptions for all active **LinkedIn** searches. **Awaiting descriptions** shows how many remain. Requests are at least a minute apart.
 
@@ -76,19 +80,25 @@ If LinkedIn limits requests (HTTP 429), automatic searches and background downlo
 
 If LinkedIn returns HTTP 429 while loading a description, CareerAssist moves that job behind the other jobs already waiting. After the pause, it loads the next job first, even if several searches found the same link. If that link is the only one left, CareerAssist retries it as soon as the pause ends.
 
-For Greenhouse, Lever, and Ashby, enter a company job board URL or select **Search the company directory**. Add a separate source for each platform. An optional text filter such as `Rust` matches the job title, description, or location.
+Under **Companies**, choose Greenhouse, Lever, or Ashby. **Search the company directory** is selected by default. Clear it to enter a single company job board URL. Add a separate source for each platform. An optional text filter such as `Rust` matches the job title, description, or location.
 
-Directory search is off by default. CareerAssist fetches [ats-directory from GitHub](https://github.com/moonie0201/ats-directory) on the first directory check. Each check visits up to 10 companies on the selected platform and stops when it reaches the shared limit for new jobs. The next check resumes where it left off, even after a restart.
+CareerAssist fetches [ats-directory from GitHub](https://github.com/moonie0201/ats-directory) on the first directory check. Each check visits up to 10 companies on the selected platform and stops when it reaches the shared limit for new jobs. The next check resumes where it left off, even after a restart.
 
-CareerAssist checks active sources while the app is open. Talanto, Greenhouse, Lever, and Ashby postings appear in **New vacancies** with their descriptions even when AI is disconnected. **Pause** lets the current check finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
+In **Settings → Performance**, choose the number of concurrent downloads (1–8) and AI analyses (1–4) and the minimum delay between Telegram request starts (100–60,000 ms). The defaults are three downloads, one analysis and a one-second delay. Saving a new limit lets in-flight requests finish. **Scheduled search → Sources** shows active and queued checks for each stage. Manual checks take priority.
+
+When you add ten or more new Telegram channels together, CareerAssist spreads their first checks over the selected interval. For 300 channels on an hourly schedule, due times are 12 seconds apart. The scheduler checks for due work every 30 seconds. Failed Telegram downloads retry after five minutes or later if Telegram has limited requests.
+
+CareerAssist checks active sources while the app is open. Talanto, Greenhouse, Lever, and Ashby postings appear in **Vacancies → Collection** with their descriptions even when AI is disconnected. **Pause** removes waiting checks, lets active work finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
 
 When automatic analysis is active, CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If the configured AI provider returns an error, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
 
 ### jobAssist catalog
 
-1. In **Vacancies → JobAssist catalog**, enter your site's API address and your account email. Homefolio uses `https://api.homeassistjob.com/api/v2`. Request a code and enter it from your email. You can switch sections and stay signed in until you sign out, close the app, or the token expires. Reports and documents are available without a site account.
+In **Settings → Connections**, select **Connect jobAssist**. Sign in on the jobAssist website in your browser and confirm the connection to CareerAssist. The app waits up to five minutes for confirmation. Select **Cancel sign-in** to stop waiting. Once connected, the card shows your account status and an **Open catalog** button. CareerAssist remembers your account on this device and renews access when you use jobAssist. After restarting, enable exchange again to resume automatic publishing. **Disconnect jobAssist** removes the local connection even when offline. Sign in again if the connection expires, is revoked or you restore a backup.
+
+1. Choose **Enable exchange** to import shared vacancies with skills immediately and every five minutes. **New jobs you add manually or import will be public**. The site receives the title, company, description and link. Existing jobs, the search inbox, profile, résumés and applications stay local. Select **Sync now** to run a check immediately. The card shows the time of the last successful sync. Exchange stops when disabled, on sign-out, app exit, session expiry or backup restore.
 2. Select **View vacancy** to check the description, source, and required skills. Add any missing skill and select **Add to my vacancies**. For multiple pages, select **Import from all pages** and confirm your selection. Import vacancies with no recognized required skills individually. Previously imported vacancies retain local edits.
-3. To share a vacancy, open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
+3. To publish manually, disable automatic exchange and open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
 4. If the connection drops after publishing, check the catalog. You can link an existing catalog entry to your local record by its ID. If you cannot find the entry, you can explicitly confirm a retry. [Catalog sharing (in Russian)](blueprints/sharing.md)
 
 ### Reposts and filters
@@ -99,7 +109,7 @@ Open a vacancy to see **Publication history**. A recognized repost adds evidence
 
 ### Sign in to LinkedIn and browse jobs
 
-1. Open **Settings → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Setup requires Python 3.10+ with venv and pip or uv. LinkedIn and hh.ru share the installation.
+1. Open **Settings → Connections → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Setup requires Python 3.10+ with venv and pip or uv. LinkedIn and hh.ru share the installation.
 2. Select **Connect LinkedIn**. Sign in on the site in the Chromium window within five minutes. Complete any verification on the site. If the window stays open after sign-in, open the feed or Jobs in the same tab. Close the window to cancel.
 3. Select **Browse jobs** to open LinkedIn Jobs. To run a search, choose **Search jobs**, enter keywords or a link and select **Browse on LinkedIn**. Choose **Open in LinkedIn** in a preview or a saved vacancy to view the posting. Close Chromium when you finish browsing.
 
@@ -111,7 +121,7 @@ CareerAssist keeps one LinkedIn profile on this device. **Disconnect LinkedIn** 
 
 ### hh.ru status and messages
 
-Open **Settings → Job sites → hh.ru**. You can connect one account per site.
+Open **Settings → Connections → Job sites → hh.ru**. You can connect one account per site.
 
 The hh.ru integration is experimental. The [hh.ru applicant agreement](https://hh.ru/account/agreement) prohibits software that mimics applicant actions. Automation may result in account restrictions. Checks stop if the site requests verification or restricts access.
 
@@ -128,14 +138,13 @@ Partial checks continue on subsequent runs. Successful reconnection replaces the
 Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Review the suggested cases, keep at least one, and select **Compose text**. Drafts are assembled locally from your own material. After you send an application, mark the version you sent.
 
 - **Reading by section.** Hover over a mark to the left of a document to preview a section or click to jump to it. Use A− and A+ to adjust the font size. In a draft, select **Edit** to change the original text and **Read** to return to the formatted view.
-- **Ready to apply.** Under **Applications → Ready to apply**, review jobs ranked by fit, edit the tailored résumé and cover letter, copy them or save DOCX files. **Apply** opens the posting and immediately marks the application in your tracker. Complete submission on the employer’s site.
 
 ### Track replies and deadlines
 
 In **Applications**, set a status, a next action, and a due date. The app keeps the application history and sent versions, and the navigation shows actions due today or overdue while the app is open.
 
 - **Home** shows your collection, scheduled sources, queued jobs, and applications by status. The weekly summary below covers the last seven calendar days. Select a role to open the corresponding application in the tracker.
-- **Gmail replies.** Under **Settings → Gmail**, select **Sign in with Google**, choose an account in your browser and allow read access to Gmail. CareerAssist checks headers every ten minutes and marks matching applications as having a reply. It skips message bodies and attachments. Use **Applications → Gmail** to check for replies manually. Sign-in requires a build with a [configured Google client](blueprints/components.md#ответы-из-gmail).
+- **Gmail replies.** Under **Settings → Connections → Gmail**, select **Sign in with Google**, choose an account in your browser and allow read access to Gmail. CareerAssist checks headers every ten minutes and marks matching applications as having a reply. It skips message bodies and attachments. Use **Applications → Gmail** to check for replies manually. Sign-in requires a build with a [configured Google client](blueprints/components.md#ответы-из-gmail).
 
 ### Automatic applications
 
@@ -154,11 +163,11 @@ Open **Interview → HR screening** from a vacancy or application. Type notes or
 
 On Linux, **Record the call** in HR screening uses `ffmpeg` and `pactl` (from `pulseaudio-utils` on Ubuntu and Debian). It captures the microphone and all audio sent to the default output through PulseAudio or PipeWire's PulseAudio service. Tell the other participants before starting. **Stop and save recording** keeps the WAV in the application. You can transcribe or export it after restarting CareerAssist.
 
-Open **Settings → Interview transcription** and select **Install Whisper**. CareerAssist downloads the runtime and the multilingual `base` model to its local profile. Transcription works offline after installation. Use **Manual setup** to select an existing `whisper-cli` and `.bin` model. Leave the executable path blank if `whisper-cli` is already on your `PATH`. The transcript appears in the screening editor for review and saving. Export WAV files separately for transfer. The JSON backup includes saved screening text and analysis. [Whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases)
+Open **Settings → AI and transcription → Interview transcription** and select **Install Whisper**. CareerAssist downloads the runtime and the multilingual `base` model to its local profile. Transcription works offline after installation. Use the fields on the same card to select an existing `whisper-cli` and `.bin` model. Leave the executable path blank if `whisper-cli` is already on your `PATH`. The transcript appears in the screening editor for review and saving. Export WAV files separately for transfer. The JSON backup includes saved screening text and analysis. [Whisper.cpp releases](https://github.com/ggml-org/whisper.cpp/releases)
 
 ## Optional AI assistance
 
-Open **Settings → AI connection** to choose a provider for chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
+Open **Settings → AI and transcription → AI connection** to choose a provider for chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
 
 | Provider | Setup | Where the text is processed |
 |---|---|---|
@@ -179,7 +188,7 @@ To ask about a role, open the **Chat** tab on the vacancy and choose a provider.
 
 CareerAssist stores its SQLite database in your operating system’s user data directory. On Linux the path is `${XDG_DATA_HOME:-~/.local/share}/app.careerassist.desktop/careerassist.sqlite3`.
 
-Use **Backups → Save a backup** to export a portable JSON file. Keep it with your private documents. It includes your profile, preferences, applications, history, document versions, vacancy chats and catalog links. Export call recordings separately with **Save WAV…**.
+Use **Settings → General → Manage backups → Save a backup** to export a portable JSON file. Keep it with your private documents. It includes your profile, preferences, applications, history, document versions, vacancy chats and catalog links. Export call recordings separately with **Save WAV…**.
 
 > **Restoring a backup replaces the entire local collection and deletes saved call recordings.** Save a current backup and export your audio first. Select **Choose a backup to restore** and check the record counts before confirming. To add selected records to your collection, use [jobAssist JSON import](#import-experience).
 

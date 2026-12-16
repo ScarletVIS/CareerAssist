@@ -33,7 +33,7 @@ const labels = {
     location: "City or region", workFormat: "Preferred work arrangement",
     summary: "Career summary", skills: "Profile skills", add: "Add",
     remove: "Remove", save: "Save", profileSaved: "Profile saved",
-    saveBeforeImport: "Save your profile changes before importing a CV.",
+    saveBeforeImport: "Save your profile changes first.",
     applicationSaved: "Application saved", newApplication: "Add application", edit: "Edit",
     cancel: "Cancel", vacancy: "Vacancy", status: "Status", nextAction: "Next action",
     empty: "No applications yet", first: "Add an application and record what you plan to do next.",
@@ -126,20 +126,23 @@ async function showProfile(ctx, text) {
   picker.reset(profile.skills, ctx.library.skills);
   const draft = () => JSON.stringify([readFields(), picker.names, input.value]);
   let saved = draft();
+  function canLeave() {
+    if (!form.inert && draft() === saved) return true;
+    ctx.notice(text.saveBeforeImport);
+    return false;
+  }
   submitControls(form, text, async () => {
     const data = readFields();
     data.item.skills = picker.commit();
     await ctx.invoke("save_profile", data);
     saved = draft();
     ctx.notice(text.profileSaved);
+    if (ctx.isCurrent()) ctx.offerSearch?.(data.item, canLeave, true);
     await ctx.refresh?.();
   });
   ctx.content.append(form);
-  return () => {
-    if (!form.inert && draft() === saved) return true;
-    ctx.notice(text.saveBeforeImport);
-    return false;
-  };
+  ctx.offerSearch?.(profile, canLeave, false);
+  return canLeave;
 }
 
 function localDay(now) {

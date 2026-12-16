@@ -195,7 +195,7 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, recipient: &str) -> Re
         params![username, body_key, local, work.channel_id, work.post_url],
         |r| r.get(0),
     )?;
-    if unavailable || super::prepared_apply::tracker_blocks_source(&tx, &work.post_url)? {
+    if unavailable || super::workspace::tracker_blocks_source(&tx, &work.post_url)? {
         skip(
             &tx,
             work,

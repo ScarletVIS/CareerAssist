@@ -117,7 +117,12 @@ fn unix_seconds(time: SystemTime) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-fn cooldown(status: StatusCode, retry_after: Option<&str>, now: i64, jitter: i64) -> Option<i64> {
+pub(crate) fn cooldown(
+    status: StatusCode,
+    retry_after: Option<&str>,
+    now: i64,
+    jitter: i64,
+) -> Option<i64> {
     let header_until = retry_after.and_then(|value| {
         let value = value.trim();
         value

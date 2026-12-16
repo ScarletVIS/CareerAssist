@@ -1,16 +1,21 @@
 export function bindTaskNotifications({trigger, dialog, getLanguage}) {
   const doc = dialog.ownerDocument;
+  const view = doc.defaultView;
   const label = doc.getElementById("task-notifications-label");
   const badge = doc.getElementById("task-notifications-count");
   const title = doc.getElementById("task-notifications-title");
   const empty = doc.getElementById("task-notifications-empty");
   const list = doc.getElementById("task-notifications-list");
+  const update = doc.getElementById("update-notification");
+  const announcement = doc.getElementById("update-announcement");
+  const viewUpdate = doc.getElementById("view-update");
   const close = doc.getElementById("task-notifications-close");
   let entries = [];
+  let release = null;
   let formatTime;
 
-  function renderUnread() {
-    const unread = entries.filter(entry => entry.unread).length;
+  function renderState() {
+    const unread = entries.filter(entry => entry.unread).length + (release?.unread ? 1 : 0);
     const en = getLanguage() === "en";
     const heading = en ? "Notifications" : "Уведомления";
     const count = en ? `${unread} unread` : `новых ${unread}`;
@@ -18,15 +23,32 @@ export function bindTaskNotifications({trigger, dialog, getLanguage}) {
     badge.hidden = unread === 0;
     badge.textContent = unread > 99 ? "99+" : String(unread);
     trigger.setAttribute("aria-label", unread ? `${heading}, ${count}` : heading);
+    empty.hidden = Boolean(release) || entries.length > 0;
+    list.hidden = !entries.length;
+    update.hidden = !release;
+    const message = release
+      ? (en ? "CareerAssist update available" : "Доступно обновление CareerAssist") + " " + release.version : "";
+    if (announcement.textContent !== message) announcement.textContent = message;
   }
+
+  function setUpdate(notice) {
+    release = notice && {...notice, unread: !dialog.open};
+    renderState();
+  }
+
+  viewUpdate.onclick = () => {
+    if (!release) return;
+    dismiss(true);
+    release.open();
+  };
 
   function refreshLanguage() {
     const language = getLanguage();
     const en = language === "en";
-    renderUnread();
+    renderState();
     title.textContent = label.textContent;
     empty.textContent = en ? "No notifications yet." : "Пока нет уведомлений.";
-    close.textContent = en ? "Close" : "Закрыть";
+    close.setAttribute("aria-label", en ? "Close notifications" : "Закрыть уведомления");
     formatTime = new Intl.DateTimeFormat(language, {dateStyle: "short", timeStyle: "short"});
     for (const entry of entries) entry.updateCopy(en);
   }
@@ -47,7 +69,7 @@ export function bindTaskNotifications({trigger, dialog, getLanguage}) {
       action = doc.createElement("button");
       action.type = "button";
       action.onclick = () => {
-        dialog.close();
+        dismiss();
         open();
       };
       row.append(action);
@@ -64,26 +86,59 @@ export function bindTaskNotifications({trigger, dialog, getLanguage}) {
     entries.unshift({row, updateCopy, collection, unread: !dialog.open});
     updateCopy(getLanguage() === "en");
     list.prepend(row);
-    empty.hidden = true;
-    list.hidden = false;
-    renderUnread();
+    renderState();
   }
 
   function clear({keepGlobal = false} = {}) {
     entries = keepGlobal ? entries.filter(entry => !entry.collection) : [];
     list.replaceChildren(...entries.map(entry => entry.row));
-    empty.hidden = entries.length > 0;
-    list.hidden = !empty.hidden;
-    renderUnread();
+    if (!keepGlobal) release = null;
+    renderState();
   }
 
+  function position() {
+    if (!dialog.open) return;
+    const {top, bottom, left} = trigger.getBoundingClientRect();
+    const above = top >= 160 || top >= view.innerHeight - bottom;
+    const available = above ? top : view.innerHeight - bottom;
+    dialog.style.left = Math.max(8, Math.min(left, view.innerWidth - dialog.offsetWidth - 8)) + "px";
+    dialog.style.bottom = above ? view.innerHeight - top + 6 + "px" : "auto";
+    dialog.style.top = above ? "auto" : bottom + 6 + "px";
+    dialog.style.maxHeight = Math.max(0, available - 14) + "px";
+  }
+
+  function dismiss(returnFocus = false) {
+    dialog.close();
+    trigger.setAttribute("aria-expanded", "false");
+    if (returnFocus) trigger.focus();
+  }
+
+  function outside(event) {
+    if (dialog.open && !dialog.contains(event.target) && !trigger.contains(event.target)) dismiss();
+  }
+
+  doc.addEventListener("click", outside, true);
+  doc.addEventListener("focusin", outside);
+  doc.addEventListener("keydown", event => {
+    if (dialog.open && event.key === "Escape") {
+      event.preventDefault();
+      dismiss(true);
+    }
+  });
+  view.addEventListener("resize", position);
+  trigger.closest(".sidebar-sections")?.addEventListener("scroll", position);
+  if (view.ResizeObserver) new view.ResizeObserver(position).observe(trigger.parentElement);
   trigger.onclick = () => {
-    if (dialog.open) return;
-    dialog.showModal();
+    if (dialog.open) return dismiss(true);
+    dialog.show();
+    trigger.setAttribute("aria-expanded", "true");
+    list.scrollTop = 0;
+    if (release) release.unread = false;
     for (const entry of entries) entry.unread = false;
-    renderUnread();
+    renderState();
+    position();
   };
-  close.onclick = () => dialog.close();
+  close.onclick = () => dismiss(true);
   refreshLanguage();
-  return {push, clear, refreshLanguage};
+  return {push, clear, refreshLanguage, setUpdate};
 }

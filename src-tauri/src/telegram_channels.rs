@@ -1,10 +1,11 @@
 use crate::{
     Db,
     ai::vacancy::{AutomaticAnalysisError, AutomaticAnalysisOptions, analyze_telegram},
-    scheduled_sources::{Cancellation, CheckKind, Runs},
+    scheduled_sources::{Cancellation, CheckKind},
+    search_limits::Queues,
     store::{
-        intake::{Draft, Review},
-        scheduled_sources::Source,
+        intake::Review,
+        scheduled_sources::{CheckPhase, Provider, Source},
         telegram_channels::{self as channels, Channel, PostResult, ScanResult},
     },
     telegram, with_db,
@@ -152,11 +153,11 @@ fn now() -> i64 {
 }
 
 async fn process_pending<F>(
-    pending: Vec<Draft>,
+    pending: Vec<String>,
     mut report_progress: impl FnMut(usize, usize),
     result: &mut ImportResult,
     mut on_import: impl FnMut(),
-    mut process: impl FnMut(Draft) -> F,
+    mut process: impl FnMut(String, usize, usize) -> F,
 ) -> Option<String>
 where
     F: Future<Output = Result<PostResult, PostError>>,
@@ -166,7 +167,7 @@ where
     let mut first_error = None;
     report_progress(processed, total);
     for original in pending {
-        match process(original).await {
+        match process(original, processed, total).await {
             Ok(PostResult::Imported) => {
                 result.imported += 1;
                 on_import();
@@ -230,8 +231,34 @@ async fn run(
         }
     );
     let scans = app.state::<Scans>();
-    let Some(running) = scans.claim(channel, force).await? else {
-        return Ok(None);
+    // Legacy checks and manual scans use both stages. A scheduled download may
+    // run alongside analysis of an earlier batch from the same channel.
+    let analysis_key = format!("analysis:{channel}");
+    let _fetch_claim = if fetch {
+        let Some(claim) = scans.claim(channel, force).await? else {
+            return Ok(None);
+        };
+        Some(claim)
+    } else {
+        None
+    };
+    let _analysis_claim = if options.is_some() {
+        let Some(claim) = scans.claim(&analysis_key, force).await? else {
+            return Ok(None);
+        };
+        Some(claim)
+    } else {
+        None
+    };
+    let queues = app.state::<Queues>();
+    let permit = if fetch {
+        let permit = queues.fetch(Provider::Telegram, force).await;
+        if let ScanMode::Source { stop, .. } = mode {
+            stop.phase(CheckPhase::Fetching);
+        }
+        Some(permit)
+    } else {
+        None
     };
     let Some(check) = with_db(app.state(), |conn| {
         if mode.cancelled() {
@@ -249,7 +276,7 @@ async fn run(
     };
     let mut result = ImportResult::default();
     if fetch {
-        let network = telegram::channel_vacancies(&check.channel).await;
+        let network = telegram::channel_vacancies(&queues, &check.channel).await;
         let Some(scan) = with_db(app.state(), |conn| {
             if mode.cancelled() {
                 return Ok(None);
@@ -269,23 +296,25 @@ async fn run(
         result.scan = scan;
         result.error = network.err();
     }
+    drop(permit);
     let Some(options) = options.filter(|_| mode.allows_analysis(check.id)) else {
         return Ok(Some(result));
     };
-    let pending = with_db(app.state(), |conn| match mode {
-        ScanMode::Source { limit, .. } => channels::pending_for_source(conn, &check, limit),
-        _ => channels::pending(conn, channel),
+    let limit = match mode {
+        ScanMode::Source { limit, .. } => Some(limit),
+        _ => None,
+    };
+    let pending = with_db(app.state(), |conn| {
+        channels::pending_urls(conn, &check, limit)
     })?;
+    let queues = &*queues;
     let check = &check;
-    let runs = app.state::<Runs>();
-    let analysis = &runs.analysis;
     let mode = &mode;
     let error = process_pending(
         pending,
         |processed, total| {
-            running.update(processed, total);
-            if let ScanMode::Source { stop, .. } = mode {
-                stop.report_analysis(processed, total);
+            if let Some(running) = &_fetch_claim {
+                running.update(processed, total);
             }
         },
         &mut result,
@@ -294,27 +323,34 @@ async fn run(
                 **total += 1;
             }
         },
-        |original| async move {
-            let request = analysis.lock().await;
-            if let ScanMode::Source { stop, .. } = mode
-                && !stop.uses_current_analysis_settings()
-            {
-                return Err(PostError::Cancelled);
-            }
-            if !with_db(app.state(), |conn| {
-                if mode.cancelled() {
-                    return Ok(false);
+        |url, processed, total| async move {
+            let request = if let ScanMode::Source { stop, .. } = mode {
+                stop.phase(CheckPhase::WaitingAnalysis);
+                let Some(request) = stop.analysis_slot(queues, force).await else {
+                    return Err(PostError::Cancelled);
+                };
+                if !stop.uses_current_analysis_settings() {
+                    return Err(PostError::Cancelled);
                 }
-                channels::is_pending(conn, check, &original.url)
+                stop.report_analysis(processed, total);
+                request
+            } else {
+                queues.analysis_slot(force).await
+            };
+            let Some(original) = with_db(app.state(), |conn| {
+                if mode.cancelled() {
+                    return Ok(None);
+                }
+                channels::pending_draft(conn, check, &url)
             })
             .map_err(PostError::Stop)?
-            {
+            else {
                 return if mode.cancelled() {
                     Err(PostError::Cancelled)
                 } else {
                     Ok(PostResult::Existing)
                 };
-            }
+            };
             let analysis = analyze_telegram(app, options, &original, language).await;
             drop(request);
             let analysis = match analysis {
@@ -354,7 +390,7 @@ async fn run(
     if let Some(error) = error {
         if !matches!(mode, ScanMode::Source { .. }) {
             let _ = with_db(app.state(), |conn| {
-                channels::record_check(conn, check, now(), Some(&error))
+                channels::record_analysis_error(conn, check, &error)
             });
         }
         result.analysis_failed = true;
@@ -389,6 +425,22 @@ pub(crate) async fn run_source(
     .await
 }
 
+fn directory_preview_url(channel: &str) -> Result<String, String> {
+    // Use the same bundled entries as the picker. Never accept an arbitrary URL from the webview.
+    const DIRECTORY: &str = include_str!("../../desktop/components/telegram-directory-data.mjs");
+    if telegram::channel_name(channel)? != channel
+        || !DIRECTORY.contains(&format!(r#"{{channel: "{channel}","#))
+    {
+        return Err("Канал не найден в каталоге. / Channel not found in the directory.".into());
+    }
+    Ok(format!("https://t.me/s/{channel}"))
+}
+
+#[tauri::command]
+pub(crate) async fn open_telegram_directory_channel(channel: String) -> Result<(), String> {
+    crate::browser_link::open(&directory_preview_url(&channel)?).await
+}
+
 #[tauri::command]
 pub(crate) fn telegram_channels(app: AppHandle) -> Result<Vec<ChannelStatus>, String> {
     let channels = with_db(app.state(), |conn| channels::list(conn))?;
@@ -412,7 +464,10 @@ pub(crate) fn save_telegram_channel(
     enabled: bool,
 ) -> Result<Channel, String> {
     with_db(db, |conn| {
-        channels::save(conn, &input, interval_minutes, &filter, enabled)
+        let tx = conn.transaction()?;
+        let saved = channels::save(&tx, &input, interval_minutes, &filter, enabled)?;
+        tx.commit()?;
+        Ok(saved)
     })
 }
 
@@ -473,6 +528,24 @@ mod tests {
     use std::{future::ready, path::Path};
 
     #[test]
+    fn directory_preview_only_opens_listed_channel_handles() {
+        assert_eq!(
+            directory_preview_url("theyseeku").unwrap(),
+            "https://t.me/s/theyseeku"
+        );
+        for invalid in [
+            "channel_not_in_directory",
+            "theyseek",
+            "@theyseeku",
+            "https://t.me/s/theyseeku",
+            "theyseeku/123",
+            "theyseeku?redirect=other",
+        ] {
+            assert!(directory_preview_url(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn one_check_per_channel_can_run_at_a_time() {
         let scans = Scans::default();
         let first = scans.try_claim("engineers").unwrap().unwrap();
@@ -512,31 +585,22 @@ mod tests {
         let mut result = ImportResult::default();
         let mut attempted = Vec::new();
         let drafts =
-            ["malformed", "vacancy", "announcement", "offline", "later"].map(|title| Draft {
-                title: title.into(),
-                company: String::new(),
-                skills: Vec::new(),
-                description: String::new(),
-                url: String::new(),
-                application_url: None,
-                published_at: None,
-                metadata: None,
-            });
+            ["malformed", "vacancy", "announcement", "offline", "later"].map(str::to_owned);
 
         let error = process_pending(
             Vec::from(drafts),
             |processed, total| running.update(processed, total),
             &mut result,
             || {},
-            |draft| {
-                let outcome = match draft.title.as_str() {
+            |draft, _, _| {
+                let outcome = match draft.as_str() {
                     "malformed" => Err(PostError::Retry("Malformed result".into())),
                     "vacancy" => Ok(PostResult::Imported),
                     "announcement" => Ok(PostResult::Skipped),
                     "offline" => Err(PostError::Stop("Unavailable provider".into())),
                     _ => panic!("The provider should receive no more posts"),
                 };
-                attempted.push(draft.title);
+                attempted.push(draft);
                 ready(outcome)
             },
         )

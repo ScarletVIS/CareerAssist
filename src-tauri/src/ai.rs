@@ -5,18 +5,25 @@ mod codex;
 pub(crate) mod cv;
 pub(crate) mod experience;
 mod http;
+pub(crate) mod telegram_search;
 pub(crate) mod vacancy;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{RwLock, RwLockWriteGuard};
 
 const MAX_DRAFT: usize = 32_000;
 const MAX_RESULT: usize = 64_000;
 const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 const IMPORT_OUTPUT_TOKENS: u32 = 8192;
-static REQUEST: Mutex<()> = Mutex::const_new(());
+// Source analyses share read access within their configured queue limit.
+// Interactive requests and account changes retain exclusive access.
+static REQUEST: RwLock<()> = RwLock::const_new(());
+pub(crate) async fn scheduled_request() -> tokio::sync::RwLockReadGuard<'static, ()> {
+    REQUEST.read().await
+}
+
 const REQUEST_BUSY: &str = "Запрос уже выполняется. / A request is already running.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -33,16 +40,19 @@ enum RequestMode<'a> {
 }
 
 impl RequestMode<'_> {
-    async fn acquire(self, requests: &Mutex<()>) -> Result<MutexGuard<'_, ()>, &'static str> {
+    async fn acquire(
+        self,
+        requests: &RwLock<()>,
+    ) -> Result<RwLockWriteGuard<'_, ()>, &'static str> {
         match self {
-            Self::Try => requests.try_lock().map_err(|_| REQUEST_BUSY),
-            Self::Wait => Ok(requests.lock().await),
+            Self::Try => requests.try_write().map_err(|_| REQUEST_BUSY),
+            Self::Wait => Ok(requests.write().await),
             Self::WaitWithProgress(report) => {
-                let request = match requests.try_lock() {
+                let request = match requests.try_write() {
                     Ok(request) => request,
                     Err(_) => {
                         report(RequestProgress::Waiting);
-                        requests.lock().await
+                        requests.write().await
                     }
                 };
                 report(RequestProgress::Generating);
@@ -306,13 +316,13 @@ pub(crate) async fn ai_claude_code_account(
 
 #[tauri::command]
 pub(crate) async fn ai_login_claude_code(app: AppHandle) -> Result<(), String> {
-    let _session = REQUEST.try_lock().map_err(|_| REQUEST_BUSY)?;
+    let _session = REQUEST.try_write().map_err(|_| REQUEST_BUSY)?;
     claude_code::login(&claude_dir(&app)?).await
 }
 
 #[tauri::command]
 pub(crate) async fn ai_logout_claude_code(app: AppHandle) -> Result<(), String> {
-    let _session = REQUEST.try_lock().map_err(|_| REQUEST_BUSY)?;
+    let _session = REQUEST.try_write().map_err(|_| REQUEST_BUSY)?;
     claude_code::logout(&claude_dir(&app)?).await
 }
 
@@ -328,7 +338,7 @@ pub(crate) async fn ai_codex_models(app: AppHandle) -> Result<Vec<codex::CodexMo
 
 #[tauri::command]
 pub(crate) async fn ai_login_codex(app: AppHandle) -> Result<(), String> {
-    let _login = REQUEST.try_lock().map_err(
+    let _login = REQUEST.try_write().map_err(
         |_| "Дождитесь завершения текущей операции. / Wait for the current operation to finish.",
     )?;
     codex::login(&codex_dir(&app)?).await
@@ -336,7 +346,7 @@ pub(crate) async fn ai_login_codex(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) async fn ai_logout_codex(app: AppHandle) -> Result<(), String> {
-    let _session = REQUEST.try_lock().map_err(
+    let _session = REQUEST.try_write().map_err(
         |_| "Дождитесь завершения текущей операции. / Wait for the current operation to finish.",
     )?;
     codex::logout(&codex_dir(&app)?).await
@@ -348,7 +358,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn chat_waits_for_a_busy_model_slot_and_background_can_defer() {
-        let requests = Mutex::new(());
+        let requests = RwLock::new(());
         let background = RequestMode::Try.acquire(&requests).await.unwrap();
         assert_eq!(
             RequestMode::Try.acquire(&requests).await.unwrap_err(),
@@ -371,7 +381,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn queued_generation_reports_waiting_and_starts_when_the_slot_is_released() {
-        let requests = Mutex::new(());
+        let requests = RwLock::new(());
         let background = RequestMode::Try.acquire(&requests).await.unwrap();
         let (send, mut progress) = tokio::sync::mpsc::unbounded_channel();
         let report = |phase| send.send(phase).unwrap();

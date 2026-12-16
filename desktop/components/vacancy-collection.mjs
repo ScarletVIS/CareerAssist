@@ -24,7 +24,7 @@ function button(label, action, className) {
   return control;
 }
 
-export function createVacancyAddMenu({lang, add, paste, importFile, openCatalog}) {
+export function createVacancyAddMenu({lang, add, paste, importFile}) {
   const t = key => text(lang, key);
   const element = node("div", null, "vacancy-add-menu");
   const options = node("div", null, "vacancy-add-options");
@@ -62,7 +62,7 @@ export function createVacancyAddMenu({lang, add, paste, importFile, openCatalog}
     }, {signal});
   }
 
-  for (const [label, action] of [[t("newJob"), add], [t("intake"), paste], [t("importJob"), importFile], [t("catalog"), openCatalog]]) {
+  for (const [label, action] of [[t("newJob"), add], [t("intake"), paste], [t("importJob"), importFile]]) {
     options.append(button(label, () => {
       close();
       trigger.focus();

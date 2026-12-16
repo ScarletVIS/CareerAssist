@@ -231,7 +231,6 @@ function setupTracker(t, items, options = {}) {
   const ctx = {...ui, lang: "en", isCurrent: () => true, applicationView,
     library: {vacancies: [{id: 1, title: "Local engineer", company: "Example"}]},
     loadHhState: async () => state, syncHh: async () => state,
-    openHhSettings: () => calls.push("settings"),
     openHhVacancy: (...args) => calls.push(args),
     registerHhRefresh: listener => { refresh = listener; },
     invoke: async (command, args) => {
@@ -263,8 +262,8 @@ test("tracker attaches each matching conversation to one local task and preserve
   assert.ok(ui.contentWith("Hi 6"));
   assert.ok(!ui.contentWith("Hi 4"));
   assert.ok(!ui.button("Edit"));
-  ui.button("Manage hh.ru", ui.toolbar).onclick();
-  assert.equal(ui.calls.at(-1), "settings");
+  assert.equal(ui.button("Manage hh.ru", ui.toolbar), undefined);
+  assert.ok(!ui.button("Refresh hh.ru", ui.toolbar).hidden);
 });
 
 test("tracker shows site-only entries without a local vacancy and returns to the requested conversation", async t => {
@@ -328,6 +327,17 @@ test("tracker reloads the cache on failed manual sync, retaining the selection a
   assert.ok(ui.find(node => node.textContent?.includes("Sign in to hh.ru again")));
 });
 
+test("the disconnected tracker only offers adding an application in either language", async t => {
+  const ui = setupTracker(t, [], {loadHhState: async () => ({connected:false, items:[]})});
+  for (const [lang, add] of [["ru", "Добавить отклик"], ["en", "Add application"]]) {
+    ui.ctx.lang = lang;
+    ui.toolbar.replaceChildren();
+    await ui.show();
+    const buttons = ui.tree(ui.toolbar).filter(node => node.tagName === "button" && !node.hidden);
+    assert.deepEqual(buttons.map(node => node.textContent), [add]);
+  }
+});
+
 test("local tasks stay usable when hh.ru cannot load or has been disconnected", async t => {
   const ui = setupTracker(t, [], {loadHhState: async () => { throw new Error("Unavailable"); }});
   ui.tasks.push({vacancyId: 1, status: "interview"});
@@ -335,7 +345,7 @@ test("local tasks stay usable when hh.ru cannot load or has been disconnected", 
   assert.ok(ui.contentWith("Unavailable"));
   assert.ok(ui.button("Edit"));
   await ui.refresh({connected: false, items: []});
-  assert.ok(ui.button("Connect hh.ru", ui.toolbar));
+  assert.equal(ui.button("Connect hh.ru", ui.toolbar), undefined);
   assert.ok(ui.button("Refresh hh.ru", ui.toolbar).hidden);
   assert.equal(ui.choices().length, 1);
   assert.ok(ui.contentWith("Interview"));

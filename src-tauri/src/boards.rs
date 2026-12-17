@@ -72,7 +72,8 @@ pub(crate) fn publication_day(value: &Value) -> Option<String> {
 
 pub(crate) fn plain(html: &str) -> String {
     let doc = dom_query::Document::fragment(html);
-    doc.select("script, style").remove();
+    doc.select("script, style, template, noscript, iframe, [hidden], [aria-hidden='true']")
+        .remove();
     doc.formatted_text().trim().to_owned()
 }
 

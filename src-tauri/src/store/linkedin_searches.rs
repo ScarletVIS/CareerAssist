@@ -1,23 +1,79 @@
 use super::catalog::NOT_IMPORTED;
 use super::{Result, intake::Draft};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 const NOT_FOUND: &str = "Поиск LinkedIn не найден. / LinkedIn search not found.";
 const CHECKPOINT_LIMIT: usize = 200;
 const INBOX_LIMIT: usize = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LinkedinMode {
+    #[default]
+    Public,
+    Account,
+    Recommendations,
+}
+
+impl LinkedinMode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Account => "account",
+            Self::Recommendations => "recommendations",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for LinkedinMode {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        match value.as_str()? {
+            "public" => Ok(Self::Public),
+            "account" => Ok(Self::Account),
+            "recommendations" => Ok(Self::Recommendations),
+            _ => Err(rusqlite::types::FromSqlError::InvalidType),
+        }
+    }
+}
+
+pub(crate) fn mode(conn: &Connection, id: i64) -> Result<LinkedinMode> {
+    conn.query_row(
+        "SELECT linkedin_mode FROM linkedin_search WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| NOT_FOUND.into())
+}
+
+pub(super) fn require_connection(conn: &Connection, mode: LinkedinMode) -> Result<()> {
+    if mode != LinkedinMode::Public
+        && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM linkedin_connection
+          WHERE singleton=1 AND needs_login=0 AND trim(profile)<>'')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(crate::linkedin_browser::LOGIN.into());
+    }
+    Ok(())
+}
+
 fn list_query() -> String {
     format!("SELECT s.id,s.input,s.interval_minutes,s.result_limit,s.enabled,
     CASE WHEN s.enabled=1 THEN MAX(s.next_at,c.blocked_until) ELSE s.next_at END,s.last_error,
-    (SELECT count(*) FROM linkedin_search_post p WHERE p.search_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED})
+    (SELECT count(*) FROM linkedin_search_post p WHERE p.search_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED}),
+    s.linkedin_mode
     FROM linkedin_search s CROSS JOIN linkedin_cooldown c")
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Search {
+    pub(crate) linkedin_mode: LinkedinMode,
     id: i64,
     input: String,
     interval_minutes: i64,
@@ -29,6 +85,7 @@ pub(crate) struct Search {
 }
 
 pub(crate) struct Claim {
+    pub(crate) linkedin_mode: LinkedinMode,
     pub(crate) id: i64,
     pub(crate) input: String,
     pub(crate) limit: u32,
@@ -55,6 +112,7 @@ fn read_search(row: &rusqlite::Row<'_>) -> rusqlite::Result<Search> {
         next_at: row.get(5)?,
         last_error: last_check_error(row.get(6)?),
         pending: row.get(7)?,
+        linkedin_mode: row.get(8)?,
     })
 }
 
@@ -75,6 +133,7 @@ pub(crate) fn list(conn: &Connection) -> Result<Vec<Search>> {
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+#[cfg(test)]
 pub(crate) fn save(
     conn: &Connection,
     id: Option<i64>,
@@ -84,9 +143,52 @@ pub(crate) fn save(
     enabled: bool,
     now: i64,
 ) -> Result<Search> {
+    save_with_mode(conn, id, input, interval_minutes, limit, enabled, now, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_with_mode(
+    conn: &Connection,
+    id: Option<i64>,
+    input: &str,
+    interval_minutes: i64,
+    limit: u32,
+    enabled: bool,
+    now: i64,
+    requested: Option<LinkedinMode>,
+) -> Result<Search> {
     let input = input.trim();
-    if input.is_empty() || input.len() > 4096 || input.chars().any(char::is_control) {
-        return Err("Введите запрос LinkedIn. / Enter a LinkedIn search query.".into());
+    let previous = id
+        .map(|id| -> Result<_> {
+            conn.query_row(
+                "SELECT linkedin_mode,input FROM linkedin_search WHERE id=?1",
+                [id],
+                |row| Ok((row.get::<_, LinkedinMode>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| NOT_FOUND.into())
+        })
+        .transpose()?;
+    let mode = requested
+        .or_else(|| previous.as_ref().map(|(mode, _)| *mode))
+        .unwrap_or_default();
+    let recommendations = mode == LinkedinMode::Recommendations;
+    // Only legacy public searches support replacing the query in place.
+    if let Some((old, query)) = previous
+        && ((old == LinkedinMode::Recommendations) != recommendations
+            || (query != input && (old != LinkedinMode::Public || mode != LinkedinMode::Public)))
+    {
+        return Err("Создайте новый источник для другого запроса. / Add a new source for a different query.".into());
+    }
+    if recommendations {
+        if !input.is_empty() {
+            return Err("Оставьте запрос пустым для рекомендаций LinkedIn. / Leave the query empty for LinkedIn recommendations.".into());
+        }
+    } else {
+        crate::linkedin::search_url(input, limit)?;
+    }
+    if enabled {
+        require_connection(conn, mode)?;
     }
     if !(30..=10_080).contains(&interval_minutes) {
         return Err("Укажите интервал от 30 минут до 7 суток. / Enter an interval from 30 minutes to 7 days.".into());
@@ -99,21 +201,22 @@ pub(crate) fn save(
         Some(id) => {
             conn.execute(
                 "UPDATE linkedin_search SET input=?2,interval_minutes=?3,result_limit=?4,enabled=?5,
-                   next_at=CASE WHEN input<>?2 OR interval_minutes<>?3 OR enabled<>?5 THEN ?6 ELSE next_at END,
-                   last_error=CASE WHEN input<>?2 THEN NULL ELSE last_error END,
-                   checkpoint=CASE WHEN input<>?2 THEN '[]' ELSE checkpoint END,
-                   staged=CASE WHEN input<>?2 THEN '[]' ELSE staged END,
+                   linkedin_mode=?7,stopped=CASE WHEN ?5 THEN 0 ELSE stopped END,
+                   next_at=CASE WHEN input<>?2 OR linkedin_mode<>?7 OR interval_minutes<>?3 OR enabled<>?5 OR (?5 AND stopped=1) THEN ?6 ELSE next_at END,
+                   last_error=CASE WHEN input<>?2 OR linkedin_mode<>?7 OR (?5 AND enabled=0 AND ?7<>'public') THEN NULL ELSE last_error END,
+                   checkpoint=CASE WHEN input<>?2 OR linkedin_mode<>?7 THEN '[]' ELSE checkpoint END,
+                   staged=CASE WHEN input<>?2 OR linkedin_mode<>?7 THEN '[]' ELSE staged END,
                    revision=revision+1
-                 WHERE id=?1 AND (input<>?2 OR interval_minutes<>?3 OR result_limit<>?4 OR enabled<>?5)",
-                params![id, input, interval_minutes, limit, enabled, next_at],
+                 WHERE id=?1 AND (input<>?2 OR linkedin_mode<>?7 OR interval_minutes<>?3 OR result_limit<>?4 OR enabled<>?5 OR (?5 AND stopped=1))",
+                params![id, input, interval_minutes, limit, enabled, next_at, mode.key()],
             )?;
             id
         }
         None => {
             conn.execute(
-                "INSERT INTO linkedin_search(input,interval_minutes,result_limit,enabled,next_at)
-                 VALUES(?1,?2,?3,?4,?5)",
-                params![input, interval_minutes, limit, enabled, next_at],
+                "INSERT INTO linkedin_search(input,interval_minutes,result_limit,enabled,next_at,linkedin_mode)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![input, interval_minutes, limit, enabled, next_at, mode.key()],
             )?;
             conn.last_insert_rowid()
         }
@@ -140,7 +243,7 @@ pub(crate) fn due(conn: &Connection, now: i64) -> Result<Vec<i64>> {
 pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Result<Option<Claim>> {
     let entry = conn
         .query_row(
-            "SELECT s.input,s.result_limit,s.revision,s.checkpoint,s.staged
+            "SELECT s.input,s.result_limit,s.revision,s.checkpoint,s.staged,s.linkedin_mode
              FROM linkedin_search s CROSS JOIN linkedin_cooldown c
              WHERE s.id=?1 AND (?3 OR (s.enabled=1 AND s.next_at<=?2 AND c.blocked_until<=?2))",
             params![id, now, manual],
@@ -151,25 +254,29 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
                     row.get(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
     entry
-        .map(|(input, limit, revision, checkpoint, staged)| {
-            let checkpoint_order: Vec<String> = serde_json::from_str(&checkpoint)?;
-            let staged_order: Vec<String> = serde_json::from_str(&staged)?;
-            Ok(Claim {
-                id,
-                input,
-                limit,
-                revision,
-                checkpoint: checkpoint_order.iter().cloned().collect(),
-                staged: staged_order.iter().cloned().collect(),
-                checkpoint_order,
-                staged_order,
-            })
-        })
+        .map(
+            |(input, limit, revision, checkpoint, staged, linkedin_mode)| {
+                let checkpoint_order: Vec<String> = serde_json::from_str(&checkpoint)?;
+                let staged_order: Vec<String> = serde_json::from_str(&staged)?;
+                Ok(Claim {
+                    linkedin_mode,
+                    id,
+                    input,
+                    limit,
+                    revision,
+                    checkpoint: checkpoint_order.iter().cloned().collect(),
+                    staged: staged_order.iter().cloned().collect(),
+                    checkpoint_order,
+                    staged_order,
+                })
+            },
+        )
         .transpose()
 }
 
@@ -262,6 +369,7 @@ pub(crate) fn reuse_descriptions(conn: &Connection, rows: &mut [Draft]) -> Resul
 
 #[derive(Clone)]
 pub(crate) struct Detail {
+    pub(crate) linkedin_mode: LinkedinMode,
     pub(crate) search_id: i64,
     pub(crate) draft: Draft,
     post_id: i64,
@@ -308,7 +416,15 @@ pub(crate) fn resume_details_first(conn: &Connection, now: i64) -> Result<bool> 
 // Called by the worker while holding the shared request lock. Consume only
 // expired cooldowns, so the next scheduled search gets its turn as well.
 pub(crate) fn take_detail(conn: &Connection, now: i64) -> Result<Option<Detail>> {
-    let detail = next_detail(conn, now)?;
+    take_eligible_detail(conn, now, false)
+}
+
+pub(crate) fn take_public_detail(conn: &Connection, now: i64) -> Result<Option<Detail>> {
+    take_eligible_detail(conn, now, true)
+}
+
+fn take_eligible_detail(conn: &Connection, now: i64, public_only: bool) -> Result<Option<Detail>> {
+    let detail = next_eligible_detail(conn, now, public_only)?;
     if detail.is_some() && blocked_until(conn)? > 0 {
         conn.execute(
             "UPDATE linkedin_cooldown SET blocked_until=0 WHERE id=1 AND blocked_until<=?1",
@@ -319,16 +435,21 @@ pub(crate) fn take_detail(conn: &Connection, now: i64) -> Result<Option<Detail>>
 }
 
 pub(crate) fn next_detail(conn: &Connection, now: i64) -> Result<Option<Detail>> {
+    next_eligible_detail(conn, now, false)
+}
+
+fn next_eligible_detail(conn: &Connection, now: i64, public_only: bool) -> Result<Option<Detail>> {
     if blocked_until(conn)? > now {
         return Ok(None);
     }
     // A deferred URL stays ahead of jobs discovered after the deferral.
     let mut stmt = conn.prepare(&format!(
-        "SELECT p.id,p.search_id,p.url,p.draft,s.revision,p.attempted_at,p.detail_order {}
+        "SELECT p.id,p.search_id,p.url,p.draft,s.revision,p.attempted_at,p.detail_order,s.linkedin_mode {}
+         AND (NOT ?2 OR s.linkedin_mode='public')
          ORDER BY p.detail_order,p.id",
         eligible_details()
     ))?;
-    let mut rows = stmt.query([now])?;
+    let mut rows = stmt.query(params![now, public_only])?;
     while let Some(row) = rows.next()? {
         let url: String = row.get(2)?;
         let encoded: String = row.get(3)?;
@@ -350,6 +471,7 @@ pub(crate) fn next_detail(conn: &Connection, now: i64) -> Result<Option<Detail>>
             revision: row.get(4)?,
             attempted_at: row.get(5)?,
             detail_order: row.get(6)?,
+            linkedin_mode: row.get(7)?,
         }));
     }
     Ok(None)
@@ -378,6 +500,54 @@ pub(crate) fn detail_active(conn: &Connection, detail: &Detail, now: i64) -> Res
     )?)
 }
 
+// A verification page is not a failed description. Keep the posting eligible
+// for the user's next run, and ignore stale responses after an edit or stop.
+pub(crate) fn pause_for_captcha(
+    conn: &mut Connection,
+    detail: &Detail,
+    now: i64,
+    retry_at: Option<i64>,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let active = detail_active(&tx, detail, now)?;
+    if active {
+        tx.execute(
+            "UPDATE linkedin_search SET enabled=0,last_error=?2,revision=revision+1 WHERE id=?1",
+            params![detail.search_id, crate::linkedin::CAPTCHA],
+        )?;
+    }
+    // The provider deadline still applies if the source was removed in flight.
+    if let Some(until) = retry_at {
+        block_until(&tx, until)?;
+    }
+    tx.commit()?;
+    Ok(active)
+}
+
+pub(crate) fn pause_for_login(conn: &Connection, id: i64, error: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE linkedin_search SET enabled=0,last_error=?2,revision=revision+1
+         WHERE id=?1 AND linkedin_mode<>'public'",
+        params![id, error],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn pause_detail_for_login(
+    conn: &mut Connection,
+    detail: &Detail,
+    now: i64,
+    error: &str,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if detail.linkedin_mode == LinkedinMode::Public || !detail_active(&tx, detail, now)? {
+        return Ok(false);
+    }
+    pause_for_login(&tx, detail.search_id, error)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub(crate) fn finish_detail(conn: &mut Connection, detail: &Detail, now: i64) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !detail_active(&tx, detail, now)? {
@@ -385,16 +555,16 @@ pub(crate) fn finish_detail(conn: &mut Connection, detail: &Detail, now: i64) ->
     }
     let draft = &detail.draft;
     if draft.description.trim().is_empty() {
-        // Also defer other eligible copies of this same unavailable posting.
+        // A failed public lookup can still succeed through the connected account.
         // A 429 is handled separately: never mark the interrupted URL attempted.
         tx.execute(
             &format!(
                 "UPDATE linkedin_search_post SET attempted_at=?1,
                       detail_order=(SELECT MAX(detail_order)+1 FROM linkedin_search_post)
-                      WHERE id IN (SELECT p.id {} AND p.url=?2)",
+                      WHERE id IN (SELECT p.id {} AND p.url=?2 AND (s.linkedin_mode='public')=?3)",
                 eligible_details()
             ),
-            params![now, draft.url],
+            params![now, draft.url, detail.linkedin_mode == LinkedinMode::Public],
         )?;
     } else {
         super::publications::observe_known(&tx, draft)?;
@@ -466,10 +636,14 @@ pub(crate) fn finish_scan(
     }: Scan<'_>,
 ) -> Result<Option<ScanResult>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pause = error == Some(crate::linkedin::CAPTCHA)
+        || (claim.linkedin_mode != LinkedinMode::Public
+            && error == Some(crate::linkedin_browser::LOGIN));
     if tx.execute(
-        "UPDATE linkedin_search SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1
+        "UPDATE linkedin_search SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1,
+            enabled=CASE WHEN ?5 THEN 0 ELSE enabled END
          WHERE id=?3 AND revision=?4",
-        params![now, error, claim.id, claim.revision],
+        params![now, error, claim.id, claim.revision, pause],
     )? == 0
     {
         return Ok(None);

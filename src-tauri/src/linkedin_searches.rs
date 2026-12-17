@@ -1,7 +1,11 @@
 use crate::{
-    Db, linkedin,
+    Db,
+    browser_engine::Provider,
+    linkedin, linkedin_browser,
     scheduled_sources::Cancellation,
-    store::linkedin_searches::{self as searches, Search},
+    site_alerts::{self, Action},
+    source_requests::RequestMode,
+    store::linkedin_searches::{self as searches, LinkedinMode, Search},
     with_db,
 };
 use reqwest::Url;
@@ -51,6 +55,14 @@ fn record_rate_limit(app: &AppHandle, until: i64, has_rows: bool) -> Result<Stri
     Ok(message.into())
 }
 
+fn record_captcha(app: &AppHandle, until: Option<i64>) -> Result<(), String> {
+    app.state::<Runs>().pause_details(now());
+    if let Some(until) = until {
+        with_db(app.state(), |conn| searches::block_until(conn, until))?;
+    }
+    Ok(())
+}
+
 fn record_failure(
     app: &AppHandle,
     error: linkedin::SearchError,
@@ -59,6 +71,10 @@ fn record_failure(
     match error {
         linkedin::SearchError::Storage(message) => Err(message),
         linkedin::SearchError::RateLimited(until) => record_rate_limit(app, until, has_rows),
+        linkedin::SearchError::Captcha(until) => {
+            record_captcha(app, until)?;
+            Ok(linkedin::CAPTCHA.into())
+        }
         linkedin::SearchError::Failure(message) => {
             if message == linkedin::ACCESS {
                 app.state::<Runs>().pause_details(now());
@@ -74,12 +90,15 @@ async fn fetch(
     limit: u32,
     checkpoint: &HashSet<String>,
     staged: &HashSet<String>,
+    mode: RequestMode,
 ) -> Result<linkedin::SearchResult, String> {
     let streak = with_db(app.state(), |conn| searches::rate_limit_streak(conn))?;
     let reset = || with_db(app.state(), |conn| searches::reset_rate_limit_streak(conn));
-    match linkedin::search(url, limit, checkpoint, staged, streak, reset).await {
+    match linkedin::search(url, limit, checkpoint, staged, streak, mode, reset).await {
         Ok(mut result) => {
-            if let Some(until) = result.retry_at {
+            if result.message.as_deref() == Some(linkedin::CAPTCHA) {
+                record_captcha(app, result.retry_at)?;
+            } else if let Some(until) = result.retry_at {
                 result.message = Some(record_rate_limit(app, until, !result.rows.is_empty())?);
             } else if result.message.as_deref() == Some(linkedin::ACCESS) {
                 app.state::<Runs>().pause_details(now());
@@ -93,6 +112,13 @@ async fn fetch(
     }
 }
 
+fn captcha_requested(fetched: &Result<linkedin::SearchResult, String>) -> bool {
+    match fetched {
+        Ok(result) => result.message.as_deref() == Some(linkedin::CAPTCHA),
+        Err(message) => message == linkedin::CAPTCHA,
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn linkedin_vacancies(
     app: AppHandle,
@@ -103,7 +129,11 @@ pub(crate) async fn linkedin_vacancies(
     let runs = app.state::<Runs>();
     let _run = runs.request.try_lock().map_err(|_| BUSY)?;
     let empty = HashSet::new();
-    fetch(&app, url, limit, &empty, &empty).await
+    let fetched = fetch(&app, url, limit, &empty, &empty, RequestMode::Manual).await;
+    if captcha_requested(&fetched) {
+        site_alerts::captcha(&app, Provider::Linkedin, Action::Import);
+    }
+    fetched
 }
 
 fn newest_first(mut url: Url) -> Url {
@@ -117,6 +147,47 @@ fn newest_first(mut url: Url) -> Url {
         .extend_pairs(params)
         .append_pair("sortBy", "DD");
     url
+}
+
+enum Target {
+    Public(Url),
+    Browser(String),
+}
+
+fn target(mode: LinkedinMode, input: &str, limit: u32) -> Result<Target, &'static str> {
+    match mode {
+        LinkedinMode::Recommendations => Ok(Target::Browser(linkedin_browser::RECOMMENDED.into())),
+        LinkedinMode::Account => Ok(Target::Browser(
+            newest_first(linkedin::search_url(input, limit)?).into(),
+        )),
+        LinkedinMode::Public => Ok(Target::Public(newest_first(linkedin::search_url(
+            input, limit,
+        )?))),
+    }
+}
+
+// Manual checks of saved sources and inbox previews share the background 429 deadline.
+async fn fetch_account(
+    app: &AppHandle,
+    url: &str,
+    limit: u32,
+) -> Result<linkedin::SearchResult, String> {
+    if with_db(app.state(), |conn| searches::blocked_until(conn))? > now() {
+        return Err("LinkedIn ограничил частоту запросов (HTTP 429). Повторите позже. / LinkedIn rate limit reached (HTTP 429). Try again later.".into());
+    }
+    let mut result = linkedin_browser::scheduled(app, url, limit).await?;
+    if let Some(until) = result.retry_at {
+        let message = record_rate_limit(app, until, !result.rows.is_empty())?;
+        if !matches!(
+            result.message.as_deref(),
+            Some(linkedin::CAPTCHA | linkedin_browser::LOGIN)
+        ) {
+            result.message = Some(message);
+        }
+    } else if result.complete {
+        with_db(app.state(), |conn| searches::reset_rate_limit_streak(conn))?;
+    }
+    Ok(result)
 }
 
 pub(crate) struct SavedCheck {
@@ -135,6 +206,14 @@ pub(crate) async fn run_saved(
     let Ok(_run) = state.request.try_lock() else {
         return if manual { Err(BUSY.into()) } else { Ok(None) };
     };
+    // Leave the source due for the next tick rather than holding the manual
+    // request lock for another minute after an intervening download.
+    if !manual && !linkedin::background_ready().await {
+        return Ok(None);
+    }
+    if manual && with_db(app.state(), |conn| searches::blocked_until(conn))? <= now() {
+        linkedin::wait_for_manual_start().await;
+    }
     let Some(claim) = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
@@ -150,14 +229,30 @@ pub(crate) async fn run_saved(
     else {
         return Ok(None);
     };
-    let fetched = match linkedin::search_url(&claim.input, claim.limit) {
-        Ok(url) => {
+    let fetched = match target(claim.linkedin_mode, &claim.input, claim.limit) {
+        Ok(Target::Browser(url)) => {
+            let result = fetch_account(app, &url, claim.limit).await;
+            if result.as_ref().is_err_and(|e| e == linkedin_browser::BUSY) {
+                return if manual {
+                    Err(linkedin_browser::BUSY.into())
+                } else {
+                    Ok(None)
+                };
+            }
+            result
+        }
+        Ok(Target::Public(url)) => {
             fetch(
                 app,
-                newest_first(url),
+                url,
                 claim.limit,
                 &claim.checkpoint,
                 &claim.staged,
+                if manual {
+                    RequestMode::Manual
+                } else {
+                    RequestMode::Scheduled
+                },
             )
             .await
         }
@@ -196,6 +291,9 @@ pub(crate) async fn run_saved(
     })?;
     drop(_run);
     if checked.is_some() {
+        if claim.linkedin_mode == LinkedinMode::Public && captcha_requested(&fetched) {
+            site_alerts::captcha(app, Provider::Linkedin, Action::Search);
+        }
         state.wake.notify_one();
     }
     Ok(checked)
@@ -214,10 +312,10 @@ pub(crate) fn save_linkedin_search(
     interval_minutes: i64,
     limit: u32,
     enabled: bool,
+    linkedin_mode: Option<LinkedinMode>,
 ) -> Result<Search, String> {
-    linkedin::search_url(&input, limit)?;
     with_db(db, |conn| {
-        searches::save(
+        searches::save_with_mode(
             conn,
             id,
             input.trim(),
@@ -225,6 +323,7 @@ pub(crate) fn save_linkedin_search(
             limit,
             enabled,
             now(),
+            linkedin_mode,
         )
     })
 }
@@ -242,16 +341,69 @@ pub(crate) async fn scan_linkedin_search(app: AppHandle, id: i64) -> Result<Sear
         .ok_or_else(|| MISSING.into())
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct InboxRow {
+    #[serde(flatten)]
+    draft: crate::boards::Listing,
+    #[serde(rename = "linkedinMode", skip_serializing_if = "Option::is_none")]
+    linkedin_mode: Option<LinkedinMode>,
+}
+
 #[tauri::command]
-pub(crate) fn linkedin_search_inbox(
-    db: Db<'_>,
-    id: i64,
-) -> Result<Vec<crate::boards::Listing>, String> {
+pub(crate) fn linkedin_search_inbox(db: Db<'_>, id: i64) -> Result<Vec<InboxRow>, String> {
     with_db(db, |conn| {
+        let mode = searches::mode(conn, id)?;
         let mut rows = searches::inbox(conn, id)?;
         searches::reuse_descriptions(conn, &mut rows)?;
-        Ok(rows)
+        Ok(rows
+            .into_iter()
+            .map(|draft| InboxRow {
+                draft,
+                linkedin_mode: (mode != LinkedinMode::Public).then_some(mode),
+            })
+            .collect())
     })
+}
+
+fn require_account_post(
+    conn: &rusqlite::Connection,
+    id: i64,
+    url: &str,
+) -> crate::store::Result<()> {
+    if !linkedin::is_canonical_posting(url)
+        || searches::mode(conn, id)? == LinkedinMode::Public
+        || searches::count_reviewable(conn, id, &[url.to_owned()])? != 1
+    {
+        return Err(MISSING.into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn linkedin_search_description(
+    app: AppHandle,
+    id: i64,
+    url: String,
+) -> Result<linkedin::SearchResult, String> {
+    let runs = app.state::<Runs>();
+    let _run = runs.request.try_lock().map_err(|_| BUSY)?;
+    if with_db(app.state(), |conn| searches::blocked_until(conn))? <= now() {
+        linkedin::wait_for_manual_start().await;
+    }
+    with_db(app.state(), |conn| require_account_post(conn, id, &url))?;
+    let result = fetch_account(&app, &url, 1).await;
+    with_db(app.state(), |conn| {
+        require_account_post(conn, id, &url)?;
+        let reason = match &result {
+            Ok(r) => r.message.as_deref(),
+            Err(e) => Some(e.as_str()),
+        };
+        if let Some(error @ (linkedin_browser::LOGIN | linkedin::CAPTCHA)) = reason {
+            searches::pause_for_login(conn, id, error)?;
+        }
+        Ok(())
+    })?;
+    result
 }
 
 #[tauri::command]
@@ -262,6 +414,21 @@ pub(crate) fn dismiss_linkedin_posts(db: Db<'_>, id: i64, urls: Vec<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_public_schedules_use_anonymous_requests() {
+        assert!(matches!(
+            target(LinkedinMode::Public, "123", 1),
+            Ok(Target::Public(_))
+        ));
+        assert!(
+            matches!(target(LinkedinMode::Account, "123", 1), Ok(Target::Browser(url)) if url == "https://www.linkedin.com/jobs/search/?keywords=123&sortBy=DD")
+        );
+        assert!(
+            matches!(target(LinkedinMode::Recommendations, "", 1), Ok(Target::Browser(url)) if url == linkedin_browser::RECOMMENDED)
+        );
+        assert!(target(LinkedinMode::Account, "https://other.example/jobs/", 1).is_err());
+    }
 
     #[test]
     fn scheduled_searches_sort_newest_without_losing_filters() {

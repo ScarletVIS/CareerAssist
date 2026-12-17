@@ -1,4 +1,36 @@
 use super::*;
+use serde_json::json;
+
+#[test]
+fn release_notes_reach_the_ui_with_or_without_a_russian_translation() {
+    let mut manifest = json!({
+        "version": "1.2.3",
+        "notes": "### Search\n\n- **New** filters",
+        "platforms": {
+            "linux-x86_64-deb": {
+                "url": "https://updates.example/test.deb",
+                "signature": "fixture"
+            }
+        }
+    });
+    let offer = |manifest: &serde_json::Value| {
+        let release: tauri_plugin_updater::RemoteRelease =
+            serde_json::from_value(manifest.clone()).unwrap();
+        serde_json::to_value(Available::from_manifest(
+            &release.version.to_string(),
+            release.notes.as_deref(),
+            manifest,
+        ))
+        .unwrap()
+    };
+    let mut expected = json!({"version": "1.2.3", "notes": manifest["notes"], "notesRu": ""});
+    assert_eq!(offer(&manifest), expected);
+    manifest["notesRu"] = json!({"invalid": true});
+    assert_eq!(offer(&manifest), expected);
+    manifest["notesRu"] = json!("### Поиск\n\n- **Новые** фильтры");
+    expected["notesRu"] = manifest["notesRu"].clone();
+    assert_eq!(offer(&manifest), expected);
+}
 
 #[test]
 fn embedded_channel_cannot_be_overridden_or_completed_at_runtime() {

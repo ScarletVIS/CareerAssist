@@ -10,6 +10,7 @@ fn keys(description: &str, url: Option<&str>) -> impl Iterator<Item = (&'static 
     [
         url.and_then(catalog_identity::url_key)
             .map(|key| ("url", key)),
+        catalog_identity::telegram_link(url, description).map(|key| ("url", key)),
         catalog_identity::description_key(description).map(|key| ("description", key)),
     ]
     .into_iter()
@@ -42,12 +43,34 @@ pub(in crate::store) fn backfill_exchange_keys(tx: &Transaction<'_>) -> Result<(
     Ok(())
 }
 
+pub(in crate::store) fn backfill_linked_keys(tx: &Transaction<'_>) -> Result<()> {
+    // Collect IDs before changing the same index. An existing duplicate pair may
+    // have user edits or applications on both cards, so never merge persisted IDs.
+    let ids = tx
+        .prepare(
+            "SELECT DISTINCT vacancy_id FROM vacancy_exchange_key WHERE kind='url' AND
+         (value GLOB 'https://t.me/*' OR value GLOB '*://talanto.work/jobs/*'
+          OR value GLOB '*://www.talanto.work/jobs/*')",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        reindex(tx, id)?;
+        if let Some(post) = crate::store::intake::source(tx, id)?
+            && let Some(key) = catalog_identity::telegram_link(Some(&post.url), &post.description)
+        {
+            crate::store::intake::attach_queued_board(tx, id, &key)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn reindex(tx: &Transaction<'_>, id: i64) -> Result<()> {
     tx.execute("DELETE FROM vacancy_exchange_key WHERE vacancy_id=?1", [id])?;
     let mut sources = tx.prepare_cached(
         "SELECT description,url FROM catalog_vacancy WHERE vacancy_id=?1
          UNION ALL SELECT description,url FROM vacancy_intake WHERE vacancy_id=?1
-         UNION ALL SELECT reviewed_description,reviewed_url FROM vacancy_intake
+         UNION ALL SELECT COALESCE(reviewed_description,description),COALESCE(reviewed_url,url) FROM vacancy_intake
                    WHERE vacancy_id=?1 AND (reviewed_description IS NOT NULL OR reviewed_url IS NOT NULL)",
     )?;
     let mut rows = sources.query([id])?;
@@ -91,9 +114,15 @@ fn lookup(conn: &Connection, posting: Posting<'_>, scope: Lookup<'_>) -> Result<
     let include_intake = matches!(scope, Lookup::Import);
     // A repost may have a new source ID and then change its text. Only
     // unambiguous, stable posting IDs can act as aliases of an earlier match.
-    if let Some(key) = posting.3.and_then(catalog_identity::url_key)
-        && catalog_identity::stable_id(&key)
-        && let Some(id) = conn
+    for key in [
+        posting.3.and_then(catalog_identity::url_key),
+        catalog_identity::telegram_link(posting.3, posting.2),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|key| catalog_identity::stable_id(key))
+    {
+        if let Some(id) = conn
             .query_row(
                 "SELECT CASE WHEN ?1 IS NULL THEN MIN(h.vacancy_id) ELSE MIN(c.remote_id) END
              FROM vacancy_publication h LEFT JOIN catalog_vacancy c
@@ -104,8 +133,9 @@ fn lookup(conn: &Connection, posting: Posting<'_>, scope: Lookup<'_>) -> Result<
             )
             .optional()?
             .flatten()
-    {
-        return Ok(Some(id));
+        {
+            return Ok(Some(id));
+        }
     }
     for (kind, key) in keys(posting.2, posting.3) {
         let mut ids = candidates.query(params![kind, key, include_intake, site])?;

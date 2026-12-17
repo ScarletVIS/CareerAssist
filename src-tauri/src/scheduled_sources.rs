@@ -2,6 +2,7 @@ use crate::{
     ai::vacancy::{AutomaticAnalysisError, AutomaticAnalysisOptions, analyze_scheduled_posting},
     linkedin_searches::{self, now},
     search_limits::Queues,
+    source_requests::RequestMode,
     store::{
         self,
         intake::Review,
@@ -142,6 +143,8 @@ pub(crate) struct Runs {
     controls: Mutex<Controls>,
     sync: tokio::sync::Mutex<()>,
     sync_linkedin: tokio::sync::Mutex<()>,
+    scheduled_hh: tokio::sync::Mutex<()>,
+    scheduled_linkedin: tokio::sync::Mutex<()>,
     retries: Mutex<QueueRetries>,
     analysis_generation: watch::Sender<u64>,
 }
@@ -216,6 +219,22 @@ impl Runs {
 
     fn retries(&self) -> Result<MutexGuard<'_, QueueRetries>, String> {
         self.retries.lock().map_err(|_| UNAVAILABLE.into())
+    }
+
+    // Space out simultaneous schedules for one site. Manual checks bypass
+    // this wait and no download slot is held until the start is due.
+    async fn scheduled_start(&self, provider: Provider) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = match provider {
+            Provider::Hh => self.scheduled_hh.lock().await,
+            Provider::Linkedin => self.scheduled_linkedin.lock().await,
+            _ => return None,
+        };
+        if provider == Provider::Linkedin {
+            crate::linkedin::wait_for_background_start().await;
+        } else {
+            RequestMode::Scheduled.wait(None).await;
+        }
+        Some(guard)
     }
 
     fn sync_lock(&self, linkedin_only: bool) -> &tokio::sync::Mutex<()> {
@@ -559,6 +578,12 @@ async fn run_check(
         let fetch_error = if kind == CheckKind::Queued {
             None
         } else {
+            let runs = app.state::<Runs>();
+            let _scheduled = if manual {
+                None
+            } else {
+                runs.scheduled_start(provider).await
+            };
             let queues = app.state::<Queues>();
             let _fetch = queues.fetch(provider, manual).await;
             stop.phase(CheckPhase::Fetching);
@@ -581,7 +606,15 @@ async fn run_check(
         };
         let import_without_ai =
             provider.can_import_without_ai() && app.state::<Runs>().retries()?.options.is_none();
-        let analysis_error = if options.is_some() || import_without_ai {
+        let verification = matches!(
+            fetch_error.as_deref(),
+            Some(
+                crate::linkedin::CAPTCHA
+                    | crate::linkedin_browser::LOGIN
+                    | crate::headhunter::CAPTCHA
+            )
+        );
+        let analysis_error = if !verification && (options.is_some() || import_without_ai) {
             import_queue(
                 app,
                 &entry,
@@ -753,6 +786,7 @@ pub(crate) async fn scan_scheduled_source(
 // without starting a new analysis from an incomplete setting on each keystroke.
 #[tauri::command]
 pub(crate) fn invalidate_search_analysis(runs: tauri::State<'_, Runs>) {
+    crate::apply_letter::invalidate_settings();
     runs.analysis_generation
         .send_modify(|generation| *generation += 1);
 }
@@ -891,6 +925,27 @@ async fn sync_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn hh_schedules_wait_separately_and_cancellation_releases_the_next_check() {
+        let runs = Runs::default();
+        let before = tokio::time::Instant::now();
+        {
+            let mut waiting = Box::pin(runs.scheduled_start(Provider::Hh));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(runs.scheduled_hh.try_lock().is_err());
+            assert!(runs.scheduled_linkedin.try_lock().is_ok());
+            assert!(runs.scheduled_start(Provider::Geekjob).await.is_none());
+            assert_eq!(before.elapsed(), Duration::ZERO);
+        }
+        for _ in 0..2 {
+            let start = tokio::time::Instant::now();
+            let _guard = runs.scheduled_start(Provider::Hh).await.unwrap();
+            assert!(
+                (Duration::from_secs(1)..Duration::from_millis(3002)).contains(&start.elapsed())
+            );
+        }
+    }
 
     #[test]
     fn linkedin_wait_does_not_lock_sync_for_other_sources() {

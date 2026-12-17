@@ -1,3 +1,5 @@
+import {appendLinkedInMode, linkedInScheduleLabel} from "./linkedin-schedule.mjs";
+
 function node(tag, value, className) {
   const element = document.createElement(tag);
   if (value != null) element.textContent = value;
@@ -29,6 +31,7 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
   const section = node("details", null, "card import-saved-searches");
   section.append(node("summary", tr("Поиск по расписанию", "Scheduled searches")));
   const form = node("form", null, "workspace-form");
+  const mode = linkedIn ? appendLinkedInMode(form, lang) : null;
   const fields = node("div", null, "workspace-fields");
   const query = field(fields, tr("Запрос для расписания", "Scheduled search query"), "text");
   query.required = linkedIn || provider === "hh";
@@ -75,6 +78,7 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
     const defaults = readSearch();
     query.value = search?.input ?? defaults.input;
     query.readOnly = Boolean(search);
+    mode?.edit(search, query);
     interval.value = search?.intervalMinutes ?? 60;
     limit.value = search?.limit ?? (defaults.limit || 20);
     enabled.checked = search?.enabled ?? true;
@@ -86,7 +90,7 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
   function renderRows() {
     const cards = rows.map(search => {
       const card = node("section", null, "card telegram-channel");
-      card.append(node("h3", search.input || latest));
+      card.append(node("h3", linkedIn ? linkedInScheduleLabel(search, lang) : search.input || latest));
       const date = new Date((search.nextAt ?? NaN) * 1000);
       const next = Number.isFinite(date.getTime()) ? formatDate.format(date) : "";
       card.append(node("p", search.enabled
@@ -150,10 +154,17 @@ export function renderVacancySearches({host, lang, invoke, isCurrent, openInbox,
 
   form.onsubmit = event => {
     event.preventDefault();
+    if (linkedIn && query.required && !query.value.trim()) {
+      query.value = "";
+      query.reportValidity();
+      return;
+    }
     return mutate(async () => {
       const settings = {id: editing?.id ?? null, input: query.value,
         intervalMinutes: Number(interval.value), limit: Number(limit.value), enabled: enabled.checked};
       if (linkedIn) {
+        settings.linkedinMode = mode.select.value;
+        settings.input = settings.linkedinMode === "recommendations" ? "" : query.value.trim();
         await invoke("save_linkedin_search", settings);
       } else {
         await invoke("save_vacancy_search", {...settings, provider});

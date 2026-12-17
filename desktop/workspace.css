@@ -93,6 +93,48 @@
   min-width: 0;
 }
 .settings-general, .settings-ai, .settings-performance { max-width: 66rem; }
+.token-usage { grid-column: 1 / -1; }
+.token-usage .actions { justify-content: space-between; }
+.token-usage .actions h2 { margin: 0; }
+.token-usage p { margin: .75rem 0 0; font-size: .88rem; color: var(--sub); }
+.token-usage p:empty { display: none; }
+.token-usage-chart:not(:empty) {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: center;
+  gap: 1rem 2rem;
+  margin-block: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.token-usage :is(dl, dd) { margin: 0; }
+.token-usage-summary { display: grid; gap: 1rem; }
+.token-usage-summary strong { display: block; font-size: 1.55rem; line-height: 1.25; color: var(--accent); }
+.token-usage-days {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: .3rem .75rem;
+  align-items: center;
+  font-size: .9rem;
+}
+.token-usage-days :is(div, dd) { display: contents; }
+.token-usage-days span { text-align: end; }
+.token-usage-days div:last-child { font-weight: 650; }
+.token-usage-days progress {
+  appearance: none;
+  width: 100%;
+  height: .55rem;
+  border: 0;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: var(--pale);
+}
+.token-usage-days progress::-webkit-progress-bar { background: var(--pale); }
+.token-usage-days progress::-webkit-progress-value { background: var(--accent); border-radius: inherit; }
+.token-usage-days progress::-moz-progress-bar { background: var(--accent); border-radius: inherit; }
+@container (max-width: 43rem) {
+  .token-usage-chart:not(:empty) { grid-template-columns: minmax(0, 1fr); }
+  .token-usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .settings-limit-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));

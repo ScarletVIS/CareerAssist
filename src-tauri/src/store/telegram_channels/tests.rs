@@ -489,3 +489,247 @@ fn telegram_filter_validation_counts_displayed_separators_and_rejects_other_cont
         assert!(validate(&backup, true).is_err());
     }
 }
+
+const TALANTO: &str = "https://talanto.work/jobs/ed45de2c-a54f-4343-93e2-004f3b10d1dc";
+
+fn linked_pair() -> (Draft, Draft) {
+    let mut telegram = listing(
+        "example_jobs",
+        756,
+        "PHP Developer\nCompany: https://example.org/\nОткликнуться: https://www.talanto.work/jobs/ED45DE2C-A54F-4343-93E2-004F3B10D1DC/?ref=telegram#apply",
+    );
+    telegram.published_at = Some("2026-12-16".into());
+    let board = Draft {
+        title: "PHP Developer".into(),
+        company: "Example".into(),
+        url: TALANTO.into(),
+        description: "Build PHP services and maintain a PostgreSQL database.".into(),
+        published_at: Some("2026-12-15".into()),
+        skills: vec!["PHP".into()],
+        metadata: None,
+        application_url: None,
+    };
+    (telegram, board)
+}
+
+#[test]
+fn talanto_and_telegram_resolve_both_pending_queues_in_either_order() {
+    use store::{
+        scheduled_sources::{self, Provider},
+        vacancy_searches as searches,
+    };
+    for telegram_first in [false, true] {
+        let mut db = open();
+        let (post, board) = linked_pair();
+        save(&db, "example_jobs", 30, "", true).unwrap();
+        let check = begin(&db, "example_jobs", 1, true).unwrap().unwrap();
+        complete(&mut db, &check, 2, Ok(std::slice::from_ref(&post))).unwrap();
+        let search = searches::save(
+            &db,
+            None,
+            &searches::Settings {
+                provider: searches::Provider::Talanto,
+                input: "PHP",
+                interval_minutes: 30,
+                limit: 10,
+                enabled: true,
+            },
+            0,
+        )
+        .unwrap();
+        let claim = searches::claim(&db, search.id, 1, true).unwrap().unwrap();
+        searches::finish(&mut db, &claim, 2, std::slice::from_ref(&board), None).unwrap();
+        assert_eq!(pending_urls(&db, &check, None).unwrap().len(), 1);
+        assert_eq!(searches::inbox(&db, search.id).unwrap().len(), 1);
+        if telegram_first {
+            assert!(matches!(
+                finish_post(&mut db, &check, &post, Some((&post, Review::default()))).unwrap(),
+                PostResult::Imported
+            ));
+            assert!(
+                !scheduled_sources::save_board_post(
+                    &mut db,
+                    Provider::Talanto,
+                    search.id,
+                    &board,
+                    &board,
+                    Review::default()
+                )
+                .unwrap()
+            );
+        } else {
+            assert!(
+                scheduled_sources::save_board_post(
+                    &mut db,
+                    Provider::Talanto,
+                    search.id,
+                    &board,
+                    &board,
+                    Review::default()
+                )
+                .unwrap()
+            );
+            assert!(matches!(
+                finish_post(&mut db, &check, &post, Some((&post, Review::default()))).unwrap(),
+                PostResult::Existing
+            ));
+        }
+        assert!(pending_urls(&db, &check, None).unwrap().is_empty());
+        assert!(searches::inbox(&db, search.id).unwrap().is_empty());
+        assert!(
+            scheduled_sources::list(&db)
+                .unwrap()
+                .iter()
+                .all(|s| s.pending == 0)
+        );
+        let id = intake::find_duplicate(&db, &post).unwrap().unwrap();
+        assert_eq!(intake::find_duplicate(&db, &board).unwrap(), Some(id));
+        assert_eq!(store::library(&mut db).unwrap().vacancies.len(), 1);
+        assert!(
+            intake::source(&db, id)
+                .unwrap()
+                .unwrap()
+                .description
+                .contains(&board.description)
+        );
+        let data = store::backup::export(&mut db).unwrap();
+        let mut restored = open();
+        store::backup::restore(&mut restored, &data).unwrap();
+        assert!(intake::save(&mut restored, &post).unwrap().existing);
+        assert!(intake::save(&mut restored, &board).unwrap().existing);
+        let history =
+            serde_json::to_value(store::publications::history(&restored, Some(id)).unwrap())
+                .unwrap();
+        assert_eq!(history.as_array().unwrap().len(), 2);
+        assert_eq!(history[0]["source"], post.url);
+        assert_eq!(history[0]["day"], "2026-12-16");
+        assert_eq!(history[1]["source"], board.url);
+        assert_eq!(history[1]["day"], "2026-12-15");
+    }
+}
+
+#[test]
+fn talanto_link_migration_rolls_back_then_enriches_without_losing_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v34.sqlite");
+    let mut db = store::open(&path).unwrap();
+    let (post, board) = linked_pair();
+    let id = intake::save(&mut db, &post).unwrap().id;
+    store::save_job(
+        &mut db,
+        store::Job {
+            id: Some(id),
+            title: "Edited".into(),
+            company: "My employer".into(),
+            skills: vec!["SQL".into()],
+        },
+    )
+    .unwrap();
+    store::save_story(
+        &mut db,
+        store::Story {
+            id: None,
+            title: "SQL story".into(),
+            action: "Built".into(),
+            result: "Shipped".into(),
+            skills: vec!["SQL".into()],
+        },
+    )
+    .unwrap();
+    let report = store::report(&mut db, id).unwrap();
+    store::drop_v35_columns(&db);
+    db.execute("DELETE FROM vacancy_exchange_key WHERE value=?1", [TALANTO])
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=34;
+        CREATE TRIGGER fail_index BEFORE INSERT ON vacancy_exchange_key
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .unwrap();
+    assert!(store::initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        34
+    );
+    assert!(
+        db.prepare("SELECT posting_key FROM telegram_channel_post")
+            .is_err()
+    );
+    assert_eq!(store::report(&mut db, id).unwrap(), report);
+    db.execute_batch("DROP TRIGGER fail_index").unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert_eq!(intake::find_duplicate(&db, &board).unwrap(), Some(id));
+    assert_eq!(
+        store::publications::history(&db, Some(id)).unwrap().len(),
+        1
+    );
+    let tx = db.transaction().unwrap();
+    store::publications::observe_known(&tx, &board).unwrap();
+    tx.commit().unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    let source = intake::source(&db, id).unwrap().unwrap();
+    assert!(source.description.starts_with(&post.description));
+    assert!(source.description.ends_with(&board.description));
+    assert_eq!(source.url, post.url);
+    assert!(!intake::save(&mut db, &board).unwrap().description_updated);
+    assert!(store::report(&mut db, id).unwrap().contains("Shipped"));
+    let job = store::library(&mut db).unwrap().vacancies.pop().unwrap();
+    assert_eq!(job.title, "Edited");
+    assert_eq!(job.skills, ["SQL"]);
+}
+
+#[test]
+fn talanto_roundups_and_numbered_positions_do_not_alias_a_single_job() {
+    let mut db = open();
+    let (mut post, board) = linked_pair();
+    let id = intake::save(&mut db, &board).unwrap().id;
+    post.url.push_str("?n=2");
+    assert_ne!(intake::save(&mut db, &post).unwrap().id, id);
+    post.url = "https://t.me/example_jobs/757".into();
+    post.description
+        .push_str("\nhttps://talanto.work/jobs/ed45de2c-a54f-4343-93e2-004f3b10d1dd");
+    assert_ne!(intake::save(&mut db, &post).unwrap().id, id);
+}
+
+#[test]
+fn talanto_legacy_tracking_events_restore_as_one_confirmed_publication() {
+    let mut db = open();
+    let (_, board) = linked_pair();
+    let id = intake::save(&mut db, &board).unwrap().id;
+    let mut backup: serde_json::Value =
+        serde_json::from_str(&store::backup::export(&mut db).unwrap()).unwrap();
+    let events = backup["publicationHistory"].as_array_mut().unwrap();
+    events.push(serde_json::json!({
+        "vacancyId":id,
+        "source":format!("{TALANTO}?ref=telegram"),
+        "day":"2026-12-15",
+        "confirmed":false,
+    }));
+    events.push(serde_json::json!({
+        "vacancyId":id,
+        "source":format!("{TALANTO}#apply"),
+        "day":"2026-12-14",
+        "confirmed":false,
+    }));
+    store::backup::restore(&mut db, &backup.to_string()).unwrap();
+    let events =
+        serde_json::to_value(store::publications::history(&db, Some(id)).unwrap()).unwrap();
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["source"], TALANTO);
+    assert_eq!(events[0]["confirmed"], true);
+    assert_eq!(events[0]["day"], "2026-12-15");
+}
+
+#[test]
+fn hidden_destination_cannot_qualify_a_post_for_automatic_applications() {
+    let body = "Analyst\nПодробнее ⟨https://example.org/jobs/php-123⟩";
+    assert!(!matches_filter(body, "php"));
+    assert!(matches_filter(body, "analyst"));
+    assert!(matches_filter(
+        "PHP Engineer\nПодробнее ⟨https://example.org/jobs/123⟩",
+        "php"
+    ));
+}

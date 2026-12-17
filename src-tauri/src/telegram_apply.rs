@@ -3,7 +3,7 @@
 mod recipient;
 pub(crate) use recipient::annotate_links;
 
-use crate::{Db, store::telegram_apply as store, telegram_sender, with_db};
+use crate::{Db, apply_letter, store::telegram_apply as store, telegram_sender, with_db};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -71,6 +71,8 @@ fn caption(message: &str, title: &str, post: &str) -> String {
 pub(crate) async fn telegram_apply_tick(
     app: AppHandle,
     runner: State<'_, Runner>,
+    options: Option<apply_letter::Options>,
+    language: String,
 ) -> Result<usize, String> {
     let Ok(_running) = runner.0.try_lock() else {
         return Ok(0);
@@ -85,8 +87,48 @@ pub(crate) async fn telegram_apply_tick(
             return Ok(0);
         }
     };
-    let caption = caption(&work.message, &work.title, &work.post_url);
-    if !with_db(app.state(), |conn| store::reserve(conn, &work, &username))? {
+    if work.resume.trim().is_empty() {
+        with_db(app.state(), |conn| {
+            store::skip(conn, &work, "Пустое резюме. / Empty résumé.")
+        })?;
+        return Ok(0);
+    }
+    let result = apply_letter::generate(
+        &app,
+        options,
+        work.letter_provider,
+        &language,
+        &work.draft(),
+        apply_letter::Target::Telegram,
+        || {
+            with_db(app.state(), |conn| {
+                store::prepare_letter(conn, &work, &username)
+            })
+        },
+    )
+    .await;
+    let (message, profile) = match result {
+        Ok(generated) => generated,
+        Err(apply_letter::Failure::WaitForSettings) => return Ok(0),
+        Err(apply_letter::Failure::Skip(reason)) => {
+            with_db(app.state(), |conn| store::skip(conn, &work, reason))?;
+            return Ok(0);
+        }
+    };
+    let visible = crate::telegram::details::visible_text(&work.description);
+    let title = visible.lines().next().unwrap_or_default();
+    let caption = caption(&message, title, &work.post_url);
+    if !with_db(app.state(), |conn| {
+        if profile != crate::store::workspace::get_profile(conn)? {
+            store::skip(
+                conn,
+                &work,
+                "Профиль изменился во время генерации. / Profile changed during generation.",
+            )?;
+            return Ok(false);
+        }
+        store::reserve(conn, &work, &username)
+    })? {
         return Ok(0);
     }
     let result =

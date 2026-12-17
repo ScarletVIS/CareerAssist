@@ -1,5 +1,7 @@
 //! Schedule and delivery log for applications to contacts listed in Telegram vacancy posts.
-use super::{Result, documents, intake, scheduled_sources::Provider, vacancy_inbox};
+use super::{
+    Result, apply_filters::Filters, documents, intake, scheduled_sources::Provider, vacancy_inbox,
+};
 use crate::telegram_sender::Delivery;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -11,15 +13,19 @@ pub(crate) struct Rule {
     pub channel_id: i64,
     pub resume_id: i64,
     pub daily_limit: i64,
-    pub message: String,
+    pub letter_provider: Option<crate::ai::Provider>,
+    #[serde(default)]
+    pub filters: Filters,
 }
 
 pub(crate) fn load(conn: &Connection) -> Result<Rule> {
-    Ok(conn.query_row(
+    let (mut rule, filters) = conn.query_row(
         "SELECT enabled AND channel_id IS NOT NULL AND resume_id IS NOT NULL,
-                coalesce(channel_id,0),coalesce(resume_id,0),daily_limit,message FROM telegram_apply_rule",
-        [], |row| Ok(Rule {enabled:row.get(0)?,channel_id:row.get(1)?,resume_id:row.get(2)?,
-            daily_limit:row.get(3)?,message:row.get(4)?}))?)
+                coalesce(channel_id,0),coalesce(resume_id,0),daily_limit,letter_provider,filters FROM telegram_apply_rule",
+        [], |row| Ok((Rule {enabled:row.get(0)?,channel_id:row.get(1)?,resume_id:row.get(2)?,
+            daily_limit:row.get(3)?,letter_provider:row.get(4)?, filters:Filters::default()}, row.get::<_, String>(5)?)))?;
+    rule.filters = serde_json::from_str(&filters)?;
+    Ok(rule)
 }
 
 #[derive(PartialEq, Eq)]
@@ -42,8 +48,9 @@ pub(crate) fn save(
     account_id: &str,
     expected: &Revision,
 ) -> Result<()> {
-    if !(1..=200).contains(&rule.daily_limit) || rule.message.encode_utf16().count() > 800 {
-        return Err("Проверьте дневной лимит (1–200) и длину сообщения (до 800 знаков). / Check the daily limit (1–200) and message length (up to 800 characters).".into());
+    rule.filters.validate()?;
+    if !(1..=200).contains(&rule.daily_limit) {
+        return Err("Проверьте дневной лимит (1–200). / Check the daily limit (1–200).".into());
     }
     if rule.enabled
         && !account_id
@@ -55,6 +62,9 @@ pub(crate) fn save(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if &revision(&tx)? != expected {
         return Err("Настройки или коллекция изменились во время сохранения. Откройте настройки заново. / Settings or collection changed while saving. Reopen the settings.".into());
+    }
+    if rule.enabled {
+        super::apply_provider::validate(&tx, rule.letter_provider)?;
     }
     let valid_channel:bool=tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM telegram_channel WHERE id=?1 AND (NOT ?2 OR (enabled=1 AND stopped=0)))",
@@ -73,14 +83,15 @@ pub(crate) fn save(
         params![rule.enabled,rule.channel_id,account_id])?;
     tx.execute(
         "UPDATE telegram_apply_rule SET enabled=?1,revision=revision+1,channel_id=nullif(?2,0),
-        resume_id=nullif(?3,0),daily_limit=?4,message=?5,account_id=?6",
+        resume_id=nullif(?3,0),daily_limit=?4,message='',letter_provider=?5,account_id=?6,filters=?7",
         params![
             rule.enabled,
             rule.channel_id,
             rule.resume_id,
             rule.daily_limit,
-            rule.message.trim(),
-            if rule.enabled { account_id } else { "" }
+            rule.letter_provider,
+            if rule.enabled { account_id } else { "" },
+            serde_json::to_string(&rule.filters)?
         ],
     )?;
     tx.commit()?;
@@ -101,7 +112,7 @@ pub(crate) fn pause(conn: &mut Connection) -> Result<()> {
 pub(super) fn reset_collection(tx: &Transaction) -> Result<()> {
     tx.execute(
         "UPDATE telegram_apply_rule SET enabled=0,revision=revision+1,channel_id=NULL,
-        resume_id=NULL,daily_limit=5,account_id='',message=''",
+        resume_id=NULL,daily_limit=5,account_id='',message='',letter_provider=NULL,filters='{}'",
         [],
     )?;
     tx.execute("DELETE FROM telegram_apply_job WHERE status='queued'", [])?;
@@ -114,7 +125,7 @@ pub(crate) struct Work {
     pub description: String,
     pub resume: String,
     pub account_id: String,
-    pub message: String,
+    pub letter_provider: Option<crate::ai::Provider>,
     revision: i64,
     collection: String,
     resume_id: i64,
@@ -122,7 +133,7 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    fn draft(&self) -> intake::Draft {
+    pub(crate) fn draft(&self) -> intake::Draft {
         intake::Draft {
             title: self.title.clone(),
             company: String::new(),
@@ -138,7 +149,7 @@ impl Work {
 
 pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
     Ok(conn.query_row(
-        "SELECT j.post_url,j.title,j.description,d.body,r.account_id,r.message,r.revision,
+        "SELECT j.post_url,j.title,j.description,d.body,r.account_id,r.letter_provider,r.revision,
                 cs.revision,d.id,c.id FROM telegram_apply_rule r
          JOIN telegram_channel c ON c.id=r.channel_id
          JOIN document_version d ON d.id=r.resume_id
@@ -149,7 +160,7 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
                 AND attempted_at>=unixepoch('now','localtime','start of day','utc'))<r.daily_limit
          ORDER BY j.rowid LIMIT 1",[],|r|Ok(Work {
             post_url:r.get(0)?,title:r.get(1)?,description:r.get(2)?,resume:r.get(3)?,
-            account_id:r.get(4)?,message:r.get(5)?,revision:r.get(6)?,collection:r.get(7)?,
+            account_id:r.get(4)?,letter_provider:r.get(5)?,revision:r.get(6)?,collection:r.get(7)?,
             resume_id:r.get(8)?,channel_id:r.get(9)?,
         })).optional()?)
 }
@@ -162,6 +173,21 @@ pub(crate) fn skip(conn: &Connection, work: &Work, reason: &str) -> Result<()> {
 }
 
 pub(crate) fn reserve(conn: &mut Connection, work: &Work, recipient: &str) -> Result<bool> {
+    check(conn, work, recipient, true)
+}
+
+pub(crate) fn prepare_letter(
+    conn: &mut Connection,
+    work: &Work,
+    recipient: &str,
+) -> Result<super::workspace::Profile> {
+    if !check(conn, work, recipient, false)? {
+        return Err("Application no longer eligible".into());
+    }
+    super::workspace::get_profile(conn)
+}
+
+fn check(conn: &mut Connection, work: &Work, recipient: &str, reserve: bool) -> Result<bool> {
     let username = crate::telegram::channel_name(recipient)?;
     let draft = work.draft();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -174,6 +200,11 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, recipient: &str) -> Re
                AND attempted_at>=unixepoch('now','localtime','start of day','utc'))<r.daily_limit)",
         params![work.revision,work.post_url],|r|r.get(0))?;
     if !available {
+        return Ok(false);
+    }
+    if let Some(reason) = load(&tx)?.filters.rejection(&tx, &draft)? {
+        skip(&tx, work, &reason)?;
+        tx.commit()?;
         return Ok(false);
     }
     let local = intake::find_duplicate(&tx, &draft)?;
@@ -203,6 +234,9 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, recipient: &str) -> Re
         )?;
         tx.commit()?;
         return Ok(false);
+    }
+    if !reserve {
+        return Ok(true);
     }
     tx.execute("UPDATE telegram_apply_job SET status='pending',attempted_at=unixepoch(),recipient=?1,body_key=?2
         WHERE post_url=?3",params![username,body_key,work.post_url])?;

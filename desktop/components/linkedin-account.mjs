@@ -5,39 +5,62 @@ import {providerError} from "./ai-draft.mjs";
 // One local profile, shared by the search form, vacancy links and Settings.
 // Keep the native request alive while the user navigates between screens.
 let active;
+const IMPORT = "linkedin_browser_vacancies";
+
+export function linkedInImportStatus(lang) {
+  return lang === "en" ? "Loading LinkedIn jobs in Chromium. Close the window to stop."
+    : "Загружаем вакансии LinkedIn в Chromium. Чтобы остановить загрузку, закройте окно.";
+}
+
+function busyMessage(lang) {
+  return lang === "en" ? "Finish the current LinkedIn session in Chromium first."
+    : "Сначала завершите текущую работу с LinkedIn в Chromium.";
+}
 
 function operation(invoke, command, args) {
   const result = (async () => {
     try {
-      return {state: await invoke(command, args)};
+      const data = await invoke(command, args);
+      return command === IMPORT ? {vacancies: data} : {state: data};
     } catch (cause) {
+      if (command === IMPORT) return {cause};
       // Opening Jobs may invalidate the session. Preserve the original error.
       const state = await invoke("linkedin_browser_state").catch(() => null);
       return {state, cause};
     }
   })();
-  active = {command, result: result.finally(() => { active = undefined; })};
+  active = {command, invoke, result: result.finally(() => { active = undefined; })};
   return active;
 }
 
-async function observe({command, result}, {lang, onStatus, onState, onError}) {
+export async function loadLinkedInJobs(invoke, lang, args) {
+  if (active) throw new Error(busyMessage(lang));
+  const outcome = await operation(invoke, IMPORT, args).result;
+  if ("cause" in outcome) throw outcome.cause;
+  return outcome.vacancies;
+}
+
+async function observe({command, invoke, result}, {lang, onStatus, onState, onError}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
-  onStatus?.(command === "linkedin_browser_open"
-    ? tr("Вакансии открываются в Chromium. Закройте окно, чтобы завершить просмотр.",
-      "Opening jobs in Chromium. Close the window when you finish browsing.")
-    : command === "linkedin_browser_connect"
-      ? tr("Завершите вход в LinkedIn в окне Chromium…", "Finish signing in to LinkedIn in Chromium…")
-      : tr("Отключаем LinkedIn…", "Disconnecting LinkedIn…"));
-  const {state, cause} = await result;
+  const messages = {
+    linkedin_browser_open: tr("Вакансии открываются в Chromium. Закройте окно, чтобы завершить просмотр.",
+      "Opening jobs in Chromium. Close the window when you finish browsing."),
+    linkedin_browser_connect: tr("Завершите вход в LinkedIn в окне Chromium…", "Finish signing in to LinkedIn in Chromium…"),
+    linkedin_browser_disconnect: tr("Отключаем LinkedIn…", "Disconnecting LinkedIn…"),
+    [IMPORT]: linkedInImportStatus(lang),
+  };
+  onStatus?.(messages[command]);
+  const outcome = await result;
+  // Import replies hold job drafts. Settings needs the current connection even after partial results.
+  const state = command === IMPORT ? await invoke("linkedin_browser_state").catch(() => null) : outcome.state;
   onStatus?.("");
   if (state) onState?.(state);
-  if (cause) onError?.(providerError(cause, lang));
+  if (outcome.cause) onError?.(providerError(outcome.cause, lang));
 }
 
 export async function openLinkedInJobs({invoke, lang, input = "", onStatus, onState, onError}) {
   if (active) {
-    onError?.(lang === "en" ? "Finish the current LinkedIn session in Chromium first."
-      : "Сначала завершите текущую работу с LinkedIn в Chromium.");
+    onError?.(busyMessage(lang));
     return;
   }
   await observe(operation(invoke, "linkedin_browser_open", {input}), {lang, onStatus, onState, onError});
@@ -47,8 +70,8 @@ export async function renderLinkedInSettings({content, lang, invoke, isCurrent, 
   const tr = (ru, en) => lang === "en" ? en : ru;
   const account = element("strong");
   const help = element("p", tr(
-    "В течение 5 минут войдите в LinkedIn в Chromium и откройте ленту или раздел «Вакансии» в той же вкладке. Профиль останется на этом устройстве. Фонового сбора данных аккаунта нет.",
-    "Sign in to LinkedIn in Chromium within 5 minutes and open Feed or Jobs in the same tab. The profile stays on this device. CareerAssist does not collect account data in the background."));
+    "В течение 5 минут войдите в LinkedIn в Chromium и откройте ленту или раздел «Вакансии» в той же вкладке. Профиль останется на этом устройстве. Для фоновой загрузки через аккаунт выберите этот режим в расписании.",
+    "Sign in to LinkedIn in Chromium within 5 minutes and open Feed or Jobs in the same tab. The profile stays on this device. To load jobs in the background with your account, choose that mode in a schedule."));
   const risk = element("p", tr(
     "LinkedIn может ограничить доступ к аккаунту за автоматические действия в браузере.",
     "LinkedIn may restrict account access for automated browser activity."), "linkedin-warning");
@@ -73,8 +96,8 @@ export async function renderLinkedInSettings({content, lang, invoke, isCurrent, 
   const actions = element("div", null, "actions");
   actions.append(connect, jobs, disconnect);
   const browse = element("p", tr(
-    "Открывайте вакансии в Chromium с подключённым аккаунтом. CareerAssist не собирает данные аккаунта в фоне.",
-    "Browse jobs in Chromium with your connected account. CareerAssist does not collect account data in the background."));
+    "«Поиск вакансий» открывает результаты поиска и рекомендации в Chromium. В разделе «Настроить поиск» выберите режим LinkedIn. Расписания с аккаунтом загружают вакансии и описания в фоне без окна браузера.",
+    "Use Search jobs for results and recommendations in Chromium. Under Set up search, choose a LinkedIn mode. Account schedules load jobs and descriptions in the background without opening a browser window."));
   const status = element("p", "");
   status.setAttribute("role", "status");
   const error = element("p", "", "workspace-error");
@@ -84,7 +107,8 @@ export async function renderLinkedInSettings({content, lang, invoke, isCurrent, 
   const links = element("div", null, "actions");
   if (openLinkedInIntake) links.append(button(tr("Поиск вакансий", "Search jobs"), openLinkedInIntake));
   links.append(button(tr("Настроить поиск", "Set up search"), openLinkedInSearch));
-  search.append(element("p", tr("Публичный поиск вакансий без входа в аккаунт", "Search public jobs without signing in")), links);
+  const publicSearch = element("p", tr("Публичный поиск вакансий без входа в аккаунт", "Search public jobs without signing in"));
+  search.append(publicSearch, links);
   content.append(account, help, browse, risk, actions, status, error, retry, search, confirm.dialog);
 
   let state;
@@ -98,6 +122,7 @@ export async function renderLinkedInSettings({content, lang, invoke, isCurrent, 
       : tr("Подключить LinkedIn", "Connect LinkedIn");
     connect.hidden = help.hidden = !state || Boolean(ready);
     jobs.hidden = browse.hidden = !ready;
+    publicSearch.hidden = Boolean(ready);
     disconnect.hidden = !(state?.connected || state?.needsLogin);
     retry.hidden = busy || Boolean(state);
     connect.disabled = jobs.disabled = disconnect.disabled = busy;

@@ -34,8 +34,8 @@ export function renderBrowserSetup({content, lang, invoke, isCurrent}) {
     id: "browser-install", lang,
     title: tr("Установить браузер?", "Install browser?"),
     description: tr(
-      "CareerAssist скачает Playwright и Chromium в отдельный каталог на этом устройстве. Нужен Python 3.10 или новее. Для установки подойдёт venv с pip или uv.",
-      "CareerAssist will download Playwright and Chromium into a separate directory on this device. Python 3.10 or later with either venv and pip or uv is required."),
+      "CareerAssist установит Playwright и Chromium в папку приложения. При необходимости приложение скачает утилиту uv и отдельную копию Python. Системный Python останется без изменений.",
+      "CareerAssist will install Playwright and Chromium in its own folder. If needed, it will also download uv and a private copy of Python. Your system Python will remain unchanged."),
     accept: tr("Установить", "Install"), onConfirm: installBrowser,
   });
   const install = button(tr("Установить браузер", "Install browser"), confirm.ask);
@@ -51,15 +51,15 @@ export function renderBrowserSetup({content, lang, invoke, isCurrent}) {
   const error = element("p", "", "workspace-error");
   error.setAttribute("role", "alert");
   content.append(element("p", tr(
-    "Для входа на hh.ru и LinkedIn достаточно установить Chromium один раз. Каждая площадка хранит сеанс в отдельном профиле на этом устройстве.",
-    "Install Chromium once for both hh.ru and LinkedIn. Each site keeps its session in a separate profile on this device.")),
+    "CareerAssist автоматически подготовит Python и установит Chromium для hh.ru и LinkedIn. Сеансы хранятся в отдельных профилях на этом устройстве.",
+    "CareerAssist automatically sets up Python and installs Chromium for both hh.ru and LinkedIn. Each site keeps its session in a separate profile on this device.")),
     install, manual, status, error, confirm.dialog);
 
   async function installBrowser() {
     if (!isCurrent() || install.disabled) return;
     install.disabled = true;
     error.textContent = "";
-    status.textContent = tr("Устанавливаем Playwright и Chromium…", "Installing Playwright and Chromium…");
+    status.textContent = tr("Готовим Python, Playwright и Chromium. Загрузка может занять несколько минут…", "Setting up Python, Playwright and Chromium. Downloads can take several minutes…");
     try {
       installing ??= invoke("browser_install").finally(() => { installing = undefined; });
       await installing;

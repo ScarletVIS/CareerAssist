@@ -61,20 +61,52 @@ fn ollama_uses_an_explicit_local_source_even_for_the_default_tag() {
 
 #[test]
 fn returns_only_complete_assistant_text() {
+    let mut usage = None;
     let claude = br#"{"content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Facts."}],"stop_reason":"end_turn"}"#;
-    assert_eq!(claude_text(claude).unwrap(), "Facts.");
-    let cut = br#"{"content":[{"type":"text","text":"part"}],"stop_reason":"max_tokens"}"#;
-    assert!(claude_text(cut).is_err());
+    assert_eq!(claude_text(claude, &mut usage).unwrap(), "Facts.");
+    assert_eq!(usage, None);
+    let cut = br#"{"content":[{"type":"text","text":"part"}],"stop_reason":"max_tokens",
+        "usage":{"input_tokens":6,"output_tokens":10,"cache_creation_input_tokens":4,"cache_read_input_tokens":15}}"#;
+    assert!(claude_text(cut, &mut usage).is_err());
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input: 25,
+            output: 10
+        })
+    );
     let ollama =
-        br#"{"message":{"role":"assistant","content":"Facts."},"done":true,"done_reason":"stop"}"#;
-    assert_eq!(ollama_text(ollama).unwrap(), "Facts.");
+        br#"{"message":{"role":"assistant","content":"Facts."},"done":true,"done_reason":"stop",
+        "prompt_eval_count":19,"prompt_eval_cached_count":7,"eval_count":4}"#;
+    assert_eq!(ollama_text(ollama, &mut usage).unwrap(), "Facts.");
+    assert_eq!(
+        usage,
+        Some(TokenUsage {
+            input: 19,
+            output: 4
+        })
+    );
     for reply in [
         br#"{"message":{"role":"assistant","content":"part"},"done":false}"#.as_slice(),
         br#"{"message":{"role":"assistant","content":"part"},"done":true,"done_reason":"length"}"#,
         br#"{"message":{"role":"assistant","content":" "},"done":true}"#,
     ] {
-        assert!(ollama_text(reply).is_err());
+        assert!(ollama_text(reply, &mut usage).is_err());
+        assert_eq!(usage, None);
     }
+}
+
+#[test]
+fn malformed_token_counts_do_not_block_the_text_or_invent_usage() {
+    let mut usage = None;
+    let claude = br#"{"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn",
+        "usage":{"input_tokens":18446744073709551615,"cache_read_input_tokens":1,"output_tokens":2}}"#;
+    assert_eq!(claude_text(claude, &mut usage).unwrap(), "OK");
+    assert_eq!(usage, None);
+    let ollama = br#"{"message":{"role":"assistant","content":"OK"},"done":true,
+        "prompt_eval_count":"unknown","eval_count":1}"#;
+    assert_eq!(ollama_text(ollama, &mut usage).unwrap(), "OK");
+    assert_eq!(usage, None);
 }
 
 #[tokio::test]

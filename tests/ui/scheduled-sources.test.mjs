@@ -25,6 +25,13 @@ class Element {
     for (const child of children) child.parentElement = this;
     this.children.unshift(...children);
   }
+  replaceWith(child) {
+    if (this.contains(document.activeElement)) document.body.focus();
+    const parent = this.parentElement;
+    parent.children[parent.children.indexOf(this)] = child;
+    child.parentElement = parent;
+    this.parentElement = undefined;
+  }
   replaceChildren(...children) {
     if (this.children.some(child => child.contains(document.activeElement))) document.body.focus();
     for (const child of this.children) child.parentElement = undefined;
@@ -376,6 +383,52 @@ test("source queues count all pages, follow progress and let a waiting channel b
   assert.equal(delay, 3000);
 });
 
+test("polling keeps the reading position and focused control when the clipped row above changes", async t => {
+  const body = installDom(t);
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  let poll, finish;
+  t.mock.method(globalThis, "setTimeout", callback => { poll = callback; });
+  const sources = Array.from({length: 21}, (_, i) => ({
+    id: i + 1, provider: "hh", mode: "active", query: "Rust", interval: 60,
+  }));
+  const row = id => tree(content).find(el => el.dataset.sourceKey === `hh-${id}`);
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    invoke: () => new Promise(resolve => { finish = resolve; })});
+  t.after(close);
+  finish(sources);
+  await waitForRender();
+
+  globalThis.window = {scrollY: 200, innerHeight: 400, scrollBy({top}) { this.scrollY += top; }};
+  t.after(() => { delete globalThis.window; });
+  // Row 15 starts above the viewport. Its progress bar adds 40 px before row 16.
+  Element.prototype.getBoundingClientRect = function () {
+    const index = Number(this.dataset.sourceKey.slice(3)) - 1;
+    const expanded = tree(row(15)).some(el => el.tag === "progress");
+    const top = index * 60 + (expanded && index >= 15 ? 40 : 0) - window.scrollY;
+    return {top, bottom: top + 60 + (expanded && index === 14 ? 40 : 0)};
+  };
+  t.after(() => { delete Element.prototype.getBoundingClientRect; });
+  const control = row(16).querySelector("button:not(:disabled)");
+  control.focus();
+  const update = poll();
+  window.scrollY = 880;
+  const running = sources.map(source => source.id === 15
+    ? {...source, running: true, progress: {phase: "fetching"}} : source);
+  finish(running);
+  await update;
+  assert.equal(window.scrollY, 920);
+  assert.equal(row(16).getBoundingClientRect().top, 20);
+  assert.equal(document.activeElement, control);
+  assert.ok(content.contains(control));
+
+  const complete = poll();
+  finish(sources);
+  await complete;
+  assert.equal(window.scrollY, 880);
+  assert.equal(document.activeElement, control);
+});
+
 test("a manual check on a paused schedule shows its queue until it starts", async t => {
   const body = installDom(t);
   const content = new Element("main"), toolbar = new Element("header");
@@ -623,6 +676,98 @@ test("LinkedIn from platform settings opens an unsaved search and allows cancell
   find(el => el.dataset.group === "sites").onclick();
   assert.equal(find(el => el.tag === "h2").textContent, "hh.ru");
   assert.deepEqual(calls, []);
+});
+
+test("LinkedIn schedules require an explicit account mode and keep recommendations separate from the query", async t => {
+  const body = installDom(t);
+  const content = new Element("main"), toolbar = new Element("header");
+  body.append(toolbar, content);
+  const sources = [];
+  const add = sourceCreation(t, content, toolbar, sources, {initialProvider: "linkedin"});
+  const find = predicate => tree(content).find(predicate);
+  const field = label => find(el => el.tag === "label" && el.textContent === label).children[0];
+  const mode = () => field("LinkedIn mode");
+  const query = () => field("Query or search URL");
+  const choose = value => { mode().value = value; mode().onchange(); };
+  const submit = () => find(el => el.tag === "form").onsubmit({preventDefault() {}});
+  add();
+  assert.equal(mode().value, "public");
+  assert.deepEqual(mode().children.map(el => el.value), ["public", "account", "recommendations"]);
+  query().value = " Rust ";
+  choose("recommendations");
+  assert.ok(find(el => el.textContent?.includes("without opening a browser window")));
+  assert.equal(query().required, false);
+  assert.equal(query().disabled, true);
+  assert.equal(query().parentElement.hidden, true);
+  choose("account");
+  assert.equal(query().value, " Rust ");
+  assert.equal(query().required, true);
+  assert.equal(query().disabled, false);
+  assert.equal(query().parentElement.hidden, false);
+  await submit();
+  await waitForRender();
+  assert.equal(sources[0].linkedinMode, "account");
+  assert.equal(sources[0].query, "Rust");
+  assert.ok(find(el => el.textContent === "Search with account · Rust"));
+  add();
+  query().value = "Unused draft";
+  choose("recommendations");
+  await submit();
+  await waitForRender();
+  assert.equal(sources[1].linkedinMode, "recommendations");
+  assert.equal(sources[1].query, "");
+  assert.ok(find(el => el.tag === "small" && el.textContent === "LinkedIn recommendations"));
+  const row = find(el => el.dataset.sourceKey === "linkedin-2");
+  tree(row).find(el => el.dataset.action === "settings").onclick();
+  assert.equal(mode().value, "recommendations");
+  assert.equal(mode().disabled, true);
+  assert.equal(query().parentElement.hidden, true);
+  assert.ok(find(el => el.textContent?.includes("Add a new source")));
+});
+
+test("old LinkedIn schedules can switch from public to account without editing the query or losing a failed draft", async t => {
+  installDom(t);
+  const content = new Element("main"), toolbar = new Element("header");
+  let source = {provider: "linkedin", id: 3, query: "Rust", mode: "active", interval: 60, limit: 6};
+  const saves = [];
+  const close = renderScheduledSources({content, toolbar, lang: "en", isCurrent: () => true,
+    async invoke(command, args) {
+      if (command === "scheduled_sources") return [source];
+      assert.equal(command, "save_scheduled_source");
+      saves.push(args.source);
+      if (saves.length === 1) throw Error("Войдите в LinkedIn. / Sign in to LinkedIn.");
+      source = {...source, ...args.source};
+      return source;
+    }});
+  t.after(close);
+  const find = predicate => tree(content).find(predicate);
+  await waitForRender();
+  assert.ok(find(el => el.textContent === "Public search · Rust"));
+  find(el => el.dataset.action === "settings").onclick();
+  const mode = find(el => el.tag === "select");
+  const query = find(el => el.value === "Rust");
+  assert.equal(mode.value, "public");
+  assert.deepEqual(mode.children.map(option => option.value), ["public", "account"]);
+  assert.equal(query.readOnly, true);
+  mode.value = "account";
+  mode.onchange();
+  const submit = () => find(el => el.tag === "form").onsubmit({preventDefault() {}});
+  await submit();
+  assert.ok(find(el => el.textContent === "Sign in to LinkedIn."));
+  assert.equal(mode.value, "account");
+  assert.equal(query.value, "Rust");
+  await submit();
+  assert.deepEqual(saves[1], {id: 3, provider: "linkedin", name: "", query: "Rust", filter: "",
+    interval: 60, limit: 6, linkedinMode: "account"});
+  await waitForRender();
+  assert.ok(find(el => el.textContent === "Search with account · Rust"));
+  find(el => el.dataset.action === "settings").onclick();
+  const reopened = find(el => el.tag === "select");
+  assert.equal(reopened.value, "account");
+  reopened.value = "public";
+  reopened.onchange();
+  await submit();
+  assert.equal(saves.at(-1).linkedinMode, "public");
 });
 
 test("a delayed list never steals focus from another control after adding a source", async t => {

@@ -1,6 +1,6 @@
 [package]
 name = "careerassist-desktop"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 description = "Личный рабочий стол для поиска работы"
 authors = ["CareerAssist contributors"]
@@ -37,6 +37,7 @@ flate2 = "1"
 gio = "0.22"
 libc = "0.2"
 tar = "0.4"
+webkit2gtk = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

@@ -1,5 +1,44 @@
 const deferredKey = "careerassist.deferredUpdate";
 
+// Only create known elements. The publisher's Markdown is untrusted text.
+function appendInline(block, text) {
+  let offset = 0;
+  for (const match of text.matchAll(/\*\*([^*]+)\*\*|`([^`]+)`/g)) {
+    const element = block.ownerDocument.createElement(match[1] ? "strong" : "code");
+    element.textContent = match[1] ?? match[2];
+    block.append(text.slice(offset, match.index), element);
+    offset = match.index + match[0].length;
+  }
+  block.append(text.slice(offset));
+}
+
+function renderNotes(container, source) {
+  container.replaceChildren();
+  container.scrollTop = 0;
+  const append = (parent, tag) => {
+    const child = parent.ownerDocument.createElement(tag);
+    parent.append(child);
+    return child;
+  };
+  let list, paragraph;
+  for (const line of source.split(/\r?\n/)) {
+    const heading = /^#{1,6}\s+(.+)/.exec(line);
+    const bullet = /^[-*+]\s+(.+)/.exec(line);
+    if (!bullet) list = null;
+    if (heading || bullet || !line.trim()) paragraph = null;
+    if (heading) {
+      appendInline(append(container, "h3"), heading[1]);
+    } else if (bullet) {
+      list ??= append(container, "ul");
+      appendInline(append(list, "li"), bullet[1]);
+    } else if (line.trim()) {
+      if (paragraph) paragraph.append("\n");
+      paragraph ??= append(container, "p");
+      appendInline(paragraph, line);
+    }
+  }
+}
+
 export function bindUpdateDialog({byId, invoke, storage, t, language, onNoticeChange}) {
   const dialog = byId("update-dialog");
   const close = byId("close-update");
@@ -21,10 +60,14 @@ export function bindUpdateDialog({byId, invoke, storage, t, language, onNoticeCh
       available, confirm: available + ". " + t("beforeUpdate"), installing: t("installingUpdate"),
       checkFailed: t("checkUpdateFailed"), installFailed: t("installUpdateFailed"),
     };
-    byId("update-status").textContent = status[phase];
     const notes = byId("update-notes");
-    notes.textContent = update?.notes || "";
-    notes.hidden = !notes.textContent || phase !== "available";
+    const english = update?.notes?.trim();
+    const russian = update?.notesRu?.trim();
+    const source = language() === "ru" ? russian || english : english || russian;
+    notes.hidden = !source || phase !== "available";
+    byId("update-heading").textContent = t(notes.hidden ? "updates" : "whatsNew");
+    byId("update-status").textContent = status[phase];
+    if (!notes.hidden && dialog.open) renderNotes(notes, source);
     const diagnostic = byId("update-error");
     const [ru, en] = error.split(" / ");
     diagnostic.textContent = en && /[а-яё]/iu.test(ru) ? (language() === "en" ? en : ru) : error;

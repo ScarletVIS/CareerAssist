@@ -17,6 +17,13 @@ const MAX_DRAFT: usize = 32_000;
 const MAX_RESULT: usize = 64_000;
 const DEFAULT_OUTPUT_TOKENS: u32 = 4096;
 const IMPORT_OUTPUT_TOKENS: u32 = 8192;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TokenUsage {
+    input: u64,
+    output: u64,
+}
+
 // Source analyses share read access within their configured queue limit.
 // Interactive requests and account changes retain exclusive access.
 static REQUEST: RwLock<()> = RwLock::const_new(());
@@ -273,7 +280,8 @@ async fn call_provider(
     api_key: Option<String>,
     output_tokens: u32,
 ) -> Result<String, String> {
-    let answer = match provider {
+    let mut usage = None;
+    let result = match provider {
         Provider::Codex | Provider::ClaudeCode => {
             let model = model
                 .as_deref()
@@ -281,9 +289,9 @@ async fn call_provider(
                 .map(|name| model_name(Some(name)))
                 .transpose()?;
             if provider == Provider::ClaudeCode {
-                claude_code::generate(prompt, &claude_dir(app)?, model).await?
+                claude_code::generate(prompt, &claude_dir(app)?, model, &mut usage).await
             } else {
-                codex::generate(prompt, &codex_dir(app)?, model).await?
+                codex::generate(prompt, &codex_dir(app)?, model, &mut usage).await
             }
         }
         Provider::Claude => {
@@ -292,12 +300,36 @@ async fn call_provider(
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() < 4096 && !s.chars().any(char::is_control))
                 .ok_or("Введите API-ключ Anthropic. / Enter your Anthropic API key.")?;
-            http::claude(&prompt, model_name(model.as_deref())?, key, output_tokens).await?
+            http::claude(
+                &prompt,
+                model_name(model.as_deref())?,
+                key,
+                output_tokens,
+                &mut usage,
+            )
+            .await
         }
         Provider::Ollama => {
-            http::ollama(&prompt, model_name(model.as_deref())?, output_tokens).await?
+            http::ollama(
+                &prompt,
+                model_name(model.as_deref())?,
+                output_tokens,
+                &mut usage,
+            )
+            .await
         }
     };
+    // A provider may report usage even for a truncated or declined response.
+    // Never retry a paid request because the local counter could not be saved.
+    if (usage.is_some() || result.is_ok())
+        && crate::with_db(app.state(), |conn| {
+            crate::store::ai_usage::record(conn, usage.map(|u| (u.input, u.output)))
+        })
+        .is_err()
+    {
+        eprintln!("Could not save AI token usage.");
+    }
+    let answer = result?;
     if answer.trim().is_empty() || answer.chars().count() > MAX_RESULT {
         return Err(
             "Провайдер вернул пустой или слишком длинный текст. / Empty or oversized response."

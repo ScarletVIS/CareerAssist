@@ -68,11 +68,18 @@ For a one-time import, open **Scheduled search → Channel directory → Feeds**
 
 ### Scheduled searches
 
-Open **Scheduled search → Channel directory**. Find a source by name or choose **Sites**. Set your criteria on the right and click **Enable scheduled search**. For hh.ru, LinkedIn, GeekJob, getmatch, and Talanto, enter keywords or a public search URL. Leave the Talanto query blank to get recent public jobs. Locked postings are skipped. To add a channel by URL, choose **Telegram → Custom channel** and enter its public URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
+Open **Scheduled search → Channel directory**. Find a source by name or choose **Sites**. Set your criteria on the right and click **Enable scheduled search**. For hh.ru, GeekJob, getmatch, and Talanto, enter keywords or a public search URL. Leave the Talanto query blank to get recent public jobs. Locked postings are skipped. To add a channel by URL, choose **Telegram → Custom channel** and enter its public URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
 
 In **Scheduled search → Channel directory → Telegram**, browse categories or search by channel name or @handle. Select individual channels or all results. You can [review example posts](telegram-directory.md) without joining channels.
 
 To search across the directory, open **Getting started → Complete profile**. Save a professional headline, desired roles or skills. Choose **Suggest filter with AI** to share those fields with the configured provider and preview one filter for all new channels. You can also enter phrases manually. For example, `PHP | Laravel | Symfony` matches posts containing any of these terms. Review the list and choose **Enable scheduled search**. Existing schedules stay unchanged. AI analysis processes all matching posts in batches and may incur provider charges. Turn it off to keep posts in the local queue. Automatic applications require separate setup.
+
+For **LinkedIn**, choose a **LinkedIn mode**. **Public search** is the default. To use your account, sign in under **Settings → Connections → Job sites → LinkedIn**, then choose **Set up search**.
+
+- With **Search with account**, enter keywords or a search URL containing `keywords`. You can switch an existing public search to this mode in its source settings.
+- For **LinkedIn recommendations**, add a separate source. No query is needed.
+
+Set the interval and maximum jobs per check, then select **Enable scheduled search**. Checks and description downloads from the queue run without opening a browser window. If LinkedIn requests sign-in or a CAPTCHA, the source pauses. Sign in again in Settings and resume the source. Disconnecting or switching accounts also pauses these schedules. Previously collected jobs remain available.
 
 While the app is open, CareerAssist automatically downloads missing job descriptions for all active **LinkedIn** searches. **Awaiting descriptions** shows how many remain. Requests are at least a minute apart.
 
@@ -89,6 +96,8 @@ In **Settings → Performance**, choose the number of concurrent downloads (1–
 When you add ten or more new Telegram channels together, CareerAssist spreads their first checks over the selected interval. For 300 channels on an hourly schedule, due times are 12 seconds apart. The scheduler checks for due work every 30 seconds. Failed Telegram downloads retry after five minutes or later if Telegram has limited requests.
 
 CareerAssist checks active sources while the app is open. Talanto, Greenhouse, Lever, and Ashby postings appear in **Vacancies → Collection** with their descriptions even when AI is disconnected. **Pause** removes waiting checks, lets active work finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
+
+When a Telegram post links directly to a vacancy, CareerAssist tries to read the public listing on Talanto or the employer’s site. During preview and before automatic analysis it appends matching details and the page URL to the post. The site receives a request from your device. If the page is private, redirects elsewhere, or the post links to several jobs, CareerAssist keeps the post text. Scheduled Talanto searches recognize the same job by its ID. For an older card with a job link, choose **Run analysis again** and optionally select **Append job details** before saving.
 
 When automatic analysis is active, CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If the configured AI provider returns an error, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
 
@@ -109,11 +118,13 @@ Open a vacancy to see **Publication history**. A recognized repost adds evidence
 
 ### Sign in to LinkedIn and browse jobs
 
-1. Open **Settings → Connections → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Setup requires Python 3.10+ with venv and pip or uv. LinkedIn and hh.ru share the installation.
+1. Open **Settings → Connections → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Confirm the download. CareerAssist sets up Python, installs Playwright and Chromium, and checks that the browser starts. LinkedIn and hh.ru share the installation.
 2. Select **Connect LinkedIn**. Sign in on the site in the Chromium window within five minutes. Complete any verification on the site. If the window stays open after sign-in, open the feed or Jobs in the same tab. Close the window to cancel.
 3. Select **Browse jobs** to open LinkedIn Jobs. To run a search, choose **Search jobs**, enter keywords or a link and select **Browse on LinkedIn**. Choose **Open in LinkedIn** in a preview or a saved vacancy to view the posting. Close Chromium when you finish browsing.
+4. Enter keywords or a URL and select **Load with account** to import search results. For personal picks, select **Load recommendations**. This ignores the search field. Set a limit of 1 to 100 jobs. Chromium closes when the import finishes. Close it early to stop.
+5. Review titles, employers and descriptions. Use **Load description** or **Load selected descriptions** for missing text. CareerAssist reopens LinkedIn with the same account. In this preview, AI analysis runs only when you select **Analyze selected**. Check the jobs you want and choose **Save selected**.
 
-Browsing with your account is manual. [LinkedIn restricts automation](https://www.linkedin.com/help/linkedin/answer/a1341543) and may require another sign-in or restrict access. **Load vacancies** and scheduled searches use public pages without signing in. If a description is missing, copy it from the site and choose **Paste a LinkedIn posting**.
+[LinkedIn restricts automation](https://www.linkedin.com/help/linkedin/answer/a1341543) and may require another sign-in or restrict access. **Load vacancies** and schedules set to **Public search** work without signing in. If a description is missing, copy it from the site and choose **Paste a LinkedIn posting**.
 
 CareerAssist keeps one LinkedIn profile on this device. **Disconnect LinkedIn** removes the local profile. Saved jobs, scheduled searches and your hh.ru connection stay intact.
 
@@ -125,7 +136,7 @@ Open **Settings → Connections → Job sites → hh.ru**. You can connect one a
 
 The hh.ru integration is experimental. The [hh.ru applicant agreement](https://hh.ru/account/agreement) prohibits software that mimics applicant actions. Automation may result in account restrictions. Checks stop if the site requests verification or restricts access.
 
-1. With Python 3.10+ and either venv with pip or uv, choose **Install browser** and confirm the Playwright and Chromium download. For an existing virtual environment, set `CAREERASSIST_BROWSER_PYTHON` to its absolute Python path before launching CareerAssist.
+1. Choose **Install browser** and confirm the download. CareerAssist installs Playwright and Chromium in its own directory. It downloads uv and a private copy of Python if needed, leaving your system Python unchanged. If you already installed Playwright and Chromium in a virtual environment, skip setup and set `CAREERASSIST_BROWSER_PYTHON` to its absolute Python path before launching CareerAssist.
 2. Manual status checks are the default. Optionally enable conversation downloads and checks every ten minutes while the app runs. Opening chats may mark messages as read. Downloaded text stays in the local database without additional encryption.
 3. Select **Connect hh.ru** and sign in on the website in the separate Chromium window within five minutes. Complete any verification yourself and open Applications in the same tab if needed. Close the window to cancel. Choose **Open tracker** or go to **Applications → Tracker**. Select an application to view its history and available messages. Choose **Refresh hh.ru** to check again.
 
@@ -150,8 +161,16 @@ In **Applications**, set a status, a next action, and a due date. The app keeps 
 
 After you enable submissions, CareerAssist can send your résumé without asking about each vacancy. Check the source, saved résumé, contact details and daily limit before you turn this on. You can pause submissions in **Applications → Automatic applications**.
 
-- **Employer websites.** In **Applications → Automatic applications**, choose **Employer websites**, an active hh.ru search and a saved general résumé, set your contact details and daily limit, then review and enable submissions. While the app is running, it checks employer forms linked from new postings and logs each outcome. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
-- **Telegram applications.** Set a public channel, text filter, and interval in **Scheduled search**. In **Applications → Automatic applications**, choose **Telegram** and connect your personal account. Select the channel, a saved general résumé and a daily limit, then review and enable submissions. You can pause each channel independently and filter the shared activity log by channel. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
+In the first step, choose a minimum skill match, required skills and exclusions. All required skills must match. A single excluded phrase skips the job. When a posting has no skills list, the percentage covers only skills from your collection and required skills recognized in the text. A minimum above 0% skips postings with no recognized skills.
+
+In the second step, check your AI provider. It will write a separate letter for each matching job using your profile headline, About me text, desired roles and skills, along with the job requirements. Requests may incur charges. The app sends the letter automatically. If generation fails, the app skips the application and logs the reason.
+
+If the form accepts a résumé but has no cover letter field, CareerAssist sends only your résumé and contact details. It skips forms that cannot accept a résumé and Telegram posts explicitly asking for no résumé without calling AI.
+
+**After updating**, review and re-enable existing rules to allow background generation. If you change providers, confirm the new provider in your automatic application settings.
+
+- **Employer websites.** In **Applications → Automatic applications**, choose **Employer websites**, an active hh.ru search and a saved general résumé, then set the daily limit. The form uses your profile name and primary email, falling back to the first email if none is marked primary. While the app is running, it checks employer forms linked from new postings and logs each outcome. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
+- **Telegram applications.** In **Applications → Automatic applications**, choose **Telegram** and connect your personal account. Select an active schedule or find a channel by category, name or handle. For a new channel, set the interval and choose **Connect channel** to start scheduled search with AI analysis off. Select a saved general résumé and a daily limit, then review and enable submissions. You can pause each channel independently and filter the shared activity log by channel. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
 
 For Telegram, save the account setup script from the app. Run `python3 telegram-account.py setup` on Linux or macOS, or `py -3 telegram-account.py setup` on Windows, from the download folder. Use Python 3.9 or later and your own [Telegram API ID and hash](https://my.telegram.org/apps). Follow the sign-in prompts in the terminal, then check the connection in CareerAssist. To sign out, run the same command with `logout` in place of `setup`.
 
@@ -168,6 +187,8 @@ Open **Settings → AI and transcription → Interview transcription** and selec
 ## Optional AI assistance
 
 Open **Settings → AI and transcription → AI connection** to choose a provider for chats and document edits. Select **Test connection** to send a sample message. CareerAssist remembers the provider and model names and keeps the Claude key until you close the app.
+
+**Token usage** shows input and output tokens for today and the last seven local calendar days. Each bar compares one day with the busiest day in that period. Select **Refresh** after background job analysis to see the latest totals. Tracking starts with your first request in a version that supports it. Totals include usage reported by providers for CareerAssist requests, including connection tests. A warning appears if any counts are missing. Local Whisper transcription uses no AI provider tokens.
 
 | Provider | Setup | Where the text is processed |
 |---|---|---|

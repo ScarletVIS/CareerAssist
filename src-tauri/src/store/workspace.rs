@@ -20,6 +20,14 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    pub(crate) fn position_titles(&self) -> Vec<String> {
+        self.details
+            .iter()
+            .flat_map(|details| &details.positions)
+            .map(|position| position.title.clone())
+            .collect()
+    }
+
     pub(crate) fn validate_details(&self) -> Result<()> {
         if let Some(details) = &self.details {
             details.validate()?;

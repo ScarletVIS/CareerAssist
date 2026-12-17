@@ -5,7 +5,10 @@ use super::{
         remember_duplicate_link,
     },
 };
-use crate::telegram::{canonical_public_post, channel_name};
+use crate::{
+    catalog_identity,
+    telegram::{canonical_public_post, channel_name, details::posting_key},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -218,7 +221,7 @@ pub(super) fn matches_filter(description: &str, lowercase_filter: &str) -> bool 
     if lowercase_filter.is_empty() {
         return true;
     }
-    let text = description.to_lowercase();
+    let text = crate::telegram::details::visible_text(description).to_lowercase();
     if !lowercase_filter.contains(ALTERNATIVE) {
         return text.contains(lowercase_filter);
     }
@@ -325,9 +328,9 @@ pub(crate) fn complete(
                 counts.existing += 1;
             } else {
                 tx.execute(
-                    "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key,published_at)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![check.id, url, post_id, draft.title, draft.description, body_key, published_at],
+                    "INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description,body_key,published_at,posting_key)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                    params![check.id, url, post_id, draft.title, draft.description, body_key, published_at, posting_key(&draft.description)],
                 )?;
                 counts.added += 1;
             }
@@ -517,10 +520,57 @@ pub(crate) fn finish_post(
     Ok(result)
 }
 
+// Keep this derived column out of backups. Rebuild it for pre-v35 queues and
+// retire pending posts whose job was already saved through another source.
+pub(super) fn backfill_links(tx: &Transaction<'_>) -> Result<()> {
+    let mut scan =
+        tx.prepare("SELECT rowid,description FROM telegram_channel_post WHERE dismissed=0")?;
+    let mut update =
+        tx.prepare("UPDATE telegram_channel_post SET posting_key=?2 WHERE rowid=?1")?;
+    let mut rows = scan.query([])?;
+    while let Some(row) = rows.next()? {
+        if let Some(key) = posting_key(&row.get::<_, String>(1)?) {
+            update.execute(params![row.get::<_, i64>(0)?, key])?;
+        }
+    }
+    let imported = tx
+        .prepare(
+            "SELECT p.posting_key, MIN(k.vacancy_id) FROM telegram_channel_post p
+         JOIN vacancy_exchange_key k ON k.kind='url' AND k.value=p.posting_key
+         WHERE p.dismissed=0 AND p.posting_key IS NOT NULL
+         GROUP BY p.posting_key HAVING MIN(k.vacancy_id)=MAX(k.vacancy_id)",
+        )?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (key, id) in imported {
+        resolve_linked(tx, id, &key)?;
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_linked(tx: &Transaction<'_>, id: i64, key: &str) -> Result<()> {
+    let mut resolve = tx.prepare_cached(
+        "UPDATE telegram_channel_post SET dismissed=1
+         WHERE posting_key=?1 AND dismissed=0 RETURNING url,published_at",
+    )?;
+    let mut rows = resolve.query([key])?;
+    while let Some(row) = rows.next()? {
+        let url: String = row.get(0)?;
+        let day: Option<String> = row.get(1)?;
+        super::publications::record(tx, id, Some(&url), day.as_deref(), None)?;
+    }
+    Ok(())
+}
+
 // Called in the same transaction as the vacancy write (including an existing match).
 pub(crate) fn resolve_import(tx: &Transaction<'_>, id: i64, draft: &Draft) -> Result<()> {
     let mut keys = HashSet::new();
     let mut posts = HashSet::new();
+    if let Some(key) = catalog_identity::telegram_link(Some(&draft.url), &draft.description)
+        .or_else(|| catalog_identity::url_key(&draft.url))
+    {
+        resolve_linked(tx, id, &key)?;
+    }
     if let Some(url) = canonical_telegram_post(&draft.url) {
         // Additional positions in a numbered jobAssist post are independent.
         if url.contains("?n=") {
@@ -723,7 +773,7 @@ pub(crate) fn validate(backup: &Snapshot, has_schedule_fields: bool) -> Result<(
 }
 
 // Called inside backup's transaction after validation.
-pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
+pub(crate) fn restore(conn: &Transaction<'_>, backup: &Snapshot) -> Result<()> {
     conn.execute("DELETE FROM telegram_channel", [])?;
     let defaults = SavedSchedule::default();
     for channel in &backup.channels {
@@ -757,6 +807,7 @@ pub(crate) fn restore(conn: &Connection, backup: &Snapshot) -> Result<()> {
             )?;
         }
     }
+    backfill_links(conn)?;
     spread_first_checks(conn, 0)
 }
 

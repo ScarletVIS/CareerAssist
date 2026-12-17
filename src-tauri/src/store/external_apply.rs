@@ -1,5 +1,5 @@
 //! Local schedule and dispatch ledger. A committed pending row precedes every external POST.
-use super::{Result, intake, scheduled_sources, vacancy_inbox};
+use super::{Result, apply_filters::Filters, intake, scheduled_sources, vacancy_inbox};
 use crate::external_apply::destination::employer_url;
 use crate::external_form::Outcome;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -13,15 +13,15 @@ pub(crate) struct Rule {
     pub resume_id: i64,
     pub origins: Vec<String>,
     pub daily_limit: i64,
-    pub name: String,
-    pub email: String,
-    pub letter: String,
+    #[serde(default)]
+    pub filters: Filters,
+    pub letter_provider: Option<crate::ai::Provider>,
 }
 
 pub(crate) fn load(conn: &Connection) -> Result<Rule> {
-    let (mut rule, origins) = conn.query_row(
+    let (mut rule, origins, filters) = conn.query_row(
         "SELECT enabled AND search_id IS NOT NULL AND resume_id IS NOT NULL,
-             COALESCE(search_id,0),COALESCE(resume_id,0),origins,daily_limit,name,email,letter
+             COALESCE(search_id,0),COALESCE(resume_id,0),origins,daily_limit,letter_provider,filters
          FROM external_apply_rule WHERE singleton=1",
         [],
         |r| {
@@ -32,39 +32,98 @@ pub(crate) fn load(conn: &Connection) -> Result<Rule> {
                     resume_id: r.get(2)?,
                     origins: vec![],
                     daily_limit: r.get(4)?,
-                    name: r.get(5)?,
-                    email: r.get(6)?,
-                    letter: r.get(7)?,
+                    letter_provider: r.get(5)?,
+                    filters: Filters::default(),
                 },
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(6)?,
             ))
         },
     )?;
     rule.origins = serde_json::from_str(&origins)?;
+    rule.filters = serde_json::from_str(&filters)?;
     Ok(rule)
 }
 
-pub(crate) fn save(conn: &mut Connection, rule: &Rule) -> Result<()> {
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Contacts {
+    pub name: String,
+    pub email: String,
+}
+
+fn valid_email(email: &str) -> bool {
+    let Some((user, host)) = email.split_once('@') else {
+        return false;
+    };
+    email.len() <= 320
+        && !user.is_empty()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+/=?^_`{|}~-".contains(&b))
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+pub(crate) fn contacts(conn: &Connection) -> Result<Option<Contacts>> {
+    let profile = super::workspace::get_profile(conn)?;
+    let details = profile.details.unwrap_or_default();
+    let name = [profile.name.trim(), details.family_name.trim()]
+        .join(" ")
+        .trim()
+        .to_owned();
+    let mut emails = details.contacts.iter().filter(|c| c.kind == "email");
+    let Some(contact) = emails.clone().find(|c| c.primary).or_else(|| emails.next()) else {
+        return Ok(None);
+    };
+    let email = contact.value.trim();
+    if profile.name.trim().is_empty()
+        || name.len() > 300
+        || name.chars().any(char::is_control)
+        || !valid_email(email)
+    {
+        return Ok(None);
+    }
+    Ok(Some(Contacts {
+        name,
+        email: email.to_owned(),
+    }))
+}
+
+// An existing opt-in must not silently start using a different identity.
+pub(super) fn migrate_contacts(tx: &Transaction) -> Result<()> {
+    let old = tx
+        .query_row(
+            "SELECT name,email FROM external_apply_rule WHERE enabled=1",
+            [],
+            |r| {
+                Ok(Contacts {
+                    name: r.get(0)?,
+                    email: r.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(old) = old
+        && contacts(tx)? != Some(old)
+    {
+        pause(tx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save(conn: &mut Connection, rule: &Rule, reviewed: &Contacts) -> Result<()> {
     if !(1..=200).contains(&rule.daily_limit) || rule.origins.len() > 100 {
         return Err("Проверьте дневной лимит (1–200) и список сайтов (до 100). / Check the daily limit (1–200) and the allowed sites (up to 100).".into());
     }
-    let name = rule.name.trim();
-    let email = rule.email.trim();
-    let valid_email = email
-        .split_once('@')
-        .is_some_and(|(user, host)| !user.is_empty() && host.contains('.') && !host.contains('@'));
-    if name.len() > 300
-        || email.len() > 320
-        || rule.letter.len() > 32_000
-        || name.chars().any(char::is_control)
-        || email.chars().any(char::is_whitespace)
-        || email.chars().any(char::is_control)
-        || (rule.enabled && (name.is_empty() || !valid_email))
-    {
-        return Err(
-            "Проверьте имя, email и текст письма. / Check the name, email and letter.".into(),
-        );
-    }
+    rule.filters.validate()?;
     let mut origins = Vec::new();
     for origin in &rule.origins {
         let url = employer_url(origin)
@@ -76,6 +135,12 @@ pub(crate) fn save(conn: &mut Connection, rule: &Rule) -> Result<()> {
         }
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if rule.enabled {
+        super::apply_provider::validate(&tx, rule.letter_provider)?;
+    }
+    if rule.enabled && contacts(&tx)?.as_ref() != Some(reviewed) {
+        return Err("Контакты изменились. Проверьте имя и почту в профиле и откройте автоотклики заново. / Contact details changed. Check your profile name and email and reopen automatic applications.".into());
+    }
     let valid_source: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM vacancy_search WHERE id=?1 AND provider='hh' AND (NOT ?2 OR (enabled=1 AND stopped=0)))",
         params![rule.search_id, rule.enabled],
@@ -101,8 +166,8 @@ pub(crate) fn save(conn: &mut Connection, rule: &Rule) -> Result<()> {
         params![rule.search_id, rule.enabled],
     )?;
     tx.execute("UPDATE external_apply_rule SET revision=revision+1,enabled=?1,search_id=NULLIF(?2,0),resume_id=NULLIF(?3,0),
-            origins=?4,daily_limit=?5,name=?6,email=?7,letter=?8 WHERE singleton=1",
-        params![rule.enabled,rule.search_id,rule.resume_id,serde_json::to_string(&origins)?,rule.daily_limit,name,email,rule.letter],
+            origins=?4,daily_limit=?5,letter='',letter_provider=?6,filters=?7 WHERE singleton=1",
+        params![rule.enabled,rule.search_id,rule.resume_id,serde_json::to_string(&origins)?,rule.daily_limit,rule.letter_provider,serde_json::to_string(&rule.filters)?],
     )?;
     tx.commit()?;
     Ok(())
@@ -110,6 +175,12 @@ pub(crate) fn save(conn: &mut Connection, rule: &Rule) -> Result<()> {
 
 pub(crate) fn user_pause(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pause(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn pause(tx: &Transaction) -> Result<()> {
     tx.execute(
         "UPDATE external_apply_rule SET enabled=0,revision=revision+1",
         [],
@@ -118,13 +189,12 @@ pub(crate) fn user_pause(conn: &mut Connection) -> Result<()> {
         "DELETE FROM external_apply_job WHERE status IN ('queued','checking','deferred')",
         [],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
 pub(super) fn reset_collection(tx: &Transaction) -> Result<()> {
     tx.execute("UPDATE external_apply_rule SET enabled=0,revision=revision+1,search_id=NULL,resume_id=NULL,
-                origins='[]',name='',email='',letter='',daily_limit=5",[])?;
+                origins='[]',filters='{}',letter='',letter_provider=NULL,daily_limit=5",[])?;
     tx.execute(
         "DELETE FROM external_apply_job WHERE status IN ('queued','checking','deferred')",
         [],
@@ -137,8 +207,9 @@ pub(crate) struct Work {
     pub hh_url: String,
     pub application_url: Option<String>,
     pub rule: Rule,
+    pub contacts: Contacts,
     pub resume: String,
-    draft: intake::Draft,
+    pub draft: intake::Draft,
     attempt: i64,
     collection: String,
 }
@@ -169,7 +240,7 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
     let Some((revision, resume, collection)) = live else {
         return Ok(None);
     };
-    // The lease only covers read-only form inspection. A POST reservation never expires.
+    // Form inspection and letter generation have a lease. A POST reservation never expires.
     let row = tx.query_row(
         "UPDATE external_apply_job SET status='checking',attempt=attempt+1,next_at=unixepoch()+300,attempted_at=unixepoch(),message=''
          WHERE hh_url=(SELECT hh_url FROM external_apply_job WHERE search_id=?1 AND status IN ('queued','deferred','checking')
@@ -194,10 +265,24 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
         tx.commit()?;
         return Ok(None);
     }
+    let Some(contacts) = contacts(&tx)? else {
+        pause(&tx)?;
+        tx.commit()?;
+        return Ok(None);
+    };
+    if let Some(reason) = rule.filters.rejection(&tx, &draft)? {
+        tx.execute(
+            "UPDATE external_apply_job SET status='skipped',message=?1 WHERE hh_url=?2",
+            params![reason, hh_url],
+        )?;
+        tx.commit()?;
+        return Ok(None);
+    }
     let application_url = draft.application_url.clone();
     tx.commit()?;
     Ok(Some(Work {
         hh_url,
+        contacts,
         application_url,
         revision,
         rule,
@@ -223,6 +308,14 @@ pub(crate) fn hh_only(conn: &mut Connection, work: &Work, message: &str) -> Resu
     resolve_check(conn, work, "hhOnly", message)
 }
 
+pub(crate) fn wait_for_settings(conn: &Connection, work: &Work) -> Result<()> {
+    conn.execute("UPDATE external_apply_job SET status='deferred',next_at=unixepoch()+60,
+        attempt=attempt-1,message='Ожидает настройки ИИ. / Waiting for AI settings.'
+        WHERE hh_url=?1 AND attempt=?2 AND status='checking' AND (SELECT revision FROM external_apply_rule)=?3",
+        params![work.hh_url,work.attempt,work.revision])?;
+    Ok(())
+}
+
 pub(crate) fn defer(conn: &mut Connection, work: &Work, message: &str) -> Result<()> {
     conn.execute("UPDATE external_apply_job SET status=CASE WHEN attempt>=4 THEN 'skipped' ELSE 'deferred' END,
         next_at=unixepoch()+600*attempt,message=?3 WHERE hh_url=?1 AND attempt=?2 AND status='checking'
@@ -246,6 +339,21 @@ fn local_vacancy(conn: &Connection, work: &Work, destination: &str) -> Result<Op
 }
 
 pub(crate) fn reserve(conn: &mut Connection, work: &Work, destination: &str) -> Result<bool> {
+    check(conn, work, destination, true)
+}
+
+pub(crate) fn prepare_letter(
+    conn: &mut Connection,
+    work: &Work,
+    destination: &str,
+) -> Result<super::workspace::Profile> {
+    if !check(conn, work, destination, false)? {
+        return Err("Application no longer eligible".into());
+    }
+    super::workspace::get_profile(conn)
+}
+
+fn check(conn: &mut Connection, work: &Work, destination: &str, reserve: bool) -> Result<bool> {
     let url = employer_url(destination)
         .ok_or("Проверьте адрес формы отклика. / Check the application form URL.")?;
     if !work.rule.origins.is_empty()
@@ -260,11 +368,27 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, destination: &str) -> 
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let live: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM external_apply_rule r JOIN vacancy_search s ON s.id=r.search_id
-         WHERE r.revision=?1 AND r.enabled=1 AND r.resume_id IS NOT NULL AND s.enabled=1 AND s.stopped=0 AND s.provider='hh')",
-        [work.revision],
+         WHERE r.revision=?1 AND r.enabled=1 AND r.resume_id IS NOT NULL AND s.enabled=1 AND s.stopped=0 AND s.provider='hh'
+           AND EXISTS(SELECT 1 FROM external_apply_job WHERE hh_url=?2 AND attempt=?3 AND status='checking'))",
+        params![work.revision, work.hh_url, work.attempt],
         |r| r.get(0),
     )?;
     if !live || !quota_available(&tx, work.rule.daily_limit)? {
+        return Ok(false);
+    }
+    if contacts(&tx)?.as_ref() != Some(&work.contacts) {
+        resolve_check(
+            &tx,
+            work,
+            "skipped",
+            "Контакты в профиле изменились. / Profile contacts changed.",
+        )?;
+        tx.commit()?;
+        return Ok(false);
+    }
+    if let Some(reason) = work.rule.filters.rejection(&tx, &work.draft)? {
+        resolve_check(&tx, work, "skipped", &reason)?;
+        tx.commit()?;
         return Ok(false);
     }
     let local = intake::find_duplicate(&tx, &work.draft)?;
@@ -291,6 +415,8 @@ pub(crate) fn reserve(conn: &mut Connection, work: &Work, destination: &str) -> 
             params![work.attempt,work.hh_url],
         )?;
         false
+    } else if !reserve {
+        true
     } else {
         tx.execute("UPDATE external_apply_job SET status='pending',attempted_at=unixepoch(),destination=?3,message=''
             WHERE hh_url=?1 AND status='checking' AND attempt=?2",

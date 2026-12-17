@@ -1,5 +1,5 @@
 //! Run the installed Claude Code binary. Only the CLI performs sign-in and handles credentials.
-use super::cli;
+use super::{TokenUsage, cli, http::claude_usage};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
@@ -176,28 +176,35 @@ fn configure_text(cmd: &mut Command, model: Option<&str>) {
     }
 }
 
-fn parse_answer(code: Option<i32>, bytes: &[u8]) -> Result<String, String> {
+fn parse_answer(
+    code: Option<i32>,
+    bytes: &[u8],
+    usage: &mut Option<TokenUsage>,
+) -> Result<String, String> {
     #[derive(Deserialize)]
     struct Response {
         subtype: String,
         is_error: bool,
-        result: String,
+        result: Option<String>,
+        #[serde(default)]
+        usage: serde_json::Value,
     }
     let answer: Response = serde_json::from_slice(bytes).map_err(|_| RESPONSE)?;
-    if code != Some(0)
-        || answer.is_error
-        || answer.subtype != "success"
-        || answer.result.trim().is_empty()
-    {
+    *usage = claude_usage(&answer.usage);
+    if code != Some(0) || answer.is_error || answer.subtype != "success" {
         return Err(RESPONSE.into());
     }
-    Ok(answer.result)
+    answer
+        .result
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| RESPONSE.into())
 }
 
 pub(super) async fn generate(
     prompt: String,
     state_dir: &Path,
     model: Option<&str>,
+    usage: &mut Option<TokenUsage>,
 ) -> Result<String, String> {
     if !account(state_dir).await?.signed_in {
         return Err(LOGIN.into());
@@ -206,7 +213,7 @@ pub(super) async fn generate(
     let mut cmd = command(state_dir, cwd.path())?;
     configure_text(&mut cmd, model);
     let (code, bytes) = run(&mut cmd, Some(&prompt), 120, RESPONSE).await?;
-    parse_answer(code, &bytes)
+    parse_answer(code, &bytes, usage)
 }
 
 #[cfg(test)]
@@ -268,13 +275,56 @@ mod tests {
     #[test]
     fn accepts_only_a_successful_text_reply_and_discards_diagnostics() {
         let success = br#"{"subtype":"success","is_error":false,"result":"Example"}"#;
-        assert_eq!(parse_answer(Some(0), success).unwrap(), "Example");
-        assert_eq!(parse_answer(Some(1), success).unwrap_err(), RESPONSE);
-        let error = br#"{"subtype":"success","is_error":true,"result":"Private details"}"#;
-        assert_eq!(parse_answer(Some(0), error).unwrap_err(), RESPONSE);
+        let mut usage = None;
         assert_eq!(
-            parse_answer(Some(0), b"Private details").unwrap_err(),
+            parse_answer(Some(0), success, &mut usage).unwrap(),
+            "Example"
+        );
+        assert_eq!(usage, None);
+        assert_eq!(
+            parse_answer(Some(1), success, &mut usage).unwrap_err(),
             RESPONSE
+        );
+        let error = br#"{"subtype":"success","is_error":true,"result":"Private details"}"#;
+        assert_eq!(
+            parse_answer(Some(0), error, &mut usage).unwrap_err(),
+            RESPONSE
+        );
+        assert_eq!(
+            parse_answer(Some(0), b"Private details", &mut usage).unwrap_err(),
+            RESPONSE
+        );
+    }
+
+    #[test]
+    fn uses_result_usage_once_including_when_the_cli_returns_an_error() {
+        let mut usage = None;
+        let success = br#"{"subtype":"success","is_error":false,"result":"Example",
+            "usage":{"input_tokens":3,"cache_read_input_tokens":7,"output_tokens":5},
+            "modelUsage":{"test":{"inputTokens":3,"outputTokens":5}}}"#;
+        assert_eq!(
+            parse_answer(Some(0), success, &mut usage).unwrap(),
+            "Example"
+        );
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                input: 10,
+                output: 5
+            })
+        );
+        let error = br#"{"subtype":"error_max_turns","is_error":true,
+            "usage":{"input_tokens":2,"output_tokens":4}}"#;
+        assert_eq!(
+            parse_answer(Some(1), error, &mut usage).unwrap_err(),
+            RESPONSE
+        );
+        assert_eq!(
+            usage,
+            Some(TokenUsage {
+                input: 2,
+                output: 4
+            })
         );
     }
 }

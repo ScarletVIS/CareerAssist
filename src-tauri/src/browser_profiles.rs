@@ -10,6 +10,17 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 
+#[derive(Debug)]
+pub(crate) struct ProfileLock(fs::File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent child process can inherit the open file until exec.
+        // Closing our handle alone would leave the profile temporarily locked.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) fn root(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_local_data_dir().map_err(|_| STORAGE.into())
 }
@@ -32,7 +43,7 @@ impl Provider {
     }
     // Another desktop process can start cleanup while this one is signing in.
     // Keep the lock outside the profile so that replacing the profile stays safe.
-    pub(crate) fn lock(self, dir: &Path, busy: &str) -> Result<fs::File, String> {
+    pub(crate) fn lock(self, dir: &Path, busy: &str) -> Result<ProfileLock, String> {
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -43,7 +54,7 @@ impl Provider {
             fs::TryLockError::WouldBlock => busy,
             fs::TryLockError::Error(_) => STORAGE,
         })?;
-        Ok(file)
+        Ok(ProfileLock(file))
     }
 
     pub(crate) fn profile_path(self, dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -158,6 +169,20 @@ mod tests {
             .remove_profile(root.path(), name)
             .unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn releasing_a_profile_does_not_wait_for_inherited_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = Provider::Linkedin.lock(dir.path(), "busy").unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        drop(lock);
+        let _next = Provider::Linkedin.lock(dir.path(), "busy").unwrap();
+        drop(inherited);
+        assert_eq!(
+            Provider::Linkedin.lock(dir.path(), "busy").unwrap_err(),
+            "busy"
+        );
     }
 
     #[test]

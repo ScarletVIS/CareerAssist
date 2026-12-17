@@ -1,3 +1,6 @@
+pub(crate) mod details;
+mod pages;
+
 use crate::{
     boards::{Listing, network},
     search_limits::Queues,
@@ -99,6 +102,7 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
             continue;
         }
         let text = message.select_single(".tgme_widget_message_text");
+        details::annotate_links(&text);
         crate::telegram_apply::annotate_links(&text);
         let body = text.formatted_text();
         let description = body.trim();
@@ -130,8 +134,10 @@ fn parse_messages(html: &str, target: &Target) -> Result<Vec<Listing>, String> {
 
 #[tauri::command]
 pub(crate) async fn telegram_vacancies(
+    app: tauri::AppHandle,
     queues: tauri::State<'_, Queues>,
     input: String,
+    filter: Option<String>,
 ) -> Result<Vec<Listing>, String> {
     let target = Target::parse(&input)?;
     if let Some(deadline) = queues.telegram_deadline() {
@@ -143,7 +149,25 @@ pub(crate) async fn telegram_vacancies(
     let _permit = queues
         .fetch(crate::store::scheduled_sources::Provider::Telegram, true)
         .await;
-    fetch(&queues, &target).await
+    let mut posts = fetch(&queues, &target).await?;
+    drop(_permit);
+    if let Some(filter) = filter {
+        let term = filter.trim().to_lowercase();
+        posts.retain(|post| {
+            details::visible_text(&post.description)
+                .to_lowercase()
+                .contains(&term)
+        });
+    }
+    // Stop at the batch deadline and return all original posts, including
+    // those whose detail page was unavailable or not reached in time.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        for post in &mut posts {
+            details::enrich(&app, post, true).await;
+        }
+    })
+    .await;
+    Ok(posts)
 }
 
 pub(crate) async fn channel_vacancies(

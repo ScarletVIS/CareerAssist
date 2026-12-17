@@ -142,7 +142,8 @@ def check_analysis(binary, profile):
             with lock:
                 active -= 1
             answer = json.dumps(dict(skills=["Rust"], analysis="Example engineering job."))
-            data = json.dumps(dict(done=True, message=dict(role="assistant", content=answer))).encode()
+            data = json.dumps(dict(done=True, message=dict(role="assistant", content=answer),
+                                   prompt_eval_count=17, eval_count=4)).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -163,8 +164,46 @@ def check_analysis(binary, profile):
                     sleep(.1)
                 assert (calls, peak) == (6, 2), (calls, peak)
                 print("PASS Six saved posts imported with peak AI concurrency", peak)
+                usage = conn.execute("SELECT input_tokens,output_tokens,unreported FROM ai_token_day").fetchall()
+                assert usage == [(102, 24, 0)], usage
+                # Include yesterday in the week but exclude the same weekday last week.
+                conn.execute("""INSERT INTO ai_token_day VALUES
+                    (date('now','localtime','-1 day'),30,5,0),
+                    (date('now','localtime','-7 days'),800,90,0)""")
+                conn.commit()
+                open_ai_settings()
+                wait_for_totals(126, 161)
+                click("Проверить подключение", "Test connection")
+                wait_for_totals(147, 182)
+            with scale.launch(binary, profile):
+                open_ai_settings()
+                wait_for_totals(147, 182)
+                assert calls == 7, calls
+                print("PASS Token totals after parallel analyses, connection test and restart")
         finally:
             server.shutdown()
+
+
+def open_ai_settings():
+    scale.find("Перейти к вакансиям", "Go to jobs", "Недельная сводка", "Weekly summary")
+    click("Настройки", "Settings")
+    click("ИИ и расшифровка", "AI and transcription")
+    scale.find("Расход токенов", "Token usage")
+
+
+def wait_for_totals(today, week):
+    # WebKit exposes definition values through AT-SPI Text, without a name.
+    deadline = monotonic() + 8
+    while monotonic() < deadline:
+        try:
+            values = [Atspi.Text.get_text(node, 0, -1)
+                      for node, _ in scale.nodes(Atspi.get_desktop(0)) if node.is_text()]
+        except GLib.Error:
+            continue
+        if all(any(value.startswith(str(count)) for value in values) for count in (today, week)):
+            return
+        sleep(.05)
+    raise AssertionError(("Unexpected usage totals", today, week, values))
 
 
 if __name__ == "__main__":

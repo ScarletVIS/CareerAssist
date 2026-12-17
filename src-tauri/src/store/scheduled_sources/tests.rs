@@ -5,6 +5,7 @@ fn settings(provider: Provider, query: &str) -> Settings {
     Settings {
         id: None,
         provider,
+        linkedin_mode: None,
         name: "Backend".into(),
         query: query.into(),
         filter: String::new(),
@@ -375,7 +376,9 @@ fn active_queues_are_ready_before_next_fetch_and_during_source_cooldown() {
     record_queue_result(&db, Provider::Telegram, telegram.id, 40, None).unwrap();
     let snapshot = telegram_channels::snapshot(&db).unwrap();
     telegram_channels::validate(&snapshot, true).unwrap();
-    telegram_channels::restore(&db, &snapshot).unwrap();
+    let tx = db.transaction().unwrap();
+    telegram_channels::restore(&tx, &snapshot).unwrap();
+    tx.commit().unwrap();
     let telegram = list(&db)
         .unwrap()
         .into_iter()
@@ -1134,4 +1137,206 @@ fn telegram_backup_keeps_literal_pipes_distinct_from_directory_alternatives() {
         let scan = telegram_channels::complete(&mut restored, &check, 2, Ok(&[one, both])).unwrap();
         assert_eq!(scan.added + scan.existing, expected);
     }
+}
+
+#[test]
+fn captcha_pauses_only_the_affected_search_and_survives_analysis_and_restart() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("schedules.db");
+    let mut db = store::open(&path).unwrap();
+    let hh = save(&mut db, &settings(Provider::Hh, "Rust"), 10).unwrap();
+    let other = save(&mut db, &settings(Provider::Hh, "Python"), 10).unwrap();
+    let li = save(&mut db, &settings(Provider::Linkedin, "SQL"), 10).unwrap();
+    let claim = vacancy_searches::claim(&db, hh.id, 10, false)
+        .unwrap()
+        .unwrap();
+    vacancy_searches::finish(&mut db, &claim, 11, &[], Some(crate::headhunter::CAPTCHA)).unwrap();
+    let claim = linkedin_searches::claim(&db, li.id, 10, false)
+        .unwrap()
+        .unwrap();
+    let job = posting("https://www.linkedin.com/jobs/view/34");
+    linkedin_searches::finish(
+        &mut db,
+        &claim,
+        11,
+        &[job],
+        false,
+        Some(crate::linkedin::CAPTCHA),
+    )
+    .unwrap();
+    record_queue_result(&db, Provider::Hh, hh.id, 1, None).unwrap();
+    record(
+        &db,
+        Provider::Linkedin,
+        li.id,
+        12,
+        Some(1),
+        0,
+        Some("AI error"),
+    )
+    .unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert_eq!(due(&db, 10000).unwrap(), [(Provider::Hh, other.id)]);
+    assert!(queued(&db, false).unwrap().is_empty());
+    let hh_id = hh.id;
+    for (source, error) in [
+        (hh, crate::headhunter::CAPTCHA),
+        (li, crate::linkedin::CAPTCHA),
+    ] {
+        let current = get(&db, source.provider, source.id).unwrap();
+        assert_eq!(current.mode, Mode::Paused);
+        assert_eq!(current.last_error.as_deref(), Some(error));
+        assert!(current.next_run.is_none());
+        if source.provider == Provider::Linkedin {
+            assert_eq!(current.pending, 1);
+        }
+        let resumed = set_mode(&db, source.provider, source.id, Mode::Active, 10001).unwrap();
+        assert!(resumed.last_error.is_none());
+    }
+    let claim = vacancy_searches::claim(&db, hh_id, 10002, false)
+        .unwrap()
+        .unwrap();
+    vacancy_searches::finish(&mut db, &claim, 10003, &[], None).unwrap();
+    assert!(get(&db, Provider::Hh, hh_id).unwrap().last_error.is_none());
+}
+
+#[test]
+fn changing_linkedin_access_resets_scan_state_but_keeps_the_inbox() {
+    use linkedin_searches as li;
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut edit = settings(Provider::Linkedin, "Rust");
+    let id = save(&mut db, &edit, 10).unwrap().id;
+    let mut job = posting("https://www.linkedin.com/jobs/view/42");
+    job.description.clear();
+    let claim = li::claim(&db, id, 10, false).unwrap().unwrap();
+    li::finish(&mut db, &claim, 11, &[job], true, None).unwrap();
+    let stale = li::claim(&db, id, 12, true).unwrap().unwrap();
+    let stale_detail = li::next_detail(&db, 12).unwrap().unwrap();
+    assert_eq!(stale.checkpoint.len(), 1);
+    edit.id = Some(id);
+    edit.linkedin_mode = Some(LinkedinMode::Account);
+    assert!(save(&mut db, &edit, 12).is_err());
+    assert_eq!(li::mode(&db, id).unwrap(), LinkedinMode::Public);
+    db.execute("INSERT INTO linkedin_connection VALUES(1,'profile',0)", [])
+        .unwrap();
+    let account = save(&mut db, &edit, 13).unwrap();
+    assert_eq!(account.pending, 1);
+    assert_eq!(account.next_run, Some(13));
+    assert_eq!(
+        serde_json::to_value(&account).unwrap()["linkedinMode"],
+        "account"
+    );
+    assert!(
+        li::finish(&mut db, &stale, 14, &[], true, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!li::finish_detail(&mut db, &stale_detail, 14).unwrap());
+    let current = li::claim(&db, id, 14, false).unwrap().unwrap();
+    assert_eq!(current.linkedin_mode, LinkedinMode::Account);
+    assert!(current.checkpoint.is_empty() && current.staged.is_empty());
+    edit.linkedin_mode = None;
+    edit.name = "Updated name".into();
+    assert_eq!(
+        save(&mut db, &edit, 15).unwrap().linkedin_mode,
+        LinkedinMode::Account
+    );
+    let detail = li::next_detail(&db, 16).unwrap().unwrap();
+    assert_eq!(detail.linkedin_mode, LinkedinMode::Account);
+    let login = crate::linkedin_browser::LOGIN;
+    assert!(li::pause_detail_for_login(&mut db, &detail, 16, login).unwrap());
+    assert!(!li::pause_detail_for_login(&mut db, &detail, 17, login).unwrap());
+    assert!(li::next_detail(&db, 17).unwrap().is_none());
+    record_queue_result(&db, Provider::Linkedin, id, 0, None).unwrap();
+    record(&db, Provider::Linkedin, id, 17, None, 0, Some("late")).unwrap();
+    let paused = get(&db, Provider::Linkedin, id).unwrap();
+    assert_eq!(paused.mode, Mode::Paused);
+    assert_eq!(paused.last_error.as_deref(), Some(login));
+    db.execute("UPDATE linkedin_connection SET needs_login=1", [])
+        .unwrap();
+    assert!(set_mode(&db, Provider::Linkedin, id, Mode::Active, 17).is_err());
+    db.execute("UPDATE linkedin_connection SET needs_login=0", [])
+        .unwrap();
+    let active = set_mode(&db, Provider::Linkedin, id, Mode::Active, 18).unwrap();
+    assert!(active.last_error.is_none());
+    assert_eq!(li::next_detail(&db, 18).unwrap().unwrap().search_id, id);
+    edit.linkedin_mode = Some(LinkedinMode::Public);
+    assert_eq!(save(&mut db, &edit, 19).unwrap().pending, 1);
+    assert!(!li::pause_detail_for_login(&mut db, &detail, 19, login).unwrap());
+    li::pause_for_login(&db, id, login).unwrap();
+    assert_eq!(get(&db, Provider::Linkedin, id).unwrap().mode, Mode::Active);
+}
+
+#[test]
+fn linkedin_recommendations_survive_restart_and_pause_for_login_or_profile_change() {
+    use linkedin_searches as li;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite");
+    let mut db = store::open(&path).unwrap();
+    let mut request = settings(Provider::Linkedin, "");
+    assert!(save(&mut db, &request, 1).is_err());
+    request.linkedin_mode = Some(LinkedinMode::Recommendations);
+    assert!(save(&mut db, &request, 1).is_err());
+    db.execute("INSERT INTO linkedin_connection VALUES(1,'first',0)", [])
+        .unwrap();
+    let id = save(&mut db, &request, 1).unwrap().id;
+    request.query = "Rust".into();
+    assert!(save(&mut db, &request, 1).is_err());
+    request.linkedin_mode = None;
+    let public = save(&mut db, &request, 1).unwrap().id;
+    request.id = Some(id);
+    request.linkedin_mode = Some(LinkedinMode::Account);
+    assert!(save(&mut db, &request, 1).is_err());
+    li::block_until(&db, 9).unwrap();
+    drop(db);
+
+    let mut db = store::open(&path).unwrap();
+    assert!(due(&db, 8).unwrap().is_empty());
+    assert_eq!(due(&db, 9).unwrap().len(), 2);
+    let claim = li::claim(&db, id, 9, false).unwrap().unwrap();
+    assert!(claim.input.is_empty());
+    assert_eq!(claim.linkedin_mode, LinkedinMode::Recommendations);
+    let login = crate::linkedin_browser::LOGIN;
+    li::finish(&mut db, &claim, 10, &[], false, Some(login)).unwrap();
+    let paused = get(&db, Provider::Linkedin, id).unwrap();
+    assert_eq!(paused.mode, Mode::Paused);
+    assert_eq!(paused.last_error.as_deref(), Some(login));
+    for sql in [
+        "UPDATE linkedin_connection SET profile='second'",
+        "UPDATE collection_restore_state SET revision='restored'",
+    ] {
+        set_mode(&db, Provider::Linkedin, id, Mode::Active, 2000).unwrap();
+        let stale = li::claim(&db, id, 2000, false).unwrap().unwrap();
+        db.execute(sql, []).unwrap();
+        assert!(
+            li::finish(&mut db, &stale, 2000, &[], true, None)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(get(&db, Provider::Linkedin, id).unwrap().mode, Mode::Paused);
+        assert_eq!(due(&db, 2000).unwrap(), [(Provider::Linkedin, public)]);
+    }
+    assert!(set_mode(&db, Provider::Linkedin, id, Mode::Active, 2000).is_err());
+}
+
+#[test]
+fn linkedin_editor_can_reactivate_a_stopped_account_schedule_without_changing_its_mode() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    db.execute("INSERT INTO linkedin_connection VALUES(1,'profile',0)", [])
+        .unwrap();
+    let mut request = settings(Provider::Linkedin, "Rust");
+    request.linkedin_mode = Some(LinkedinMode::Account);
+    let id = save(&mut db, &request, 0).unwrap().id;
+    set_mode(&db, Provider::Linkedin, id, Mode::Stopped, 1).unwrap();
+    linkedin_searches::save_with_mode(&db, Some(id), "Rust", 30, 20, false, 2, None).unwrap();
+    assert_eq!(
+        get(&db, Provider::Linkedin, id).unwrap().mode,
+        Mode::Stopped
+    );
+    linkedin_searches::save_with_mode(&db, Some(id), "Rust", 30, 20, true, 3, None).unwrap();
+    let resumed = get(&db, Provider::Linkedin, id).unwrap();
+    assert_eq!(resumed.mode, Mode::Active);
+    assert_eq!(resumed.linkedin_mode, LinkedinMode::Account);
+    assert_eq!(due(&db, 1803).unwrap(), [(Provider::Linkedin, id)]);
 }

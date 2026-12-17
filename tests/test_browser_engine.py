@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -53,12 +53,56 @@ def chat_card(vacancy, text):
 
 
 JOBS = "https://www.linkedin.com/jobs/"
+SEARCH = JOBS + "search/?keywords=Rust&f_WT=2"
+RESULT = """<li data-occludable-job-id="123"><div class="job-card-container" data-job-id="123">
+    <a href="/jobs/view/rust-123/?trackingId=secret" class="job-card-list__title--link">
+       <strong>Rust developer</strong><span>Verified</span></a>
+    <span class="artdeco-entity-lockup__subtitle">Test company</span>
+    <span class="artdeco-entity-lockup__caption">Test city</span></div></li>"""
+SECOND = """<li data-entity-urn="urn:li:jobPosting:456"><span class="artdeco-entity-lockup__title">
+    Data engineer</span><div class="show-more-less-html__markup">Inspect data</div></li>"""
+NEXT_PAGE = '<button class="jobs-search-pagination__button--next">Next</button>'
 MEMBER_NAV = '<nav id="global-nav"><a href="/jobs/">Jobs</a></nav>'
 
 
 class EngineTests(unittest.TestCase):
+    def test_action_pause_respects_deadline_and_rechecks_page(self):
+        page = Mock(url=hh.LIST)
+        with (patch.object(hh, "monotonic", return_value=100),
+              patch.object(hh, "randint", side_effect=[3000, 1000, 2345, 3000]) as sample,
+              patch.object(hh, "check_page") as check):
+            self.assertFalse(hh.allow_next_action(page, 103))
+            page.wait_for_timeout.assert_not_called()
+            check.assert_not_called()
+            for _ in range(3):
+                self.assertTrue(hh.allow_next_action(page, 104))
+            self.assertEqual(sample.call_args_list, [call(1000, 3000)] * 4)
+            self.assertEqual(page.wait_for_timeout.call_args_list, [call(1000), call(2345), call(3000)])
+            self.assertEqual(check.call_args_list, [call(page)] * 3)
+
+    def test_hh_initial_sync_waits_before_opening_the_list(self):
+        page = Mock()
+        with (patch.object(hh, "randint", return_value=2100) as sample,
+              patch.object(hh, "goto") as navigate, patch.object(hh, "wait_list", return_value=False)):
+            page.attach_mock(navigate, "navigate")
+            hh.read(Mock(pages=[page]), False, False)
+            sample.assert_called_once_with(1000, 3000)
+            self.assertEqual(page.method_calls, [call.wait_for_timeout(2100), call.navigate(page, hh.LIST)])
+
+    def test_linkedin_job_navigation_is_paced_before_request(self):
+        page = Mock(url=JOBS)
+        page.goto.return_value.status = 429
+        page.locator.return_value.count.return_value = 0
+        with (patch.object(linkedin, "randint", return_value=2765) as sample,
+              self.assertRaises(linkedin.Stop) as stopped):
+            linkedin.browse(Mock(pages=[page]), JOBS)
+        sample.assert_called_once_with(1000, 3000)
+        self.assertEqual(stopped.exception.result, "challenge")
+        self.assertEqual(page.method_calls[0][0:2], ("wait_for_timeout", (2765,)))
+        self.assertEqual(page.method_calls[1][0], "goto")
+
     def test_linkedin_accepts_only_canonical_job_destinations(self):
-        for target in (JOBS, JOBS + "view/426/", JOBS + "search/?keywords=Rust+developer&f_WT=2"):
+        for target in (JOBS, linkedin.RECOMMENDED, JOBS + "view/426/", JOBS + "search/?keywords=Rust+developer&f_WT=2"):
             self.assertTrue(linkedin.jobs_url(target), target)
         for target in (None, "", "http://www.linkedin.com/jobs/", "https://www.linkedin.com:443/jobs/",
                        "https://www.linkedin.com.evil.example/jobs/", "https://www.linkedin.com@evil.example/jobs/",
@@ -68,7 +112,20 @@ class EngineTests(unittest.TestCase):
                        JOBS + "search/?keywords=Rust\n", JOBS + "%2e%2e/", "file:///jobs/"):
             self.assertFalse(linkedin.jobs_url(target), target)
 
-    def test_linkedin_has_no_background_read_or_arbitrary_navigation_action(self):
+    def test_linkedin_import_requires_an_explicit_destination_and_bounded_limit(self):
+        for action in ("import", "scheduled"):
+            for url, limit in ((JOBS, 1), (JOBS + "collections/other/", 2), (JOBS + "search/?location=Paris", 1),
+                               (SEARCH, True), (SEARCH, 0), (SEARCH, 101), (SEARCH, None), ("https://example.com/", 1)):
+                self.assertEqual(engine.run(dict(provider="linkedin", action=action, url=url, limit=limit)),
+                                 engine.reply("layout"))
+            self.assertEqual(engine.run(dict(provider="hh", action=action, url=SEARCH, limit=1)),
+                             engine.reply("layout"))
+        item = dict(id="1", title="Rust", company="", location="", description="")
+        with patch.object(engine, "MAX_RESPONSE", 245):
+            self.assertEqual(json.loads(engine.encode(engine.reply("ok", [item, dict(item, id="2")]))),
+                             engine.reply("ok", [item], True))
+
+    def test_linkedin_rejects_message_sync_and_arbitrary_navigation(self):
         for request in (dict(provider="linkedin", action="sync"),
                         dict(provider="linkedin", action="connect", readMessages=True),
                         dict(provider="linkedin", action="connect", url=JOBS),
@@ -78,7 +135,7 @@ class EngineTests(unittest.TestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("playwright") and os.environ.get("DISPLAY"),
                          "requires Playwright and Xvfb")
-    def test_linkedin_sign_in_and_browse_are_visible_and_share_the_dedicated_profile(self):
+    def test_linkedin_scheduled_jobs_use_the_same_profile_only_in_headless_mode(self):
         from playwright.sync_api import BrowserType, Page
 
         launch = BrowserType.launch_persistent_context
@@ -93,9 +150,17 @@ class EngineTests(unittest.TestCase):
             def respond(route):
                 requests.append(route.request.url)
                 if route.request.url == linkedin.SIGN_IN:
-                    html = MEMBER_NAV + """<script>
+                    html = MEMBER_NAV + """<input name="captchaText"><script>
                         localStorage.setItem("synthetic","ok");
                         history.replaceState(null, "", "/feed/");
+                        setTimeout(() => document.querySelector("input").remove(), 650);
+                    </script>"""
+                elif route.request.url in (linkedin.RECOMMENDED, SEARCH, JOBS + "view/123/"):
+                    body = '<h1>Rust developer</h1><div id="job-details">Build tools</div>' if (
+                        "/view/" in route.request.url) else RESULT
+                    html = MEMBER_NAV + body + """<script>
+                        if (localStorage.getItem("synthetic") !== "ok")
+                            history.replaceState(null, "", "/authwall");
                     </script>"""
                 elif route.request.url == JOBS:
                     html = """<script>
@@ -122,13 +187,86 @@ class EngineTests(unittest.TestCase):
               patch.object(Page, "wait_for_timeout", close_after_reading)):
             profile = Path(temp) / "linkedin"
             options = dict(provider="linkedin", profile=str(profile), readMessages=False)
+            self.assertEqual(engine.run(dict(options, action="scheduled", url=SEARCH, limit=1)), engine.reply("login"))
             self.assertEqual(engine.run(dict(options, action="browse", url=JOBS)), engine.reply("login"))
             self.assertFalse(profile.exists())
-            self.assertEqual(engine.run(dict(options, action="connect")), engine.reply("ok"))
+            notify = Mock()
+            self.assertEqual(engine.run(dict(options, action="connect"), on_captcha=notify), engine.reply("ok"))
+            notify.assert_called_once_with()
             self.assertEqual(engine.run(dict(options, action="browse", url=JOBS)), engine.reply("ok"))
-            self.assertEqual(modes, [(False, True), (False, True)])
-            self.assertEqual(requests, [linkedin.SIGN_IN, JOBS])
+            imported = engine.run(dict(options, action="import", url=linkedin.RECOMMENDED, limit=1))
+            self.assertEqual(imported, engine.reply("ok", [
+                dict(id="123", title="Rust developer", company="Test company", location="Test city", description="")]))
+            self.assertEqual(modes, [(False, True)] * 3)
+            self.assertEqual(requests, [linkedin.SIGN_IN, JOBS, linkedin.RECOMMENDED])
+            for target in (SEARCH, linkedin.RECOMMENDED, JOBS + "view/123/"):
+                scheduled = engine.run(dict(options, action="scheduled", url=target, limit=1))
+                self.assertEqual(scheduled, imported if target != JOBS + "view/123/" else engine.reply("ok", [
+                    dict(id="123", title="Rust developer", company="", location="", description="Build tools")]))
+            self.assertEqual(modes[3:], [(True, True)] * 3)
+            self.assertEqual(requests[3:], [SEARCH, linkedin.RECOMMENDED, JOBS + "view/123/"])
             self.assertFalse((profile / "careerassist-progress.json").exists())
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "requires Playwright")
+    def test_linkedin_scheduled_failure_never_retries_visibly(self):
+        from playwright.sync_api import BrowserType, Error
+
+        with tempfile.TemporaryDirectory() as profile, patch.object(
+                BrowserType, "launch_persistent_context", side_effect=Error("Unavailable")) as launch:
+            result = engine.run(dict(provider="linkedin", action="scheduled", profile=profile, url=SEARCH, limit=1))
+            self.assertEqual(result, engine.reply("dependency"))
+            launch.assert_called_once()
+            self.assertIs(launch.call_args.kwargs["headless"], True)
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "requires Playwright")
+    def test_linkedin_scheduled_rate_limit_with_captcha_preserves_cards_and_retry_after(self):
+        from playwright.sync_api import BrowserType
+
+        launch = BrowserType.launch_persistent_context
+        requests = []
+
+        def offline_launch(browser, path, **kwargs):
+            self.assertIs(kwargs["headless"], True)
+            context = launch(browser, path, **kwargs)
+
+            def respond(route):
+                requests.append(route.request.url)
+                if route.request.url == SEARCH:
+                    return route.fulfill(body=MEMBER_NAV + RESULT + NEXT_PAGE, content_type="text/html")
+                if route.request.url == SEARCH + "&start=25":
+                    return route.fulfill(status=429, headers={"Retry-After": "180"},
+                                         body='<input name="captchaText">', content_type="text/html")
+                return route.abort()
+
+            context.route("**/*", respond)
+            return context
+
+        with (tempfile.TemporaryDirectory() as profile,
+              patch.object(BrowserType, "launch_persistent_context", offline_launch),
+              patch.object(linkedin, "randint", return_value=0)):
+            result = engine.run(dict(provider="linkedin", action="scheduled", profile=profile, url=SEARCH, limit=2))
+        self.assertEqual(requests, [SEARCH, SEARCH + "&start=25"])
+        self.assertEqual(json.loads(engine.encode(result)), dict(
+            result="captcha", partial=True, rateLimited=True, retryAfter="180",
+            items=[dict(id="123", title="Rust developer", company="Test company", location="Test city", description="")]))
+
+    @unittest.skipUnless(importlib.util.find_spec("playwright"), "requires Playwright")
+    def test_linkedin_rate_limit_metadata_is_bounded_and_only_for_scheduled_429(self):
+        from playwright.sync_api import BrowserType
+
+        # No real window is needed to exercise the manual error envelope.
+        with (tempfile.TemporaryDirectory() as profile,
+              patch.object(BrowserType, "launch_persistent_context", return_value=Mock()),
+              patch.object(linkedin, "import_jobs") as read):
+            request = dict(provider="linkedin", action="scheduled", profile=profile, url=SEARCH, limit=2)
+            read.side_effect = linkedin.Stop("captcha")
+            self.assertEqual(engine.run(request), engine.reply("captcha"))
+            read.side_effect = linkedin.Stop("rate_limit", rate_limited=True)
+            self.assertEqual(engine.run(request), dict(engine.reply("rate_limit"), rateLimited=True))
+            read.side_effect = linkedin.Stop("rate_limit", rate_limited=True, retry_after="a" * 200)
+            self.assertEqual(engine.run(request), dict(engine.reply("rate_limit"), rateLimited=True,
+                                                       retryAfter="a" * 128))
+            self.assertEqual(engine.run(dict(request, action="import")), engine.reply("rate_limit"))
 
     def test_bad_provider_cannot_select_a_url(self):
         self.assertEqual(invoke(provider="https://example.com", action="sync"),
@@ -170,7 +308,7 @@ class EngineTests(unittest.TestCase):
         def offline_launch(browser, path, **kwargs):
             modes.append(kwargs["headless"])
             context = launch(browser, path, **kwargs)
-            first = """<input type="tel"><script>
+            first = """<input type="tel"><input name="captchaText"><script>
               setTimeout(() => {
                 localStorage.setItem("synthetic", "ok");
                 history.replaceState(null, "", "/applicant/negotiations");
@@ -189,7 +327,9 @@ class EngineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp, patch.object(BrowserType, "launch_persistent_context", offline_launch):
             options = dict(provider="hh", profile=str(Path(temp) / "isolated"))
-            connected = engine.run(dict(options, action="connect"))
+            notify = Mock()
+            connected = engine.run(dict(options, action="connect"), on_captcha=notify)
+            notify.assert_called_once_with()
             self.assertEqual(connected["result"], "ok")
             self.assertEqual(connected["items"][0]["status"], "Отклик отправлен")
             synced = engine.run(dict(options, action="sync"))
@@ -214,6 +354,10 @@ class BrowserTests(unittest.TestCase):
         self.requests = []
         self.routes = {}
         self.context.route("**/*", self.handle)
+        for provider in (hh, linkedin):
+            interval = patch.object(provider, "randint", return_value=0)
+            interval.start()
+            self.addCleanup(interval.stop)
 
     def handle(self, route):
         req = route.request
@@ -225,14 +369,247 @@ class BrowserTests(unittest.TestCase):
         self.routes[hh.LIST] = status, html
         return hh.read(self.context, False, chats)
 
+    def test_linkedin_member_search_reads_only_the_matching_panel_and_results(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + """
+            <script>history.replaceState(null, "", "/jobs/search-results/?keywords=Rust")</script>
+            <ul class="jobs-search__results-list">""" + RESULT * 2 + SECOND + """</ul>
+            <aside><div data-job-id="987"><h3>Wrong job</h3></div></aside>
+            <div class="jobs-details"><h1><a href="/jobs/view/123">Rust developer</a></h1>
+              <div id="job-details">Build tools</div></div>"""
+        expected = [dict(id="123", title="Rust developer", company="Test company", location="Test city",
+                         description="Build tools"),
+                    dict(id="456", title="Data engineer", company="", location="", description="Inspect data")]
+        self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 5), (expected, False))
+        self.assertEqual(self.requests, [("GET", SEARCH)])
+        self.routes[SEARCH] = 200, self.routes[SEARCH][1].replace('view/123"', 'view/444"')
+        self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 1), ([dict(expected[0], description="")], False))
+
+    def test_linkedin_component_search_preserves_id_location_and_matching_description(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + """
+          <main><div componentkey="SearchResultsMainContent">
+            <div role="button" componentkey="job-card-component-ref-123">
+              <div componentkey="job-card-component-ref-123">
+                <div><p><span>Rust Developer verified</span><span aria-hidden="true">Rust Developer</span></p></div>
+                <div><p>Example</p></div><p>Berlin</p>
+              </div>
+            </div>
+          </div>
+          <div data-sdui-screen="com.linkedin.sdui.flagshipnav.jobs.SemanticJobDetails">
+            <p><a href="/jobs/view/123/?trk=test">Rust Developer</a></p>
+            <div><div><h2>Об этой вакансии</h2></div><div><span data-testid="expandable-text-box">Build tools</span></div></div>
+            <div><h2>Company</h2><span data-testid="expandable-text-box">Unrelated</span></div>
+          </div></main>"""
+        self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 1), ([
+            dict(id="123", title="Rust Developer", company="Example", location="Berlin", description="Build tools")
+        ], False))
+
+    def test_linkedin_delayed_second_panel_does_not_mix_or_exceed_the_limit(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + """
+        <main>
+          <div componentkey="SearchResultsMainContent">
+            <div role="button" componentkey="job-card-component-ref-123"><p>First</p></div>
+            <div role="button" componentkey="job-card-component-ref-456"><p>Second</p></div>
+          </div>
+          <script>setTimeout(() => {
+            document.querySelector('main').insertAdjacentHTML("beforeend",
+              '<div data-sdui-screen="x.SemanticJobDetails"><a href="/jobs/view/456/">Second</a>' +
+              '<div><h2>Company</h2><span data-testid="expandable-text-box">Wrong</span></div>' +
+              '<div><h2>About the job</h2><span data-testid="expandable-text-box">Correct</span></div></div>');
+          }, 400)</script>
+        </main>"""
+        rows, partial = linkedin.import_jobs(self.context, SEARCH, 2)
+        self.assertFalse(partial)
+        self.assertEqual([(r["id"], r["company"], r["description"]) for r in rows],
+                         [("123", "", ""), ("456", "", "Correct")])
+
+    def test_linkedin_component_posting_reads_only_the_job_body(self):
+        url = JOBS + "view/123/"
+        self.routes[url] = 200, MEMBER_NAV + """
+          <main><div><div><div><a href="/company/test/">Example</a></div>
+          <div><p>Rust Developer</p></div><p>Berlin · Today</p></div>
+          <div><a href="/jobs/view/123/">Share</a></div></div>
+          <div><div><h2>About the job</h2></div><div><span data-testid="expandable-text-box">Build tools</span></div></div>
+          <div><h2>Company</h2><span data-testid="expandable-text-box">Other text</span></div></main>"""
+        self.assertEqual(linkedin.import_jobs(self.context, url, 1), ([
+            dict(id="123", title="Rust Developer", company="Example", location="Berlin", description="Build tools")
+        ], False))
+
+    def test_linkedin_empty_collection_uses_only_personal_picks_on_jobs_home(self):
+        self.routes[linkedin.RECOMMENDED] = 200, MEMBER_NAV + '<div class="jobs-search-no-results-banner">Empty</div>'
+        self.routes[JOBS] = 200, MEMBER_NAV + """
+          <div componentkey="JobsHomeFeedModuleListLazyColumnContainer">
+            <div><h2>Recent searches</h2><a href="/jobs/search-results/?currentJobId=45"><p>Unrelated</p></a></div>
+            <div><h2>Рекомендуемые вакансии для вас</h2>
+              <a href="https://example.org/jobs/search-results/?currentJobId=8"><p>Untrusted</p></a>
+              <a href="/jobs/search-results/?keywords=QA&amp;currentJobId=101&amp;trk=example">
+                <div><div><p><span>QA</span><span aria-hidden="true">QA</span></p></div>
+                <div><p>Company</p><p> · </p><p>London</p></div></div>
+              </a>
+            </div>
+          </div>"""
+        self.assertEqual(linkedin.import_jobs(self.context, linkedin.RECOMMENDED, 1), ([
+            dict(id="101", title="QA", company="Company", location="London", description="")
+        ], False))
+        self.assertEqual(self.requests, [("GET", linkedin.RECOMMENDED), ("GET", JOBS)])
+        self.routes[linkedin.RECOMMENDED] = 429, "Wait"
+        self.requests.clear()
+        with self.assertRaises(linkedin.Stop) as error:
+            linkedin.import_jobs(self.context, linkedin.RECOMMENDED, 1)
+        self.assertEqual(error.exception.result, "rate_limit")
+        self.assertEqual(self.requests, [("GET", linkedin.RECOMMENDED)])
+
+    def test_linkedin_import_rechecks_keywords_after_navigation(self):
+        for keywords in ("++rUsT++", "QA", "Rust&keywords=QA", ""):
+            self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + (
+                '<script>history.replaceState(null,"","/jobs/search-results/?keywords=%s")</script>' % keywords)
+            if keywords == "++rUsT++":
+                self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 1)[0][0]["id"], "123")
+            else:
+                with self.subTest(keywords=keywords), self.assertRaises(linkedin.Stop) as error:
+                    linkedin.import_jobs(self.context, SEARCH, 1)
+                self.assertEqual(error.exception.result, "layout")
+                self.assertFalse(error.exception.items)
+
+    def test_linkedin_import_rejects_contradictory_links_and_panel_identifiers(self):
+        conflict = RESULT.replace("</li>", '<a href="/jobs/view/777">Other</a></li>')
+        self.routes[SEARCH] = 200, MEMBER_NAV + conflict + SECOND
+        rows, _ = linkedin.import_jobs(self.context, SEARCH, 1)
+        self.assertEqual([row["id"] for row in rows], ["456"])
+        url = JOBS + "view/123/"
+        for header, wrapper, query in (
+                ('data-job-id="991"', '', ''),
+                ('', 'data-entity-urn="urn:li:jobPosting:999"', ''),
+                ('', '', '?currentJobId=456')):
+            panel = f"""<div class="jobs-details"><h1 {header}><a href="/jobs/view/123">Rust</a></h1>
+                        <div {wrapper}><p id="job-details">Different job</p></div></div>
+                        <script>history.replaceState(null, "", location.pathname + "{query}");</script>"""
+            self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + panel
+            rows, _ = linkedin.import_jobs(self.context, SEARCH, 1)
+            self.assertEqual(rows[0]["description"], "")
+            self.routes[url] = 200, MEMBER_NAV + panel
+            with patch.object(linkedin, "RENDER_SECONDS", .4), self.assertRaises(linkedin.Stop) as error:
+                linkedin.import_jobs(self.context, url, 1)
+            self.assertEqual(error.exception.result, "layout")
+
+    def test_linkedin_member_navigation_accepts_only_member_links_inside_navigation(self):
+        page = self.context.new_page()
+        for href in ("/mynetwork", "/messaging/?x", "https://www.linkedin.com/notifications?x"):
+            page.set_content(f'<div role="navigation"><a href="{href}">Member</a></div>')
+            self.assertEqual(page.locator(linkedin.NAV).count(), 1)
+        page.set_content('<a href="/mynetwork">Not a nav</a><nav><a href="/messaging-fake">Bad</a></nav>')
+        self.assertFalse(page.locator(linkedin.NAV).count())
+
+    def test_linkedin_member_import_waits_for_late_cards_and_loading_placeholders(self):
+        for delay in (1500, 2600):
+            loading = '<div class="skeleton">Loading</div>' if delay > 2000 else ""
+            self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + loading + """
+                <script>setTimeout(() => {
+                    document.querySelector(".skeleton")?.remove();
+                    document.body.insertAdjacentHTML("beforeend", %s);
+                }, %s);</script>""" % (json.dumps(SECOND), delay)
+            rows, _ = linkedin.import_jobs(self.context, SEARCH, 2)
+            self.assertEqual([row["id"] for row in rows], ["123", "456"])
+
+    def test_linkedin_recommendations_scroll_and_skip_duplicate_and_untrusted_cards(self):
+        html = MEMBER_NAV + '<ul class="jobs-search__results-list" style="height:32px;overflow:auto">' + (
+            RESULT.replace('data-job-id="123"', 'data-job-id="456"') +
+            RESULT.replace('href="/jobs/', 'href="https://example.org/jobs/') +
+            RESULT.replace('data-occludable-job-id="123"', 'hidden') + RESULT + '</ul>')
+        self.routes[linkedin.RECOMMENDED] = 200, html + """
+            <script>
+                const list = document.querySelector("ul");
+                list.onscroll = () => { list.onscroll = null; list.insertAdjacentHTML("beforeend", %s); };
+            </script>""" % json.dumps(SECOND)
+        rows, partial = linkedin.import_jobs(self.context, linkedin.RECOMMENDED, 2)
+        self.assertFalse(partial)
+        self.assertEqual([row["id"] for row in rows], ["123", "456"])
+        self.assertEqual(self.requests, [("GET", linkedin.RECOMMENDED)])
+
+    def test_linkedin_import_keeps_previous_pages_on_captcha_and_stops(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + NEXT_PAGE
+        self.routes[SEARCH + "&start=25"] = 403, '<input name="captchaText">'
+        with self.assertRaises(linkedin.Stop) as error:
+            linkedin.import_jobs(self.context, SEARCH, 10)
+        self.assertEqual(error.exception.result, "captcha")
+        self.assertEqual([row["id"] for row in error.exception.items], ["123"])
+        self.assertEqual(self.requests, [("GET", SEARCH), ("GET", SEARCH + "&start=25")])
+
+    def test_linkedin_captcha_during_page_pause_blocks_the_next_request(self):
+        from playwright.sync_api import Page
+
+        self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + NEXT_PAGE
+        wait = Page.wait_for_timeout
+
+        def interrupt(page, delay):
+            if delay == 2468:
+                page.evaluate("""document.body.insertAdjacentHTML("afterbegin", '<input name="captchaText">')""")
+            else:
+                wait(page, delay)
+
+        with (patch.object(Page, "wait_for_timeout", interrupt),
+              patch.object(linkedin, "randint", side_effect=[0, 2468]),
+              self.assertRaises(linkedin.Stop) as error):
+            linkedin.import_jobs(self.context, SEARCH, 2)
+        self.assertEqual(error.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", SEARCH)])
+        self.routes[linkedin.RECOMMENDED] = 200, MEMBER_NAV + '<div class="no-results">Empty</div>'
+        self.requests.clear()
+        with (patch.object(Page, "wait_for_timeout", interrupt),
+              patch.object(linkedin, "randint", side_effect=[0, 2468]),
+              self.assertRaises(linkedin.Stop) as error):
+            linkedin.import_jobs(self.context, linkedin.RECOMMENDED, 2)
+        self.assertEqual(error.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", linkedin.RECOMMENDED)])
+
+    def test_linkedin_pagination_preserves_filters_and_deduplicates(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + RESULT + '<button aria-label="View next page">Next</button>'
+        self.routes[SEARCH + "&start=25"] = 200, MEMBER_NAV + RESULT + SECOND + NEXT_PAGE
+        rows, partial = linkedin.import_jobs(self.context, SEARCH, 2)
+        self.assertFalse(partial)
+        self.assertEqual([row["id"] for row in rows], ["123", "456"])
+        self.assertEqual(self.requests, [("GET", SEARCH), ("GET", SEARCH + "&start=25")])
+
+    def test_linkedin_member_import_handles_partial_render_and_empty_search(self):
+        self.routes[SEARCH] = 200, MEMBER_NAV + """
+            <script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", %s), 80)</script>
+            """ % json.dumps(RESULT)
+        self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 1)[0][0]["id"], "123")
+        self.routes[SEARCH] = 200, MEMBER_NAV + '<p class="jobs-search-no-results-banner">No results</p>' + RESULT
+        self.assertEqual(linkedin.import_jobs(self.context, SEARCH, 1), ([], False))
+
+    def test_linkedin_import_rejects_guest_challenge_unknown_layout_and_different_job(self):
+        with patch.object(linkedin, "RENDER_SECONDS", .45):
+            for status, html, reason in (
+                    (200, '<nav class="guest-nav">Sign in</nav>' + RESULT, "login"),
+                    (200, RESULT, "layout"), (200, MEMBER_NAV + "<h1>Other page</h1>", "layout"),
+                    (200, MEMBER_NAV + '<script>history.replaceState(null, "", "/feed/")</script>' + RESULT, "layout"),
+                    (200, MEMBER_NAV + '<input name="captchaText">' + RESULT, "captcha"),
+                    (429, MEMBER_NAV + RESULT, "rate_limit"), (403, RESULT, "challenge")):
+                self.routes[SEARCH] = status, html
+                with self.subTest(reason=reason, status=status), self.assertRaises(linkedin.Stop) as error:
+                    linkedin.import_jobs(self.context, SEARCH, 1)
+                self.assertEqual(error.exception.result, reason)
+                self.assertFalse(error.exception.items)
+
+            url = JOBS + "view/123/"
+            self.routes[url] = 200, MEMBER_NAV + '<h1><a href="/jobs/view/12/">Other</a></h1><div id="job-details">Wrong</div>'
+            with self.assertRaises(linkedin.Stop) as error:
+                linkedin.import_jobs(self.context, url, 1)
+            self.assertEqual(error.exception.result, "layout")
+            self.routes[url] = 200, MEMBER_NAV + '<h1>QA</h1><div id="job-details">Full text</div>'
+            self.assertEqual(linkedin.import_jobs(self.context, url, 1), (
+                [dict(id="123", title="QA", description="Full text", company="", location="")], False))
+
     def test_linkedin_waits_for_user_verification_and_visible_navigation(self):
-        self.routes[linkedin.SIGN_IN] = 200, """<script>
+        self.routes[linkedin.SIGN_IN] = 200, """<input name="captchaText"><script>
            history.replaceState(null, "", "/checkpoint/challenge");
            setTimeout(() => history.replaceState(null, "", "/jobs/"), 450);
            setTimeout(() => document.body.innerHTML = %s, 1050);
         </script>""" % json.dumps(MEMBER_NAV)
+        prompts = []
         with patch.object(linkedin, "SIGN_IN_SECONDS", 4):
-            linkedin.connect(self.context)
+            linkedin.connect(self.context, on_captcha=lambda: prompts.append(self.context.pages[0].url))
+        self.assertEqual(prompts, ["https://www.linkedin.com/checkpoint/challenge"])
         self.assertTrue(self.context.pages[0].locator("#global-nav").is_visible())
         self.assertEqual(self.requests, [("GET", linkedin.SIGN_IN)])
 
@@ -261,7 +638,8 @@ class BrowserTests(unittest.TestCase):
                 raise Error(failures.pop())
             return count(locator)
 
-        paths = ["/feed", "/jobs", "/jobs/search/?keywords=QA", "/jobs/search-results/", "/jobs/view/789/", "/jobs/view/qa-789"]
+        paths = ["/feed", "/feed/foryou/", "/feed/following/", "/jobs/collections/recommended/",
+                 "/jobs", "/jobs/search/?keywords=QA", "/jobs/search-results/", "/jobs/view/789/", "/jobs/view/qa-789"]
         for path in paths:
             self.routes[linkedin.SIGN_IN] = 200, MEMBER_NAV + (
                 '<script>history.replaceState(null, "", %s)</script>' % json.dumps(path))
@@ -330,6 +708,8 @@ class BrowserTests(unittest.TestCase):
         polls = []
 
         def finish_loading(tab, delay):
+            if not delay:
+                return
             if not polls:
                 tab.set_content(MEMBER_NAV)
             else:
@@ -340,6 +720,35 @@ class BrowserTests(unittest.TestCase):
             linkedin.browse(self.context, JOBS)
         self.assertTrue(page.is_closed())
         self.assertEqual(len(polls), 2)
+
+    def test_linkedin_stops_on_captcha_in_a_rendered_job(self):
+        self.routes[JOBS] = 200, MEMBER_NAV + """<input hidden name="captchaText">
+            <script>setTimeout(() => document.querySelector("input").hidden = false, 100);
+            setTimeout(() => history.replaceState(null, "", "/login"), 2500);</script>"""
+        with self.assertRaises(linkedin.Stop) as stopped:
+            linkedin.browse(self.context, JOBS)
+        self.assertEqual(stopped.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", JOBS)])
+
+    def test_linkedin_captcha_on_checkpoint_has_priority_over_generic_denial(self):
+        self.routes[JOBS] = 403, """<input name="captchaText">
+            <script>history.replaceState(null, "", "/checkpoint/challenge");</script>"""
+        with self.assertRaises(linkedin.Stop) as stopped:
+            linkedin.browse(self.context, JOBS)
+        self.assertEqual(stopped.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", JOBS)])
+
+    def test_unresolved_manual_verification_is_reported_at_timeout(self):
+        for provider in (hh, linkedin):
+            self.routes[provider.SIGN_IN] = 200, '<input name="captchaText">'
+            with (self.subTest(provider=provider), patch.object(provider, "SIGN_IN_SECONDS", .5),
+                  self.assertRaises(provider.Stop) as stopped):
+                if provider is hh:
+                    hh.read(self.context, True, False)
+                else:
+                    linkedin.connect(self.context)
+            self.assertEqual(stopped.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", hh.SIGN_IN), ("GET", linkedin.SIGN_IN)])
 
     def test_probe_and_missing_profile(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -433,7 +842,8 @@ class BrowserTests(unittest.TestCase):
     def test_expired_login_challenge_and_empty_list(self):
         for status, html, expected in [
                 (200, '<input type="password">', "login"),
-                (200, '<input data-qa="captcha">', "challenge"),
+                (200, '<input data-qa="captcha">', "captcha"),
+                (403, '<input name="captchaText">', "captcha"),
                 (403, "Forbidden", "challenge"), (429, "Too many", "challenge"),
                 (500, "Offline", "network")]:
             with self.assertRaises(hh.Stop) as err:
@@ -441,13 +851,54 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(err.exception.result, expected)
         self.assertEqual(self.read('<p data-qa="negotiations-empty">Пока нет</p>'), ([], False))
 
+    def test_hh_captcha_during_pause_stops_before_next_page(self):
+        from playwright.sync_api import Page
+        html = card() + '<input name="captchaText" hidden><a href="?page=1" rel="next">Далее</a>'
+
+        def reveal(page, delay):
+            if page.url == hh.LIST:
+                page.locator("input").evaluate("node => node.hidden = false")
+
+        with patch.object(Page, "wait_for_timeout", reveal), self.assertRaises(hh.Stop) as stopped:
+            self.read(html)
+        self.assertEqual(stopped.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", hh.LIST)])
+
+    def test_chat_cursor_stays_on_the_deferred_chat_if_the_pause_exceeds_the_budget(self):
+        self.routes[hh.LIST] = 200, chat_card("47", "First") + chat_card("48", "Second")
+        state = {"chat0": 1}
+        # The list and the chat page loaded, but the next pause needs three
+        # seconds and only two remain before the scan deadline.
+        with (patch.object(hh, "randint", side_effect=[0, 0, 3000]),
+              patch.object(hh, "monotonic", side_effect=lambda: 53 if len(self.requests) >= 2 else 0)):
+            items, partial = hh.read(self.context, False, True, state)
+        self.assertTrue(partial)
+        self.assertFalse(any(item["messages"] for item in items))
+        self.assertEqual(state["chat0"], 1)
+        with patch.object(hh, "MAX_CHATS", 1):
+            items, _ = hh.read(self.context, False, True, state)
+        self.assertEqual(items[1]["messages"][0]["text"], "Second")
+        self.assertEqual(state["chat0"], 0)
+
+    def test_chat_captcha_stops_before_another_thread_is_requested(self):
+        self.routes["https://chatik.hh.ru/chat"] = 200, '<input name="captchaText">'
+        html = card(button="""<button onclick="
+            document.querySelector('iframe').src='https://chatik.hh.ru/chat'">Чат</button><iframe></iframe>""")
+        with self.assertRaises(hh.Stop) as stopped:
+            self.read(html + chat_card("48", "Не читать"), chats=True)
+        self.assertEqual(stopped.exception.result, "captcha")
+        self.assertEqual(self.requests, [("GET", hh.LIST), ("GET", hh.LIST),
+                                         ("GET", "https://chatik.hh.ru/chat")])
+
     def test_sign_in_waits_for_delayed_verification_on_list_page(self):
         self.routes[hh.SIGN_IN] = 200, '''<script>
             history.replaceState(null, "", "/applicant/negotiations");
             setTimeout(() => document.body.innerHTML = '<input data-qa="captcha">', 100);
             setTimeout(() => document.body.innerHTML = '<div data-qa="negotiations-empty">Empty</div>', 900);
         </script>'''
-        self.assertEqual(hh.read(self.context, True, False), ([], False))
+        notify = Mock()
+        self.assertEqual(hh.read(self.context, True, False, on_captcha=notify), ([], False))
+        notify.assert_called_once_with()
         self.assertEqual(self.requests, [("GET", hh.SIGN_IN)])
 
     def test_sign_in_waits_for_manual_verification_without_retrying(self):
@@ -458,7 +909,9 @@ class BrowserTests(unittest.TestCase):
                     <input data-qa="captcha">
                     <script>setTimeout(() => location.href="/applicant/negotiations", 650)</script>'''
                 self.routes[hh.LIST] = 200, card()
-                items, partial = hh.read(self.context, True, False)
+                notify = Mock()
+                items, partial = hh.read(self.context, True, False, on_captcha=notify)
+                notify.assert_called_once_with()
                 self.assertEqual(items[0]["vacancyId"], "47")
                 self.assertFalse(partial)
                 self.assertEqual(self.requests, [("GET", hh.SIGN_IN), ("GET", hh.LIST)])

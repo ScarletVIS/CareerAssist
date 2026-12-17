@@ -16,8 +16,22 @@ def stable_version(tag):
     return tag[1:]
 
 
-def manifest(directory, repository, tag, public_key, notes):
+def release_notes(directory, tag):
+    english = directory / f"{tag}.md"
+    russian = directory / f"{tag}.ru.md"
+    en = english.read_text(encoding="utf-8").strip()
+    ru = russian.read_text(encoding="utf-8").strip()
+    # Catch missing text and swapped translations before building a stable release.
+    if not re.search(r"[a-zA-Z]", en) or re.search(r"[а-яА-ЯёЁ]", en):
+        raise ValueError(f"Expected English release notes in {english}")
+    if not re.search(r"[а-яА-ЯёЁ]", ru):
+        raise ValueError(f"Expected Russian release notes in {russian}")
+    return en, ru
+
+
+def manifest(directory, repository, tag, public_key, notes_directory):
     version = stable_version(tag)
+    en, ru = release_notes(notes_directory, tag)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository, re.ASCII):
         raise ValueError("Expected a GitHub owner/repository")
     formats = {
@@ -50,11 +64,11 @@ def manifest(directory, repository, tag, public_key, notes):
                     "url": f"https://github.com/{repository}/releases/download/{tag}/{quote(package.name)}",
                     "signature": signature,
                 }
-    return {"version": version, "notes": notes, "platforms": platforms}
+    return {"version": version, "notes": en, "notesRu": ru, "platforms": platforms}
 
 
 if __name__ == "__main__":
-    directory, repository, tag, notes_file = sys.argv[1:]
+    directory, repository, tag, notes_directory = sys.argv[1:]
     result = manifest(Path(directory), repository, tag, os.environ["CAREERASSIST_UPDATE_PUBKEY"],
-                      Path(notes_file).read_text(encoding="utf-8").strip())
+                      Path(notes_directory))
     print(json.dumps(result, indent=2))

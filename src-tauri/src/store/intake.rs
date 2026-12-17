@@ -520,6 +520,97 @@ pub(crate) fn save_review(
     Ok(imported)
 }
 
+// Keep the original Telegram snapshot, all local edits and the existing analysis.
+// An async request can arrive after a different description has been saved.
+pub(crate) fn append_telegram_details(
+    tx: &Transaction<'_>,
+    id: i64,
+    description: &str,
+) -> Result<bool> {
+    use crate::telegram::details;
+    let Some(current) = source(tx, id)? else {
+        return Ok(false);
+    };
+    let url = current.url;
+    if canonical_telegram_post(&url).is_none() || details::has_details(&current.description) {
+        return Ok(false);
+    }
+    let post = details::post_text(description);
+    let same = post == current.description;
+    // Older versions lost a URL behind “Подробнее”. Restore it only when
+    // everything the user previously saw is unchanged.
+    let recovered = !same
+        && details::visible_text(post) == current.description
+        && details::posting_key(post).is_some();
+    if !(recovered || same && details::has_details(description)) {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE vacancy_intake SET reviewed_description=NULLIF(?2,description) WHERE vacancy_id=?1",
+        params![id, description],
+    )?;
+    insert_dedup_keys(tx, id, [&url, ""], [description, ""], &[])?;
+    super::catalog::reindex(tx, id)?;
+    Ok(true)
+}
+
+pub(super) fn fill_linked_description(
+    tx: &Transaction<'_>,
+    id: i64,
+    listing: &Draft,
+) -> Result<bool> {
+    use crate::{catalog_identity, telegram::details};
+    if listing.description.trim().is_empty() {
+        return Ok(false);
+    }
+    if let Some(url) = canonical_telegram_post(&listing.url) {
+        if !details::has_details(&listing.description)
+            && !listing.description.contains(" ⟨https://")
+        {
+            return Ok(false);
+        }
+        if source(tx, id)?.and_then(|s| canonical_telegram_post(&s.url)) != Some(url) {
+            return Ok(false);
+        }
+        return append_telegram_details(tx, id, &listing.description);
+    }
+    let Some(key) =
+        catalog_identity::url_key(&listing.url).filter(|key| catalog_identity::stable_id(key))
+    else {
+        return Ok(false);
+    };
+    let Some(post) = source(tx, id)? else {
+        return Ok(false);
+    };
+    if details::has_details(&post.description)
+        || catalog_identity::telegram_link(Some(&post.url), &post.description) != Some(key)
+        || !details::matches_post(&post.description, listing)
+    {
+        return Ok(false);
+    }
+    append_telegram_details(tx, id, &details::with_details(&post.description, listing))
+}
+
+pub(super) fn attach_queued_board(tx: &Transaction<'_>, id: i64, key: &str) -> Result<()> {
+    // The board may already be queued. Only a real observation contributes
+    // another publication, never the mere presence of a URL in a post.
+    let queued = tx
+        .query_row(
+            "SELECT p.draft FROM vacancy_search s CROSS JOIN vacancy_search_post p
+             WHERE p.search_id=s.id AND p.url=?1 AND p.draft IS NOT NULL LIMIT 1",
+            [key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(json) = queued {
+        let listing = super::vacancy_searches::queued_draft(&json)?;
+        super::publications::record(tx, id, Some(key), listing.published_at.as_deref(), None)?;
+        super::vacancy_searches::record_pending_days(tx, id, key)?;
+        fill_linked_description(tx, id, &listing)?;
+    }
+    Ok(())
+}
+
 pub(super) fn save_review_in_transaction(
     tx: &Transaction<'_>,
     draft: &Draft,
@@ -541,6 +632,7 @@ pub(super) fn save_review_in_transaction(
     } else {
         identity
     };
+    let linked = crate::catalog_identity::telegram_link(Some(&source.url), &source.description);
     let record_source = |id| -> Result<()> {
         super::publications::record(
             tx,
@@ -556,7 +648,7 @@ pub(super) fn save_review_in_transaction(
         super::telegram_channels::resolve_import(tx, id, source)
     };
     if let Some(id) = find_duplicate_normalized(tx, identity, &normalized)? {
-        let mut description_updated = false;
+        let mut description_updated = fill_linked_description(tx, id, &normalized)?;
         if identity.url == normalized.url
             && !normalized.description.is_empty()
             && crate::linkedin::is_canonical_posting(&identity.url)
@@ -568,7 +660,7 @@ pub(super) fn save_review_in_transaction(
             };
             let reviewed_description =
                 (description != &normalized.description).then_some(normalized.description.as_str());
-            description_updated = tx.execute(
+            let filled_linkedin = tx.execute(
                 "UPDATE vacancy_intake SET description=?3, reviewed_description=?4, analysis=?5
                  WHERE vacancy_id=?1 AND url=?2 AND description='' AND COALESCE(reviewed_description,'')=''",
                 params![
@@ -579,7 +671,8 @@ pub(super) fn save_review_in_transaction(
                     normalized_analysis(review.analysis)?
                 ],
             )? != 0;
-            if description_updated {
+            if filled_linkedin {
+                description_updated = true;
                 super::catalog::reindex(tx, id)?;
                 if let Some(details) = &draft.metadata {
                     fit::fill_vacancy_location(tx, id, details)?;
@@ -627,6 +720,9 @@ pub(super) fn save_review_in_transaction(
         telegram_aliases: Vec::new(),
     }
     .insert(tx)?;
+    if let Some(key) = linked {
+        attach_queued_board(tx, id, &key)?;
+    }
     Ok(Imported {
         id,
         existing: false,

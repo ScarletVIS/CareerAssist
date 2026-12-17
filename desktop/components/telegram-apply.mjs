@@ -1,5 +1,5 @@
 import {providerError} from "./ai-draft.mjs";
-import {element, button, field} from "./application-fields.mjs";
+import {element, button} from "./application-fields.mjs";
 
 function accountSetup(tr, lang, invoke, isCurrent) {
   const section = element("details");
@@ -39,14 +39,12 @@ function accountSetup(tr, lang, invoke, isCurrent) {
   return section;
 }
 
-export function telegramFields({tr, lang, invoke, isCurrent}, sourceForm, details, rule) {
+export function telegramFields(ctx, sourceForm) {
+  const {tr, lang, invoke, isCurrent} = ctx;
   sourceForm.append(accountSetup(tr, lang, invoke, isCurrent));
-  const message = field(details, tr("Сопроводительное сообщение (необязательно, до 800 символов)",
-    "Accompanying message (optional, up to 800 characters)"), "textarea", {rows: 4, maxLength: 800, value: rule.message});
   return {
-    values: () => ({message: message.value.trim()}),
-    review(item, add) {
-      if (item.message) add(tr("Сообщение", "Message"), item.message);
+    values: () => ({}),
+    review() {
       return tr("С личного аккаунта Telegram уйдёт резюме в TXT, название вакансии и ссылка на пост. Получатель должен быть явно указан в публикации для откликов.",
         "Your personal Telegram account will send the TXT résumé, job title and post link only to a contact explicitly listed for applications.");
     },

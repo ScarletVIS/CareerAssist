@@ -19,6 +19,8 @@ pub(super) enum Page {
 pub(super) struct Spec {
     pub action: Url,
     pub multipart: bool,
+    pub letter_limit: Option<usize>,
+    pub letter_minimum: usize,
     fields: Vec<Field>,
 }
 
@@ -41,8 +43,17 @@ struct Field {
 
 impl Spec {
     pub(super) fn values<'a>(&'a self, applicant: &'a Applicant) -> Result<Vec<Value<'a>>, String> {
+        self.checked_values(applicant, false)
+    }
+
+    pub(super) fn checked_values<'a>(
+        &'a self,
+        applicant: &'a Applicant,
+        preparing: bool,
+    ) -> Result<Vec<Value<'a>>, String> {
         self.fields
             .iter()
+            .filter(|field| !preparing || !matches!(field.source, Source::Letter))
             .map(|field| {
                 let value = match &field.source {
                     Source::Constant(value) => value,
@@ -263,6 +274,8 @@ fn parse_form(url: &Url, base: &Url, form: &Selection<'_>) -> Result<Spec, Strin
     let mut fields = Vec::new();
     let mut resumes = 0;
     let mut emails = 0;
+    let mut letter_limit = None;
+    let mut letter_minimum = 1;
     for control in controls.iter() {
         if control.has_attr("disabled") {
             continue;
@@ -335,12 +348,35 @@ fn parse_form(url: &Url, base: &Url, form: &Selection<'_>) -> Result<Spec, Strin
         }
         resumes += usize::from(matches!(source, Source::Resume | Source::ResumeFile(_)));
         emails += usize::from(matches!(source, Source::Email));
+        let minlength = control
+            .attr("minlength")
+            .and_then(|n| n.trim().parse().ok());
+        let maxlength = control
+            .attr("maxlength")
+            .and_then(|n| n.trim().parse().ok());
+        if matches!(source, Source::Resume) && maxlength == Some(0) {
+            return Err(UNSUPPORTED.into());
+        }
+        if matches!(source, Source::Letter) {
+            if letter_limit.is_some() {
+                return Err(UNSUPPORTED.into());
+            }
+            let limit = maxlength.unwrap_or(4000).min(4000);
+            letter_minimum = minlength.unwrap_or(1).max(1);
+            // The shortest valid response has three words and two spaces.
+            let usable = limit >= 5 && letter_minimum <= limit;
+            if required && !usable {
+                return Err(REQUIRED.into());
+            }
+            // Keep zero until all controls have been checked for duplicates.
+            letter_limit = Some(if usable { limit } else { 0 });
+        }
         fields.push(Field {
             name,
             source,
             required,
-            minlength: control.attr("minlength").and_then(|n| n.parse().ok()),
-            maxlength: control.attr("maxlength").and_then(|n| n.parse().ok()),
+            minlength,
+            maxlength,
         });
     }
     if resumes != 1 || emails != 1 {
@@ -349,6 +385,8 @@ fn parse_form(url: &Url, base: &Url, form: &Selection<'_>) -> Result<Spec, Strin
     Ok(Spec {
         action,
         multipart,
+        letter_minimum,
+        letter_limit: letter_limit.filter(|&max| max > 0),
         fields,
     })
 }

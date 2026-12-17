@@ -4,19 +4,25 @@ use std::path::Path;
 
 const TARGET: &str = "https://careers.example.org/jobs/9";
 
+fn save(db: &mut Connection, rule: &Rule) -> Result<()> {
+    let reviewed = contacts(db)?.unwrap();
+    super::save(db, rule, &reviewed)
+}
+
 fn setup(db: &Connection) -> Rule {
     db.execute_batch("INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at)
         VALUES(1,'hh','Rust','',60,5,1,0);
         INSERT INTO document_version(id,kind,body) VALUES(2,'resume','Developer résumé');").unwrap();
+    db.execute_batch(r#"UPDATE profile SET name='Example',role='Engineer',
+        details='{"familyName":"Candidate","contacts":[{"kind":"email","value":"sample@example.org"}]}'"#).unwrap();
     Rule {
         enabled: true,
         search_id: 1,
         resume_id: 2,
         daily_limit: 1,
         origins: vec!["https://careers.example.org/".into()],
-        name: "Example Candidate".into(),
-        email: "sample@example.org".into(),
-        letter: "".into(),
+        filters: Filters::default(),
+        letter_provider: Some(crate::ai::Provider::Ollama),
     }
 }
 
@@ -123,7 +129,7 @@ fn paused_dismissed_and_superseded_candidates_cannot_dispatch() {
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
     db.execute("UPDATE vacancy_search SET enabled=1 WHERE id=1", [])
         .unwrap();
-    rule.letter = "Updated".into();
+    rule.letter_provider = Some(crate::ai::Provider::Codex);
     save(&mut db, &rule).unwrap();
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
     post(&db, 22);
@@ -241,9 +247,13 @@ fn v27_preserves_selected_search_without_replaying_preexisting_jobs() {
     ] {
         db.execute_batch(ddl).unwrap();
     }
-    let rule = setup(&db);
+    setup(&db);
     post(&db, 10);
-    save(&mut db, &rule).unwrap();
+    db.execute_batch(
+        "UPDATE external_apply_rule SET enabled=1,search_id=1,resume_id=2,
+        name='Example Candidate',email='sample@example.org'",
+    )
+    .unwrap();
     db.execute_batch(
         "INSERT INTO vacancy(id,title,company) VALUES(1,'Role','Company');
          INSERT INTO story(id,title,action,result) VALUES(2,'Evidence','Built','Ready');
@@ -279,6 +289,94 @@ fn v27_preserves_selected_search_without_replaying_preexisting_jobs() {
         );
     }
     let mut db = store::open(&path).unwrap();
+    let mut rule = load(&db).unwrap();
+    assert!(!rule.enabled);
+    rule.enabled = true;
+    rule.letter_provider = Some(crate::ai::Provider::Ollama);
+    save(&mut db, &rule).unwrap();
     post(&db, 11);
     assert!(next(&mut db).unwrap().is_some());
+}
+
+#[test]
+fn only_reviewed_profile_contacts_can_enable_an_application_and_changes_are_rechecked() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    let old = contacts(&db).unwrap().unwrap();
+    assert_eq!(old.name, "Example Candidate");
+    db.execute_batch(r#"UPDATE profile SET details='{"contacts":[{"kind":"email","value":"first@example.org"},{"kind":"email","primary":true,"value":"new+jobs@example.org"}]}'"#).unwrap();
+    assert!(super::save(&mut db, &rule, &old).is_err());
+    assert!(!load(&db).unwrap().enabled);
+    save(&mut db, &rule).unwrap();
+    post(&db, 51);
+    let work = next(&mut db).unwrap().unwrap();
+    assert_eq!(work.contacts.email, "new+jobs@example.org");
+    db.execute("UPDATE profile SET name='New'", []).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    post(&db, 52);
+    assert_eq!(next(&mut db).unwrap().unwrap().contacts.name, "New");
+    for bad in [
+        "mailto:me@example.org",
+        "me@example.org/path",
+        "me@example..org",
+        "me@-example.org",
+        "",
+    ] {
+        db.execute(
+            "UPDATE profile SET details=json_set(details,'$.contacts[1].value',?1)",
+            [bad],
+        )
+        .unwrap();
+        assert!(contacts(&db).unwrap().is_none());
+        assert!(super::save(&mut db, &rule, &old).is_err());
+    }
+    post(&db, 53);
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(!load(&db).unwrap().enabled);
+}
+
+#[test]
+fn filters_persist_and_reject_before_website_lookup_without_using_quota() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("filters.db");
+    let mut db = store::open(&path).unwrap();
+    let mut rule = setup(&db);
+    rule.filters.key_skills.push("Rust".into());
+    save(&mut db, &rule).unwrap();
+    rule.filters.min_match = 101;
+    assert!(save(&mut db, &rule).is_err());
+    post(&db, 60);
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    let saved = load(&db).unwrap();
+    assert_eq!(saved.filters.min_match, 0);
+    assert_eq!(saved.filters.key_skills, ["Rust"]);
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(history(&db).unwrap()[0].message.contains("Rust"));
+    assert!(quota_available(&db, 1).unwrap());
+}
+
+#[test]
+fn waiting_for_ai_does_not_spend_quota_or_exhaust_retries() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let rule = setup(&db);
+    save(&mut db, &rule).unwrap();
+    post(&db, 70);
+    for _ in 0..5 {
+        let work = next(&mut db).unwrap().unwrap();
+        assert_eq!(work.attempt, 1);
+        wait_for_settings(&db, &work).unwrap();
+        assert!(next(&mut db).unwrap().is_none());
+        db.execute("UPDATE external_apply_job SET next_at=0", [])
+            .unwrap();
+    }
+    let work = next(&mut db).unwrap().unwrap();
+    assert_eq!(
+        prepare_letter(&mut db, &work, TARGET).unwrap().role,
+        "Engineer"
+    );
+    assert!(quota_available(&db, 1).unwrap());
+    user_pause(&mut db).unwrap();
+    assert!(prepare_letter(&mut db, &work, TARGET).is_err());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
 }

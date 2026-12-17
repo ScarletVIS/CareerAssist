@@ -142,3 +142,31 @@ export function bindTaskNotifications({trigger, dialog, getLanguage}) {
   refreshLanguage();
   return {push, clear, refreshLanguage, setUpdate};
 }
+
+// Browser sessions and public searches are independent. Opening an alert must
+// never trigger another request to the site or discard an import draft.
+export function siteNotification({provider, action, event}, navigate) {
+  const site = {hh: "hh.ru", linkedin: "LinkedIn"}[provider];
+  if (!site || event !== "captcha") return;
+  const title = [`${site} запрашивает CAPTCHA`, `${site} requires a CAPTCHA`];
+  if (action === "search" || action === "description") {
+    return {title, detail: [
+      "Автопоиск для источника приостановлен. Пройдите проверку на сайте и возобновите поиск вручную.",
+      "This source is paused. Complete verification on the site and resume the search manually.",
+    ], open: () => navigate("scheduled-search")};
+  }
+  if (action === "import") {
+    return {title, detail: [
+      "Загрузка вакансий остановлена. Пройдите проверку на сайте и повторите загрузку вручную.",
+      "Job loading stopped. Complete verification on the site and retry manually.",
+    ]};
+  }
+  const detail = action === "connect" ? [
+    "Пройдите проверку в окне входа. Если окно закрылось, повторите вход.",
+    "Complete verification in the sign-in window. If it closed, sign in again.",
+  ] : [
+    "Операция остановлена. Повторите вход и пройдите проверку вручную.",
+    "Operation stopped. Sign in again and complete verification manually.",
+  ];
+  return {title, detail, open: () => navigate("settings", provider)};
+}

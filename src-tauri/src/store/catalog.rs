@@ -1,5 +1,7 @@
 mod exchange;
-pub(super) use exchange::{backfill_exchange_keys, matching_posting, reindex};
+pub(super) use exchange::{
+    backfill_exchange_keys, backfill_linked_keys, matching_posting, reindex,
+};
 pub(crate) use exchange::{existing_id, pending_id, shared_id};
 
 use super::{Job, Result, write_job};
@@ -135,6 +137,9 @@ pub(crate) fn import_dated(
     }
     if let Some(url) = url {
         super::vacancy_searches::record_pending_days(&tx, id, url)?;
+        if let Some(key) = crate::catalog_identity::url_key(url) {
+            super::telegram_channels::resolve_linked(&tx, id, &key)?;
+        }
     }
     tx.commit()?;
     Ok(Imported {

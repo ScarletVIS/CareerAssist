@@ -25,6 +25,12 @@ class Element {
     this.children.unshift(...elements);
   }
   replaceChildren(...elements) { this.children = []; this.append(...elements); }
+  replaceWith(child) {
+    const parent = this.parentElement;
+    parent.children[parent.children.indexOf(this)] = child;
+    child.parentElement = parent;
+    this.parentElement = undefined;
+  }
   contains(element) { return tree(this).includes(element); }
   querySelectorAll(selector) {
     if (selector === "button:not(:disabled)") return tree(this).filter(el => el.tag === "button" && !el.disabled);
@@ -473,6 +479,107 @@ test("LinkedIn from Settings opens signed-in jobs on demand and keeps public pre
   await edited;
 });
 
+test("signed-in LinkedIn search previews results without AI and saves only the reviewed selection", async t => {
+  installDom(t);
+  const rows = [1, 2].map(id => ({title: "Engineer " + id, company: "Example", skills: [],
+    url: "https://www.linkedin.com/jobs/view/" + id, description: "Build tools."}));
+  const ui = setup(command => {
+    if (command === "save_intake") return {id: 1, existing: false};
+    assert.equal(command, "linkedin_browser_vacancies");
+    return {rows, message: "Загружена часть вакансий. / Partial results."};
+  }, {provider: "codex"}, "manual", "linkedin");
+  const query = ui.field("Keywords or a LinkedIn posting or search URL");
+  query.value = "  ";
+  await ui.click("Load with account");
+  assert.match(ui.status(), /Enter keywords/);
+  assert.ok(query.focused);
+  const limit = ui.field("Maximum results");
+  query.value = "  Rust Developer  ";
+  for (const invalid of ["", "0", "101", "1.5"]) {
+    limit.value = invalid;
+    await ui.click("Load with account");
+    await ui.click("Load recommendations");
+    assert.match(ui.status(), /whole number/);
+  }
+  assert.deepEqual(ui.calls, []);
+  limit.value = "2";
+  await ui.click("Load with account");
+  assert.deepEqual(ui.calls, [["linkedin_browser_vacancies", {input: "Rust Developer", limit: 2, recommendations: false}]]);
+  assert.equal(ui.status(), "Partial results.");
+  const [first, second] = ui.cards();
+  assert.equal(ui.field("Description", first).value, rows[0].description);
+  ui.find(el => el.type === "checkbox", first).checked = false;
+  ui.field("Company", second).value = "Edited";
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.slice(1), [["save_intake", {item: {...rows[1], company: "Edited"}, original: rows[1]}]]);
+  assert.equal(ui.refreshes(), 1);
+});
+
+test("LinkedIn recommendations ignore the search field and keep individual and batch descriptions in the account", async t => {
+  installDom(t);
+  const rows = [1, 2, 3, 4].map(id => ({title: "Engineer " + id, company: "Example", skills: [],
+    url: "https://www.linkedin.com/jobs/view/" + id, description: id === 4 ? "Already loaded." : ""}));
+  const ui = setup((command, {input, recommendations}) => {
+    assert.equal(command, "linkedin_browser_vacancies");
+    if (recommendations) return {rows};
+    return {rows: [{...rows.find(row => row.url === input), description: "Description for " + input}]};
+  }, undefined, "manual", "linkedin");
+  const query = ui.field("Keywords or a LinkedIn posting or search URL");
+  query.value = "My draft";
+  ui.field("Maximum results").value = "4";
+  await ui.click("Load recommendations");
+  assert.equal(query.value, "My draft");
+  assert.deepEqual(ui.calls, [["linkedin_browser_vacancies", {input: "", limit: 4, recommendations: true}]]);
+  await ui.click("Load description");
+  await ui.click("Load selected descriptions");
+  assert.deepEqual(ui.calls.slice(1), rows.slice(0, 3).map(({url}) =>
+    ["linkedin_browser_vacancies", {input: url, limit: 1, recommendations: false}]));
+  for (const [index, card] of ui.cards().entries()) {
+    assert.equal(ui.field("Description", card).value, rows[index].description || "Description for " + rows[index].url);
+  }
+  query.value = "https://www.linkedin.com/jobs/view/2";
+  await ui.click("Load with account");
+  assert.deepEqual(ui.calls.at(-1), ["linkedin_browser_vacancies", {input: query.value, limit: 1, recommendations: false}]);
+});
+
+test("LinkedIn account errors keep the query and edited preview without falling back to public search", async t => {
+  installDom(t);
+  const job = {title: "Engineer", company: "Example", skills: [], url: "https://www.linkedin.com/jobs/view/7", description: ""};
+  const ui = setup((command, {input}) => {
+    assert.equal(command, "linkedin_browser_vacancies");
+    if (input === "Rust") return {rows: [job]};
+    throw new Error("Требуется вход. / Please sign in.");
+  }, undefined, "manual", "linkedin");
+  const query = ui.field("Keywords or a LinkedIn posting or search URL");
+  query.value = "Rust";
+  await ui.click("Load with account");
+  ui.field("Company").value = "Edited";
+  await ui.click("Load recommendations");
+  assert.equal(ui.status(), "Please sign in.");
+  assert.equal(query.value, "Rust");
+  assert.equal(ui.field("Company").value, "Edited");
+  for (let el = ui.cards()[0]; el; el = el.parentElement) assert.ok(!el.inert);
+  await ui.click("Load description");
+  ui.find(el => el.textContent === "Please sign in.", ui.cards()[0]);
+  assert.equal(ui.field("Description").value, "");
+  assert.equal(ui.calls.length, 3);
+});
+
+test("LinkedIn recommendations work without keywords and ignore repeated clicks and late replies", async t => {
+  installDom(t);
+  let finish;
+  const ui = setup(() => new Promise(resolve => { finish = resolve; }), undefined, "manual", "linkedin");
+  const pending = ui.click("Load recommendations");
+  assert.match(ui.status(), /Chromium.*Close the window/);
+  await ui.click("Load recommendations");
+  await ui.submit();
+  ui.leave();
+  finish({rows: [{title: "Engineer", company: "Example", skills: [], url: "https://www.linkedin.com/jobs/view/7", description: ""}]});
+  await pending;
+  assert.deepEqual(ui.calls, [["linkedin_browser_vacancies", {input: "", limit: 20, recommendations: true}]]);
+  assert.equal(ui.cards().length, 0);
+});
+
 test("LinkedIn searches without credentials and saves only selected vacancies after preview", async t => {
   installDom(t);
   const vacancies = [
@@ -818,6 +925,35 @@ test("the scheduled source opens its pending LinkedIn postings for manual recove
   ]);
 });
 
+test("scheduled LinkedIn descriptions use the source mode without sending it to saved drafts", async t => {
+  installDom(t);
+  for (const linkedinMode of [undefined, "public", "account", "recommendations"]) {
+    const content = new Element("section"), toolbar = new Element("div"), calls = [];
+    const posts = [10, 11].map(id => ({title: "Role " + id, company: "Sample", skills: [], description: "",
+      url: "https://www.linkedin.com/jobs/view/" + id}));
+    const connected = linkedinMode === "account" || linkedinMode === "recommendations";
+    await renderLinkedInInbox({content, toolbar, lang: "en", isCurrent: () => true, back() {}, refresh() {},
+      async invoke(command, args) {
+        calls.push([command, args]);
+        if (command === "linkedin_search_inbox") return posts.map(row => ({...row, linkedinMode}));
+        if (command === "save_intake") return {id: 1, existing: false};
+        if (command === "dismiss_linkedin_posts") return;
+        const job = posts.find(post => post.url === (args.url ?? args.input));
+        return {rows: [{...job, description: "New description"}]};
+      }}, 9);
+    const click = text => tree(content).find(el => el.tag === "button" && el.textContent === text).onclick();
+    await click("Load description");
+    await click("Select all");
+    await click("Load selected descriptions");
+    assert.deepEqual(calls.slice(1), posts.map(({url}) => connected
+      ? ["linkedin_search_description", {id: 9, url}] : ["linkedin_vacancies", {input: url, limit: 1}]));
+    await click("Save selected");
+    assert.deepEqual(calls.slice(3, 5), posts.map(original => ["save_intake",
+      {item: {...original, description: "New description"}, original}]));
+    assert.deepEqual(calls.at(-1), ["dismiss_linkedin_posts", {id: 9, urls: posts.map(post => post.url)}]);
+  }
+});
+
 test("Telegram source analysis preserves the previous choice and updates it only after saving", async t => {
   installDom(t);
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
@@ -934,7 +1070,7 @@ test("LinkedIn schedules persist settings and review queued vacancies before sto
   interval.value = "90";
   await submit();
   assert.deepEqual(ui.calls[1], ["save_linkedin_search", {
-    id: null, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true,
+    id: null, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true, linkedinMode: "public",
   }]);
   assert.equal(ui.find(el => el.textContent === "Review vacancies · 0").disabled, true);
   await ui.click("Check now");
@@ -952,11 +1088,48 @@ test("LinkedIn schedules persist settings and review queued vacancies before sto
   assert.equal(query.readOnly, true);
   assert.equal(interval.value, 90);
   await submit();
-  assert.deepEqual(ui.calls.at(-2)[1], {id: 8, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true});
+  assert.deepEqual(ui.calls.at(-2)[1], {id: 8, input: "Rust", intervalMinutes: 90, limit: 100, enabled: true, linkedinMode: "public"});
   ui.click("Remove search");
   assert.ok(search);
   await ui.click("Confirm removal");
   assert.equal(search, undefined);
+});
+
+test("the inline scheduler creates query-free recommendations and fetches descriptions without opening Chromium", async t => {
+  installDom(t);
+  const job = {title: "Developer", company: "Sample", skills: [], url: "https://www.linkedin.com/jobs/view/11", description: ""};
+  let search;
+  const ui = setup((command, args) => {
+    if (command === "linkedin_searches") return search ? [search] : [];
+    if (command === "save_linkedin_search") return search = {...args, id: 14, pending: 1};
+    if (command === "linkedin_search_inbox") return [{...job, linkedinMode: search.linkedinMode}];
+    if (command === "linkedin_search_description") return {rows: [{...job, description: "Tools"}]};
+    assert.fail(command);
+  });
+  ui.provider("linkedin");
+  ui.field("Keywords or a LinkedIn posting or search URL").value = "Unused draft";
+  const section = ui.find(el => el.tag === "summary" && el.textContent === "Scheduled searches").parentElement;
+  section.open = true;
+  await section.ontoggle();
+  const mode = ui.field("LinkedIn mode");
+  const query = ui.field("Scheduled search query");
+  assert.equal(mode.value, "public");
+  mode.value = "recommendations";
+  mode.onchange();
+  assert.equal(query.required, false);
+  assert.equal(query.disabled, true);
+  await query.closest("form").onsubmit({preventDefault() {}});
+  assert.deepEqual(ui.calls[1], ["save_linkedin_search", {id: null, input: "", intervalMinutes: 60,
+    limit: 20, enabled: true, linkedinMode: "recommendations"}]);
+  assert.equal(mode.value, "public");
+  ui.find(el => el.tag === "h3" && el.textContent === "LinkedIn recommendations");
+  await ui.click("Edit settings");
+  assert.equal(mode.value, "recommendations");
+  assert.equal(mode.disabled, true);
+  await ui.click("Review vacancies · 1");
+  await ui.click("Load description");
+  assert.deepEqual(ui.calls.at(-1), ["linkedin_search_description", {id: 14, url: job.url}]);
+  assert.equal(ui.field("Description").value, "Tools");
 });
 
 test("job catalogs load direct results for review", async t => {
@@ -1103,7 +1276,7 @@ test("the Telegram preview filters original post text before confirmation", asyn
   ui.field("Words in post text (optional)").value = "RUST";
   await ui.submit();
   assert.deepEqual(ui.cards().map(card => ui.field("Vacancy title", card).value), ["Developer"]);
-  assert.equal(ui.calls.length, 1);
+  assert.deepEqual(ui.calls, [["telegram_vacancies", {input:"https://t.me/s/example_jobs", filter:"rust"}]]);
 });
 
 const feedLabel = "Feed or vacancy page URLs";

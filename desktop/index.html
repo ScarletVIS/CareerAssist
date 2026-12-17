@@ -91,13 +91,24 @@
 <ul id="task-notifications-list" role="list" hidden></ul>
 </dialog>
 <dialog id="update-dialog" aria-labelledby="update-heading">
-<h2 id="update-heading" data-i18n="updates">Обновления CareerAssist</h2>
-<p id="update-current"></p>
-<p id="update-status" role="status"></p>
-<p id="update-notes" hidden></p>
+<header>
+  <svg class="update-icon" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M20 9a8.5 8.5 0 1 0 0 6M20 4v5h-5M12 16V8m-3 3 3-3 3 3"/>
+  </svg>
+  <div>
+    <h2 id="update-heading">Обновления CareerAssist</h2>
+    <div class="update-details">
+      <p id="update-status" role="status"></p>
+      <p id="update-current"></p>
+    </div>
+  </div>
+  <button type="button" id="close-update" data-label="close" aria-label="Закрыть" autofocus>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+  </button>
+</header>
+<section id="update-notes" tabindex="0" data-label="releaseNotes" aria-label="Список изменений" hidden></section>
 <p id="update-error" role="alert" hidden></p>
 <footer>
-<button type="button" id="close-update" data-i18n="close">Закрыть</button>
 <button type="button" id="defer-update" data-i18n="deferUpdate" hidden>Отложить эту версию</button>
 <button type="button" id="retry-update" data-i18n="retryUpdate" hidden>Проверить ещё раз</button>
 <button type="button" id="prepare-update" class="primary" data-i18n="prepareUpdate" hidden>Установить…</button>

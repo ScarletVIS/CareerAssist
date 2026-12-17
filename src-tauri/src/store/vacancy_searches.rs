@@ -312,14 +312,16 @@ pub(crate) fn finish(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.execute(
         "UPDATE vacancy_search
-         SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1,catalog_cursor=?5
+         SET next_at=?1+interval_minutes*60,last_error=?2,revision=revision+1,catalog_cursor=?5,
+             enabled=CASE WHEN ?6 THEN 0 ELSE enabled END
          WHERE id=?3 AND revision=?4",
         params![
             base_time,
             error,
             claim.id,
             claim.revision,
-            claim.catalog_cursor
+            claim.catalog_cursor,
+            claim.provider == Provider::Hh && error == Some(crate::headhunter::CAPTCHA)
         ],
     )? == 0
     {

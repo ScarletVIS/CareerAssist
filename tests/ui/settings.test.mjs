@@ -56,11 +56,97 @@ function whisperNodes(view) {
   return [...card.walk()];
 }
 
+function usageWeek() {
+  return Array.from({length: 7}, (_, i) => ({
+    date: `2026-01-0${i + 1}`, inputTokens: 0, outputTokens: 0, unreported: 0,
+  }));
+}
+
+test("AI usage loads on demand, compares local days to the peak and refreshes after a test and on reopening", async t => {
+  const screen = settingsScreen(t);
+  const days = usageWeek();
+  Object.assign(days[0], {inputTokens: 900, outputTokens: 100});
+  Object.assign(days[6], {inputTokens: 220, outputTokens: 30});
+  const calls = [];
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return {provider: "ollama", models: {ollama: "demo"}};
+    calls.push([command, args]);
+    if (command === "ai_test_connection") { days[6].outputTokens += 5; return; }
+    assert.equal(command, "ai_token_usage");
+    return days;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings);
+  await ready;
+  const find = id => [...content.walk()].find(node => node.id === id);
+  const card = [...content.walk()].find(node => node.className?.endsWith(" token-usage"));
+  const values = tag => [...card.walk()].filter(node => node.tagName === tag).map(node => node.textContent);
+  assert.deepEqual(calls, []);
+  find("settings-tab-ai").onclick();
+  await Promise.resolve();
+  assert.deepEqual(calls, [["ai_token_usage", undefined]]);
+  assert.deepEqual(values("strong"), ["250", "1,250"]);
+  assert.deepEqual(values("small"), ["Input 220 · Output 30", "Input 1,120 · Output 130"]);
+  assert.deepEqual(values("dt"), ["Today", "Last 7 days", "Jan 1", "Jan 2", "Jan 3", "Jan 4", "Jan 5", "Jan 6", "Jan 7"]);
+  const bars = [...card.walk()].filter(node => node.tagName === "progress");
+  assert.deepEqual(bars.map(bar => bar.value), [1000, 0, 0, 0, 0, 0, 250]);
+  assert.ok(bars.every(bar => bar.max === 1000 && bar.attributes["aria-hidden"] === "true"));
+  await [...content.walk()].find(node => node.textContent === "Test connection").onclick();
+  assert.deepEqual(calls.map(([command]) => command), ["ai_token_usage", "ai_test_connection", "ai_token_usage"]);
+  assert.deepEqual(values("strong"), ["255", "1,255"]);
+  find("settings-tab-general").onclick();
+  days[6].inputTokens += 10;
+  find("settings-tab-ai").onclick();
+  await Promise.resolve();
+  assert.deepEqual(values("strong"), ["265", "1,265"]);
+});
+
+test("AI usage distinguishes missing counts, zero usage and read failures, and ignores stale reads", async t => {
+  const screen = settingsScreen(t);
+  let finish;
+  let reads = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    assert.equal(command, "ai_token_usage");
+    if (++reads === 1) return new Promise(resolve => { finish = resolve; });
+    if (reads === 2) throw Error("private details");
+    const days = usageWeek();
+    if (reads === 3) {
+      days[0].inputTokens = 45;
+      days[6].unreported = 2;
+    }
+    return days;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {lang: "ru", focusAi: true});
+  await ready;
+  const card = [...content.walk()].find(node => node.className?.endsWith(" token-usage"));
+  const status = [...card.walk()].find(node => node.attributes.role === "status");
+  const refresh = card.querySelector("button");
+  assert.equal(refresh.disabled, true);
+  for (const id of ["general", "ai"]) [...content.walk()].find(node => node.id === "settings-tab-" + id).onclick();
+  await Promise.resolve();
+  assert.match(status.textContent, /Не удалось загрузить расход токенов/);
+  assert.equal(refresh.disabled, false);
+  await refresh.onclick();
+  assert.match(status.textContent, /без данных о токенах за 7 дней — 2/);
+  assert.deepEqual([...card.walk()].filter(node => node.tagName === "strong").map(node => node.textContent),
+    ["Нет данных", "Не менее 45"]);
+  finish(usageWeek());
+  await new Promise(setImmediate);
+  assert.equal(card.querySelector("strong").textContent, "Нет данных");
+  await refresh.onclick();
+  assert.match(status.textContent, /расхода пока нет/);
+  assert.equal(card.querySelector("strong").textContent, "0");
+  assert.ok([...card.walk()].filter(node => node.tagName === "progress").every(bar => bar.max === 1 && bar.value === 0));
+});
+
 test("Settings tabs keep edits and switch with arrow keys, Home and End", async t => {
   const screen = settingsScreen(t);
   const calls = [];
   const invoke = async command => {
     if (command === "interview_whisper_get") return {supported: true};
+    if (command === "ai_token_usage") return usageWeek();
     if (command === "search_limits") return {fetch:3, analysis:1, telegramDelayMs:1000};
     assert.equal(command, "load_ai_preferences");
   };
@@ -510,6 +596,7 @@ test("Whisper is downloaded only after a click and becomes available without man
   const outcomes = [];
   const invoke = async command => {
     if (command === "load_ai_preferences") return null;
+    if (command === "ai_token_usage") return usageWeek();
     if (command === "interview_whisper_get") return {supported: true, installSupported: true, configured: false};
     assert.equal(command, "interview_whisper_install");
     installs++;

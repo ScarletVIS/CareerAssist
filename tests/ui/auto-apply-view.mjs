@@ -17,6 +17,7 @@ class Element {
   removeAttribute(key) { delete this.attributes[key]; }
   get selectedOptions() { return this.children.filter(child => child.value === this.value); }
   focus() { document.activeElement = this; }
+  reportValidity() { return !this.required || Boolean(this.value); }
   *walk(visibleOnly) {
     if (visibleOnly && this.hidden) return;
     yield this;
@@ -33,31 +34,36 @@ class Element {
 
 const labels = {external: "Employer websites", telegram: "Telegram"};
 
-export async function setupAutoApply(t, {sources, resumes, handle, enabled = false} = {}) {
+export async function setupAutoApply(t, {
+  sources, resumes, handle, enabled = false, contacts = {name: "Demo", email: "contact@example.org"},
+  aiPreferences = {provider: "codex"}, letterProvider = "codex", profile = {role: "Engineer", skills: ["Rust", "SQL"]},
+} = {}) {
   const previous = globalThis.document;
   globalThis.document = {createElement: tag => new Element(tag)};
   t.after(() => { globalThis.document = previous; });
   const content = new Element("main");
   const rules = {
-    external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, name: "Demo", email: "demo@example.org", letter: ""},
-    telegram: {enabled: false, channelId: 17, resumeId: 3, dailyLimit: 5, message: ""},
+    external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
+    telegram: {enabled: false, channelId: 17, resumeId: 3, dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
   };
   const actions = [];
   const refresh = await renderAutoApply({
-    lang: "en", content, toolbar: new Element("div"), isCurrent: () => true,
+    settings: {setTelegramAnalysis() {}}, onSourceAdded() {}, openProfile: () => "profile", openSettings: () => "settings",
+    lang: "en", content, aiPreferences, toolbar: new Element("div"), isCurrent: () => true,
     async invoke(command, args) {
+      if (command === "get_profile") return profile;
       if (command === "scheduled_sources" && sources instanceof Error) throw sources;
       if (command === "scheduled_sources") return sources ?? [
         {provider: "hh", id: 4, mode: "active", name: "Engineering"},
         {provider: "hh", id: 5, mode: "paused", name: "Paused search"},
         {provider: "lever", id: 4, mode: "active", name: "Other site"},
-        {provider: "telegram", id: 17, mode: "active", name: "Hiring"},
+        {provider: "telegram", id: 17, mode: "active", name: "Hiring", query: "https://t.me/example_jobs"},
         {provider: "telegram", id: 18, mode: "paused", name: "Paused channel"},
       ];
       if (command === "resume_options") return resumes ? resumes(args)
         : {items: [{id: 3, title: "Demo CV"}], more: false, selected: null};
       const channel = command.split("_")[0];
-      if (command === channel + "_apply_state") return {rule: structuredClone(rules[channel]), history: []};
+      if (command === channel + "_apply_state") return {rule: structuredClone(rules[channel]), history: [], contacts: channel === "external" ? contacts : undefined};
       actions.push([command, args]);
       if (handle) return handle(command, args);
       if (command === channel + "_apply_save") rules[channel] = structuredClone(args.rule);

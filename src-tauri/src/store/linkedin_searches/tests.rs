@@ -781,3 +781,54 @@ fn a_corrupt_draft_or_cache_does_not_block_other_jobs() {
     let detail = next_detail(&conn, 3).unwrap().unwrap();
     assert_eq!(detail.draft, post(3));
 }
+
+#[test]
+fn unavailable_public_detail_does_not_delay_a_connected_lookup_of_the_same_url() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    db.execute("INSERT INTO linkedin_connection VALUES(1,'test',0)", [])
+        .unwrap();
+    for mode in [
+        LinkedinMode::Public,
+        LinkedinMode::Account,
+        LinkedinMode::Recommendations,
+    ] {
+        let query = if mode == LinkedinMode::Recommendations {
+            ""
+        } else {
+            "Rust"
+        };
+        let source = save_with_mode(&db, None, query, 30, 20, true, 1, Some(mode)).unwrap();
+        let scan = claim(&db, source.id, 2, true).unwrap().unwrap();
+        finish(&mut db, &scan, 3, &[post(123)], true, None).unwrap();
+    }
+    for expected in [LinkedinMode::Public, LinkedinMode::Account] {
+        let detail = next_detail(&db, 4).unwrap().unwrap();
+        assert_eq!(detail.linkedin_mode, expected);
+        assert!(finish_detail(&mut db, &detail, 4).unwrap());
+    }
+    assert!(next_detail(&db, 5).unwrap().is_none());
+}
+
+#[test]
+fn busy_profile_allows_public_details_but_respects_the_shared_deadline() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    db.execute("INSERT INTO linkedin_connection VALUES(1,'test',0)", [])
+        .unwrap();
+    for mode in [LinkedinMode::Account, LinkedinMode::Public] {
+        let source = save_with_mode(&db, None, "Rust", 30, 20, true, 1, Some(mode)).unwrap();
+        let scan = claim(&db, source.id, 2, true).unwrap().unwrap();
+        finish(&mut db, &scan, 3, &[post(123)], true, None).unwrap();
+    }
+    block_until(&db, 10).unwrap();
+    assert!(take_public_detail(&db, 9).unwrap().is_none());
+    assert_eq!(blocked_until(&db).unwrap(), 10);
+    let public = take_public_detail(&db, 10).unwrap().unwrap();
+    assert_eq!(public.linkedin_mode, LinkedinMode::Public);
+    assert_eq!(blocked_until(&db).unwrap(), 0);
+    finish_detail(&mut db, &public, 11).unwrap();
+    assert!(take_public_detail(&db, 11).unwrap().is_none());
+    assert_eq!(
+        take_detail(&db, 11).unwrap().unwrap().linkedin_mode,
+        LinkedinMode::Account
+    );
+}

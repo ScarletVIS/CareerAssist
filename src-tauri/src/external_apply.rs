@@ -5,7 +5,7 @@ mod resume;
 pub(crate) use resume::resume_docx;
 
 use crate::{
-    Db,
+    Db, apply_letter,
     external_form::{self, Applicant, Outcome},
     store::external_apply as store,
     with_db,
@@ -20,6 +20,7 @@ pub(crate) struct Runner(Mutex<()>);
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
     rule: store::Rule,
+    contacts: Option<store::Contacts>,
     history: Vec<store::Entry>,
 }
 
@@ -28,14 +29,19 @@ pub(crate) fn external_apply_state(db: Db<'_>) -> Result<Snapshot, String> {
     with_db(db, |conn| {
         Ok(Snapshot {
             rule: store::load(conn)?,
+            contacts: store::contacts(conn)?,
             history: store::history(conn)?,
         })
     })
 }
 
 #[tauri::command]
-pub(crate) fn external_apply_save(db: Db<'_>, rule: store::Rule) -> Result<(), String> {
-    with_db(db, |conn| store::save(conn, &rule))
+pub(crate) fn external_apply_save(
+    db: Db<'_>,
+    rule: store::Rule,
+    reviewed_contacts: store::Contacts,
+) -> Result<(), String> {
+    with_db(db, |conn| store::save(conn, &rule, &reviewed_contacts))
 }
 
 #[tauri::command]
@@ -47,6 +53,8 @@ pub(crate) fn external_apply_pause(db: Db<'_>) -> Result<(), String> {
 pub(crate) async fn external_apply_tick(
     app: AppHandle,
     runner: State<'_, Runner>,
+    options: Option<apply_letter::Options>,
+    language: String,
 ) -> Result<usize, String> {
     let Ok(_running) = runner.0.try_lock() else {
         return Ok(0);
@@ -59,10 +67,10 @@ pub(crate) async fn external_apply_tick(
         .as_deref()
         .and_then(destination::employer_url)
     {
-        Some(url) => Ok(url.to_string()),
+        Some(url) => Ok((url.to_string(), None)),
         None => destination::lookup(&app, &work.hh_url).await,
     };
-    let url = match target {
+    let (url, description) = match target {
         Ok(url) => url,
         Err(problem) => {
             with_db(app.state(), |conn| match problem {
@@ -99,19 +107,70 @@ pub(crate) async fn external_apply_tick(
             return Ok(0);
         }
     };
+    let mut applicant = Applicant {
+        name: work.contacts.name.clone(),
+        email: work.contacts.email.clone(),
+        resume: work.resume.clone(),
+        letter: String::new(),
+    };
+    let mut used_profile = None;
+    match form.letter_target(&applicant) {
+        Err(reason) => {
+            with_db(app.state(), |conn| store::skip(conn, &work, &reason))?;
+            return Ok(0);
+        }
+        Ok(None) => {}
+        Ok(Some(target)) => {
+            let mut vacancy = work.draft.clone();
+            if let Some(full) = description {
+                vacancy.description = full;
+            }
+            let result = apply_letter::generate(
+                &app,
+                options,
+                work.rule.letter_provider,
+                &language,
+                &vacancy,
+                target,
+                || {
+                    with_db(app.state(), |conn| {
+                        store::prepare_letter(conn, &work, form.posting_url())
+                    })
+                },
+            )
+            .await;
+            match result {
+                Ok((letter, profile)) => {
+                    applicant.letter = letter;
+                    used_profile = Some(profile);
+                }
+                Err(apply_letter::Failure::WaitForSettings) => {
+                    with_db(app.state(), |conn| store::wait_for_settings(conn, &work))?;
+                    return Ok(0);
+                }
+                Err(apply_letter::Failure::Skip(reason)) => {
+                    with_db(app.state(), |conn| store::skip(conn, &work, reason))?;
+                    return Ok(0);
+                }
+            }
+        }
+    }
     if !with_db(app.state(), |conn| {
+        if let Some(profile) = used_profile
+            && profile != crate::store::workspace::get_profile(conn)?
+        {
+            store::skip(
+                conn,
+                &work,
+                "Профиль изменился во время генерации. / Profile changed during generation.",
+            )?;
+            return Ok(false);
+        }
         store::reserve(conn, &work, form.posting_url())
     })? {
         return Ok(0);
     }
-    let outcome = form
-        .submit(&Applicant {
-            name: work.rule.name.clone(),
-            email: work.rule.email.clone(),
-            resume: work.resume.clone(),
-            letter: work.rule.letter.clone(),
-        })
-        .await;
+    let outcome = form.submit(&applicant).await;
     with_db(app.state(), |conn| store::finish(conn, &work, &outcome))?;
     Ok(usize::from(matches!(outcome, Outcome::Sent)))
 }
@@ -131,5 +190,5 @@ pub(crate) async fn external_apply_open_hh(
     } else {
         format!("https://hh.ru/vacancy/{id}")
     };
-    crate::browser_link::open(&url).await
+    crate::browser_link::open_hh(&url).await
 }

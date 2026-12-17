@@ -114,9 +114,21 @@ impl Updates {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Available {
     version: String,
     notes: String,
+    notes_ru: String,
+}
+
+impl Available {
+    fn from_manifest(version: &str, notes: Option<&str>, manifest: &serde_json::Value) -> Self {
+        Self {
+            version: version.to_owned(),
+            notes: notes.unwrap_or_default().to_owned(),
+            notes_ru: manifest["notesRu"].as_str().unwrap_or_default().to_owned(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -172,10 +184,11 @@ pub(crate) async fn check_update(
             }
             // The plugin has separate timeouts for the manifest and package.
             update.timeout = Some(Duration::from_secs(300));
-            result.update = Some(Available {
-                version: update.version.clone(),
-                notes: update.body.clone().unwrap_or_default(),
-            });
+            result.update = Some(Available::from_manifest(
+                &update.version,
+                update.body.as_deref(),
+                &update.raw_json,
+            ));
             *pending = Some(update);
         }
     }

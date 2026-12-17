@@ -9,17 +9,17 @@ test("Telegram and employer websites enable and pause independently, retaining u
     assert.equal(flow.find(n => n.textContent?.includes(text)), undefined);
   }
   await flow.next();
-  const message = flow.find(n => n.tag === "textarea");
-  assert.equal(message.maxLength, 800);
-  message.value = " My application ";
+  assert.equal(flow.find(n => n.tag === "textarea"), undefined);
+  assert.ok(flow.find(n => n.textContent?.includes("Before each résumé is sent on Telegram")));
   flow.find(n => n.type === "number").value = "7";
   await flow.next();
   assert.deepEqual(actions, []);
-  assert.ok(flow.find(n => n.textContent === "My application"));
-  assert.equal(flow.find(n => n.textContent?.includes("demo@example.org")), undefined);
+  assert.ok(flow.find(n => n.tag === "dd" && n.textContent.includes("OpenAI")));
+  assert.equal(flow.find(n => n.textContent?.includes("contact@example.org")), undefined);
   await flow.button("Enable automatic submissions").onclick();
   assert.deepEqual(actions, [["telegram_apply_save", {rule: {
-    enabled: true, channelId: 17, resumeId: 3, dailyLimit: 7, message: "My application",
+    enabled: true, channelId: 17, resumeId: 3, dailyLimit: 7, letterProvider: "codex",
+    filters: {minMatch: 0, keySkills: [], exclude: []},
   }}]]);
   assert.equal(pause("external"), undefined);
   const websites = open("external");
@@ -30,16 +30,16 @@ test("Telegram and employer websites enable and pause independently, retaining u
   assert.ok(pause("external"));
 
   await open("telegram").next();
-  flow.find(n => n.tag === "textarea").value = "Unsaved draft";
+  flow.find(n => n.type === "number").value = "8";
   await refresh("telegram");
-  assert.equal(flow.find(n => n.tag === "textarea").value, "Unsaved draft");
+  assert.equal(flow.find(n => n.type === "number").value, "8");
   flow.button("Back").onclick();
   await pause("telegram").onclick();
   assert.deepEqual(actions.at(-1), ["telegram_apply_pause", undefined]);
   assert.equal(pause("telegram"), undefined);
   assert.ok(pause("external"));
   await flow.next();
-  assert.equal(flow.find(n => n.tag === "textarea").value, "Unsaved draft");
+  assert.equal(flow.find(n => n.type === "number").value, "8");
 });
 
 test("setup export and account check are explicit, and authorization errors preserve settings", async t => {
@@ -55,13 +55,43 @@ test("setup export and account check are explicit, and authorization errors pres
   await flow.button("Check connection").onclick();
   assert.ok(flow.find(n => n.textContent === "Connected Telegram account #123"));
   await flow.next();
-  const message = flow.find(n => n.tag === "textarea");
-  message.value = "Keep my letter";
+  flow.find(n => n.type === "number").value = "12";
   await flow.next();
   assert.deepEqual(actions.map(([command]) => command), ["telegram_apply_export_login", "telegram_apply_account"]);
   await flow.button("Enable automatic submissions").onclick();
   assert.ok(flow.find(n => n.attributes.role === "alert" && n.textContent === "Sign in to Telegram."));
   assert.ok(flow.button("Enable automatic submissions"));
   flow.button("Back").onclick();
-  assert.equal(flow.find(n => n.tag === "textarea").value, "Keep my letter");
+  assert.equal(flow.find(n => n.type === "number").value, "12");
+});
+
+test("connecting a directory channel unlocks review but never enables submissions by itself", async t => {
+  const {open, actions} = await setupAutoApply(t, {
+    sources: [],
+    handle(command, args) {
+      if (command === "add_telegram_sources") return [{
+        ...args.channels[0], provider: "telegram", id: 105, mode: "active",
+        query: "https://t.me/" + args.channels[0].channel, interval: args.interval, filter: args.filter,
+      }];
+    },
+  });
+  const flow = open("telegram");
+  assert.ok(flow.button("Next").disabled);
+  const channel = flow.find(n => n.type === "radio");
+  channel.checked = true;
+  channel.onchange();
+  assert.ok(flow.button("Next").disabled);
+  flow.button("SQL").onclick();
+  await flow.button("Connect channel").onclick();
+  assert.equal(flow.button("Next").disabled, false);
+  await flow.next();
+  await flow.next();
+  assert.ok(flow.find(n => n.tag === "dd" && n.textContent.includes("@" + channel.value)));
+  assert.ok(flow.find(n => n.tag === "dd" && n.textContent === "SQL"));
+  assert.deepEqual(actions.map(([command]) => command), ["add_telegram_sources"]);
+  await flow.button("Enable automatic submissions").onclick();
+  assert.equal(actions[1][0], "telegram_apply_save");
+  assert.equal(actions[1][1].rule.channelId, 105);
+  assert.equal(actions[1][1].rule.letterProvider, "codex");
+  assert.deepEqual(actions[1][1].rule.filters.keySkills, ["SQL"]);
 });

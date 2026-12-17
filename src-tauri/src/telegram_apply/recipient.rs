@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 const NO_CONTACT: &str = "В посте нет однозначного Telegram-контакта для отправки резюме. / The post has no unambiguous Telegram résumé recipient.";
 const CLOSED: &str =
     "В посте указано, что приём откликов закрыт. / The post says applications are closed.";
+const NO_RESUME: &str =
+    "В посте указано, что резюме не требуется. / The post says a résumé is not needed.";
 
 // Require a direct invitation. References to an author, news channel or an
 // address for unrelated questions cannot by themselves select a recipient.
@@ -101,6 +103,67 @@ pub(crate) fn annotate_links(body: &Selection<'_>) {
     }
 }
 
+fn declines_resume(lower: &str) -> bool {
+    // Normalize punctuation and line breaks without matching "no" at the end
+    // of another word, or treating a generic invitation as a request for a CV.
+    let words = lower
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
+        .filter(|word| !word.is_empty())
+        .map(|word| match word {
+            "резюме" | "resume" | "résumé" | "resumé" | "cvs" | "resumes" | "résumés" => {
+                "cv"
+            }
+            "don't" | "don’t" => "do not",
+            _ => word,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = format!(" {words} ");
+    [
+        " без cv ",
+        " без вложений ",
+        " cv не присылайте ",
+        " cv не отправляйте ",
+        " cv не прикладывайте ",
+        " no attachments ",
+        " do not submit a cv ",
+        " do not submit your cv ",
+        " do not submit cv ",
+        " без отправки cv ",
+        " cv не нужно ",
+        " cv не надо ",
+        " cv не требуется ",
+        " cv не присылать ",
+        " cv не отправлять ",
+        " cv не прикладывать ",
+        " cv присылать не нужно ",
+        " cv отправлять не нужно ",
+        " не присылайте cv ",
+        " не отправляйте cv ",
+        " не прикладывайте cv ",
+        " не присылать cv ",
+        " не отправлять cv ",
+        " не нужно присылать cv ",
+        " не нужно отправлять cv ",
+        " не нужно прикладывать cv ",
+        " no cv ",
+        " without cv ",
+        " without a cv ",
+        " cv not required ",
+        " cv is not required ",
+        " cv not needed ",
+        " cv is not needed ",
+        " do not send cv ",
+        " do not send a cv ",
+        " do not send your cv ",
+        " do not attach cv ",
+        " do not attach a cv ",
+        " do not attach your cv ",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 pub(super) fn extract(description: &str, source: &str) -> Result<String, &'static str> {
     let lower = description.to_lowercase();
     if [
@@ -108,10 +171,6 @@ pub(super) fn extract(description: &str, source: &str) -> Result<String, &'stati
         "вакансия в архиве",
         "отклики не принима",
         "резюме не принима",
-        "не присылайте резюме",
-        "резюме не присылать",
-        "не отправляйте резюме",
-        "do not send your cv",
         "приём откликов закрыт",
         "прием откликов закрыт",
         "applications closed",
@@ -122,6 +181,9 @@ pub(super) fn extract(description: &str, source: &str) -> Result<String, &'stati
     .any(|s| lower.contains(s))
     {
         return Err(CLOSED);
+    }
+    if declines_resume(&lower) {
+        return Err(NO_RESUME);
     }
     let channel = source
         .strip_prefix("https://t.me/")
@@ -184,6 +246,7 @@ mod tests {
             "Резюме: me@sample.org",
             "Apply: https://t.me/handle_jobs/53",
             "Apply: @work_posts",
+            "Откликнуться ⟨https://example.org/jobs/1⟩\n@other_jobs",
             "Apply: @jane_jobs or @someone_else",
             "Apply: @a__one\nApply: @b__two",
             "Вакансия закрыта\nДля отклика: @Jane_jobs",
@@ -192,6 +255,38 @@ mod tests {
             assert!(extract(message, SOURCE).is_err(), "{message}");
         }
     }
+    #[test]
+    fn explicit_no_resume_overrides_an_otherwise_valid_invitation() {
+        for message in [
+            "Резюме не нужно, достаточно ссылки на профиль.",
+            "Резюме — не требуется.",
+            "Резюме не присылайте",
+            "CV не отправляйте",
+            "Резюме не прикладывайте",
+            "Please don’t submit your CV",
+            "Без вложений",
+            "Без резюме!",
+            "Не отправлять CV.",
+            "Резюме присылать не нужно",
+            "Не прикладывайте резюме",
+            "NO CV\nrequired.",
+            "No resume, please",
+            "CV is not needed.",
+            "Don't send your résumé.",
+            "Please do not attach a resume",
+        ] {
+            assert_eq!(
+                extract(&format!("{message}\nApply: @jane_jobs"), SOURCE),
+                Err(NO_RESUME),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            extract("Piano CV editor\nApply: @jane_jobs", SOURCE),
+            Ok("jane_jobs".into())
+        );
+    }
+
     #[test]
     fn extracts_linked_action_and_rejects_mismatched_visible_username() {
         let doc = dom_query::Document::fragment(

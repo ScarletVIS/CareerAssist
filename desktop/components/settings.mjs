@@ -1,4 +1,5 @@
 import {bindProvider, createProviderFields, providerError, providerNames} from "./ai-draft.mjs";
+import {tokenUsageCard} from "./ai-token-usage.mjs";
 import {renderGmailSettings} from "./gmail.mjs";
 import {button, element, field} from "./application-fields.mjs";
 import {renderBrowserSetup} from "./browser-settings.mjs";
@@ -374,7 +375,7 @@ function performanceSettings({lang, invoke, isCurrent}) {
   return card;
 }
 
-function settingsTabs(content, lang, initial, createPerformance) {
+function settingsTabs(content, lang, initial, createPerformance, refreshUsage) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const bar = element("div", null, "section-navigation settings-tabs");
   bar.setAttribute("role", "tablist");
@@ -415,6 +416,7 @@ function settingsTabs(content, lang, initial, createPerformance) {
     });
     const {id, panel} = tabs[index];
     if (id === "performance" && !panel.children.length) panel.append(createPerformance());
+    if (id === "ai") void refreshUsage();
   }
   select(tabs.findIndex(({id}) => id === initial));
   return Object.fromEntries(tabs.map(({id, panel}) => [id, panel]));
@@ -492,8 +494,9 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   content.className = "settings-page";
   const initial = focusGmail || focusHh || focusLinkedIn || focusJobAssist ? "connections"
     : focusAi || focusTranscription ? "ai" : "general";
+  const usage = tokenUsageCard({lang, invoke, isCurrent});
   const {general, connections, ai} = settingsTabs(content, lang, initial,
-    () => performanceSettings({lang, invoke, isCurrent}));
+    () => performanceSettings({lang, invoke, isCurrent}), usage.refresh);
 
   const themeOptions = Object.entries(themes).map(([id, name]) => [id, t(name)]);
   const languages = [["ru", "Русский", "ru"], ["en", "English", "en"]];
@@ -556,6 +559,7 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
       if (isCurrent()) status.textContent = providerError(cause, lang);
     } finally {
       provider.setBusy(false);
+      if (isCurrent() && !ai.hidden) void usage.refresh();
     }
   };
   const help = document.createElement("p");
@@ -588,7 +592,8 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   sites.append(setup, hh, linkedIn);
   connections.append(jobAssist, gmail, platforms);
   ai.append(section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
-    transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}));
+    transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}),
+    usage.card);
   renderBrowserSetup({content: setup, lang, invoke, isCurrent});
   void renderHhSettings({content: hh, lang, invoke, isCurrent, registerHhRefresh, onHhChange, openTracker});
   void renderLinkedInSettings({content: linkedIn, lang, invoke, isCurrent, openLinkedInSearch, openLinkedInIntake});

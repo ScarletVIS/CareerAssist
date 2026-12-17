@@ -2,7 +2,13 @@
 //! text, search terms, account identifiers or raw browser exceptions.
 use crate::{browser_engine::Provider, linkedin_searches::now};
 use serde::Serialize;
-use std::{collections::VecDeque, fs, io::Write, path::Path, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+    sync::Mutex,
+};
 use tauri::{AppHandle, Manager, ipc::Channel};
 
 pub(crate) fn has_captcha(doc: &dom_query::Document) -> bool {
@@ -67,20 +73,24 @@ pub(crate) fn listen_site_alerts(state: tauri::State<'_, Mutex<Alerts>>, channel
 fn append(dir: &Path, alert: Alert) -> std::io::Result<()> {
     let path = dir.join("site-alerts.jsonl");
     let mut options = fs::OpenOptions::new();
-    options.create(true).read(true).append(true);
+    // Windows append-only handles cannot truncate a full log. Open without
+    // truncating and choose the write position under the exclusive lock.
+    options.create(true).write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut line = serde_json::to_vec(&alert)?;
+    line.push(b'\n');
     let mut file = options.open(path)?;
     file.try_lock()?;
     if file.metadata()?.len() >= 256 * 1024 {
         file.set_len(0)?;
     }
-    let mut line = serde_json::to_vec(&alert)?;
-    line.push(b'\n');
-    file.write_all(&line)
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(&line)?;
+    file.unlock()
 }
 
 pub(crate) fn captcha(app: &AppHandle, provider: Provider, action: Action) {
@@ -142,10 +152,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 2);
         fs::write(&path, vec![0; 256 * 1024]).unwrap();
         append(dir.path(), alert).unwrap();
-        let logged: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let logged: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(
             logged,
             serde_json::json!({"provider":"hh","action":"sync","event":"captcha","timestamp":123})
         );
+        append(
+            dir.path(),
+            Alert {
+                timestamp: 124,
+                ..alert
+            },
+        )
+        .unwrap();
+        let entries: Vec<serde_json::Value> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], logged);
+        assert_eq!(entries[1]["timestamp"], 124);
     }
 }

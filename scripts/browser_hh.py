@@ -1,6 +1,7 @@
 """Read a signed-in applicant's visible negotiations. Never submit forms or inspect credentials."""
 from hashlib import sha256
 from itertools import zip_longest
+from random import randint
 import re
 from time import monotonic
 from urllib.parse import parse_qs, urlparse
@@ -11,12 +12,14 @@ LIST_PATH = "/applicant/negotiations"
 MAX_PAGES = 3
 MAX_CHATS = 8
 MAX_MESSAGES = 40
+SIGN_IN_SECONDS = 300
 CARD = '[data-qa="negotiations-item"]:visible'
 EMPTY = '[data-qa="negotiations-empty"]:visible, [data-qa="negotiations-list-empty"]:visible'
 LOGIN = ('input[type="password"]:visible, input[type="tel"]:visible, '
          '[data-qa="account-login-form"]:visible, [data-qa="login-input-username"]:visible')
-CHALLENGE = ('[data-qa*="captcha"]:visible, input[name*="captcha"]:visible, '
-             'iframe[src*="captcha"]:visible, [data-qa="access-denied"]:visible')
+CAPTCHA = ('[data-qa*="captcha" i]:visible, input[name*="captcha" i]:visible, '
+           'iframe[src*="captcha" i]:visible, form[action*="captcha" i]:visible')
+CHALLENGE = '[data-qa="access-denied"]:visible'
 CHAT = ('[data-qa="negotiations-item-chat"], [data-qa="negotiations-item-chat-link"], '
         '[data-qa="negotiations-item-chat-button"], [data-qa="negotiations-item-open-chat"]')
 MESSAGE = ('[data-qa="chatik-message"], [data-qa="chat-message"], '
@@ -54,6 +57,8 @@ def goto(page, url):
     if not list_page(url):
         raise Stop("layout")
     response = page.goto(url, wait_until="domcontentloaded")
+    if response and response.status >= 400 and official(page.url):
+        check_verification(page)
     if response and response.status in (403, 429):
         raise Stop("challenge")
     if response and response.status == 401:
@@ -62,17 +67,25 @@ def goto(page, url):
         raise Stop("network")
 
 
+def check_verification(frame):
+    if ("captcha" in urlparse(frame.url).path.lower() or frame.locator(CAPTCHA).count()
+            or frame.get_by_text(re.compile(
+                r"^Подтвердите, что вы не робот[.!]?$", re.I
+            )).first.is_visible()):
+        raise Stop("captcha")
+    if (frame.locator(CHALLENGE).count() or frame.get_by_text(re.compile(
+            r"^(?:Доступ ограничен|Access denied)$", re.I
+    )).first.is_visible()):
+        raise Stop("challenge")
+
+
 def check_page(page):
     if page.is_closed():
         raise Stop("cancelled")
     if not official(page.url):
         raise Stop("login")
     path = urlparse(page.url).path
-    if ("captcha" in path or page.locator(CHALLENGE).count()
-            or page.get_by_text(re.compile(
-                r"^(?:Доступ ограничен|Подтвердите, что вы не робот|Access denied)$", re.I
-            )).first.is_visible()):
-        raise Stop("challenge")
+    check_verification(page)
     if path.startswith(("/account/login", "/auth/", "/account/signup")) or page.locator(LOGIN).count():
         return "login"
     return "ready"
@@ -88,9 +101,11 @@ def list_content(page):
     return None
 
 
-def manual_login(page):
+def manual_login(page, on_captcha=None):
     # A challenge can be part of sign-in. Leave the window to the user.
     # Do not reload a denied page, interact with a challenge or inspect inputs.
+    from playwright.sync_api import Error
+
     blocked = False
 
     def document(response):
@@ -101,20 +116,31 @@ def manual_login(page):
     page.on("response", document)
     try:
         page.goto(SIGN_IN, wait_until="commit", timeout=30000)
-        deadline = monotonic() + 300
+        deadline = monotonic() + SIGN_IN_SECONDS
         while monotonic() < deadline:
             if page.is_closed():
                 raise Stop("cancelled")
-            if not blocked and list_page(page.url):
-                try:
+            try:
+                if not blocked and list_page(page.url):
                     if check_page(page) == "ready":
                         content = list_content(page)
                         if content is not None:
                             return content
-                except Stop as stop:
-                    if stop.result != "challenge":
-                        raise
+                elif official(page.url):
+                    check_verification(page)
+            except Stop as stop:
+                if stop.result not in ("challenge", "captcha"):
+                    raise
+                if stop.result == "captcha" and on_captcha:
+                    on_captcha()
+                    on_captcha = None
+            except Error as error:
+                # A manual redirect can replace the document during the check.
+                if not re.search(r"execution context (?:was )?destroyed", str(error), re.I):
+                    raise
             page.wait_for_timeout(350)
+        if official(page.url):
+            check_verification(page)
         if blocked:
             raise Stop("challenge")
         raise Stop("layout" if list_page(page.url) else "cancelled")
@@ -262,11 +288,27 @@ def read_messages(frame):
     return messages, partial
 
 
+def allow_next_action(page, deadline):
+    # Limit site traffic, not local DOM reads. Recheck after waiting since
+    # a verification prompt can appear without a new document.
+    delay_ms = randint(1000, 3000)
+    if monotonic() + delay_ms / 1000 >= deadline:
+        return False
+    page.wait_for_timeout(delay_ms)
+    if check_page(page) == "login":
+        raise Stop("login")
+    if not list_page(page.url):
+        raise Stop("layout")
+    return monotonic() < deadline
+
+
 def read_chat(page, expected, deadline):
     # A new, dedicated page for each chat prevents stale messages from a
     # previously open thread being attributed to this posting.
     if not wait_list(page):
         return [], True
+    if not allow_next_action(page, deadline):
+        return None
     rows = [r for r in page.locator(CARD).all() if vacancy_id(r)[0] == expected["vacancyId"]
             and topic_id(r, expected["vacancyId"]) == expected["externalId"]]
     if len(rows) != 1:
@@ -283,9 +325,16 @@ def read_chat(page, expected, deadline):
             (control?.hasAttribute('type') && ['submit', 'reset'].includes(control.type));
     }"""):
         return [], True
+    for frame in page.frames:
+        if official(frame.url) and urlparse(frame.url).netloc == "chatik.hh.ru":
+            check_verification(frame)
+    if check_page(page) == "login":
+        raise Stop("login")
     if any(f.locator(VISIBLE_MESSAGE).count() for f in page.frames if official(f.url)):
         # An existing conversation is already open; its identity is uncertain.
         return [], True
+    if monotonic() >= deadline:
+        return None
     button.click()
     until = min(monotonic() + 5, deadline)
     while monotonic() < until:
@@ -296,8 +345,8 @@ def read_chat(page, expected, deadline):
                 continue
             if not official(frame.url):
                 continue
-            if frame.locator(CHALLENGE).count():
-                raise Stop("challenge")
+            if frame != page.main_frame:
+                check_verification(frame)
             if frame.locator(VISIBLE_MESSAGE).count():
                 messages, partial = read_messages(frame)
                 if messages:
@@ -335,13 +384,14 @@ def chat_order(chats, state):
                 yield chat
 
 
-def read(context, interactive, read_messages_enabled, state=None):
+def read(context, interactive, read_messages_enabled, state=None, on_captcha=None):
     if state is None:
         state = {}
     page = context.pages[0] if context.pages else context.new_page()
     if interactive:
-        populated = manual_login(page)
+        populated = manual_login(page, on_captcha)
     else:
+        page.wait_for_timeout(randint(1000, 3000))
         goto(page, LIST)
         populated = wait_list(page)
     if not populated:
@@ -385,7 +435,7 @@ def read(context, interactive, read_messages_enabled, state=None):
         if index == 0 and isinstance(resume, int) and 0 < resume < 100000 and page_number(url):
             # Resume only the page number seen previously, never a saved URL.
             url = f"{LIST}?page={resume}"
-        if index + 1 == MAX_PAGES or monotonic() >= deadline:
+        if index + 1 == MAX_PAGES or not allow_next_action(page, deadline):
             state["page"] = page_number(url)
             partial = True
             break
@@ -400,16 +450,23 @@ def read(context, interactive, read_messages_enabled, state=None):
         raise Stop("layout")
     chats = [c for c in chats if c[1] in items]
     partial |= len(chats) > MAX_CHATS
-    order = chat_order(chats, state)
+    # Commit the next cursor only when there was time to attempt this chat.
+    next_state = state.copy()
+    order = chat_order(chats, next_state)
     for _ in range(min(MAX_CHATS, len(chats))):
-        if monotonic() >= deadline:
+        if not allow_next_action(page, deadline):
             partial = True
             break
         _, key, url = next(order)
         chat_page = context.new_page()
         try:
             goto(chat_page, url)
-            messages, incomplete = read_chat(chat_page, items[key], deadline)
+            result = read_chat(chat_page, items[key], deadline)
+            if result is None:
+                partial = True
+                break
+            state.update(next_state)
+            messages, incomplete = result
             items[key]["messages"] = messages
             partial |= incomplete
         finally:

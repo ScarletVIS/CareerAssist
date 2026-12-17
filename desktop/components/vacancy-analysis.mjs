@@ -72,8 +72,11 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
   const saved = node("p", savedAnalysis);
   saved.hidden = !savedAnalysis;
 
-  const description = [...new Set([item.customDescription, ...sources.map(source => source.description)]
+  const telegram = sources.find(source => !source.site && /^https:\/\/t\.me\/[a-z0-9_]+\/\d+$/i.test(source.url));
+  const describe = details => [...new Set([item.customDescription,
+    ...sources.map(source => source === telegram && details ? details : source.description)]
     .map(value => value?.trim()).filter(Boolean))].join("\n\n");
+  const description = describe();
   const posting = {title:item.title, company:item.company ?? "", description, skills:item.skills};
   const options = configuredProviderOptions(aiPreferences);
   const hint = node("small", !description
@@ -123,7 +126,10 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
     let ready = false;
     status.textContent = tr("Анализируем вакансию…", "Analyzing the vacancy…");
     try {
-      const response = await invoke("ai_analyze_vacancy", {...options, language:lang, posting});
+      const details = telegram ? await invoke("telegram_vacancy_details", {id:item.id}) : null;
+      if (!isCurrent()) return;
+      const response = await invoke("ai_analyze_vacancy", {...options, language:lang,
+        posting: details ? {...posting, description:describe(details)} : posting});
       if (!isCurrent()) return;
       if (!response.analysis?.trim()) {
         throw new Error(tr("Модель вернула пустой анализ.", "The model returned an empty analysis."));
@@ -132,6 +138,8 @@ export function createVacancyAnalysis({item, sources, analysis, lang, invoke, is
       readDraft.disabled = false;
       selections.replaceChildren(node("legend", tr("Какие поля обновить", "Fields to update")));
       const fields = proposalFields(item, response, lang);
+      if (details) fields.unshift({key:"telegramDescription", label:tr("Добавить подробности к описанию", "Append job details"),
+        value:details, next:details.slice(telegram.description.length).trim()});
       if (fields.some(({key}) => ["location", "workFormat", "remoteScope"].includes(key))) {
         selections.append(node("small", tr("Подтвердите условия работы, чтобы обновить оценку по локации и результат фильтра.",
           "Confirm the work terms to update location eligibility and filtering.")));

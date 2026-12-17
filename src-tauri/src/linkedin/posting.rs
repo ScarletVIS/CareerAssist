@@ -131,6 +131,9 @@ pub(super) fn read_posting(url: &Url, bytes: &[u8]) -> Result<Option<Listing>, L
         return Ok(None);
     };
     let doc = Document::from(html);
+    if site_alerts::has_captcha(&doc) {
+        return Err(LoadError::Captcha(None));
+    }
     if access_wall(&doc) {
         return Err(LoadError::Access);
     }

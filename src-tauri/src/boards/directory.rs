@@ -224,6 +224,7 @@ mod tests {
         let source = sources::save(
             &mut db,
             &sources::Settings {
+                linkedin_mode: None,
                 id: None,
                 provider: sources::Provider::Greenhouse,
                 name: String::new(),

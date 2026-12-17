@@ -161,7 +161,7 @@ pub(super) fn hh_id(value: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
-fn detail_url(bytes: &[u8], id: &str) -> Result<String, Problem> {
+fn detail_url(bytes: &[u8], id: &str) -> Result<(String, Option<String>), Problem> {
     let detail: Detail = serde_json::from_slice(bytes).map_err(|_| {
         Problem::Retry(
             "Не удалось прочитать карточку hh.ru. / Could not read the hh.ru posting.".into(),
@@ -172,14 +172,23 @@ fn detail_url(bytes: &[u8], id: &str) -> Result<String, Problem> {
             "Вакансия недоступна для отклика. / This vacancy is unavailable.".into(),
         ));
     }
-    select_link(
+    let url = select_link(
         detail.response_url.as_deref(),
         detail.description.as_deref().unwrap_or_default(),
         &detail.name,
-    )
+    )?;
+    let description = detail
+        .description
+        .as_deref()
+        .map(crate::boards::plain)
+        .filter(|text| !text.trim().is_empty());
+    Ok((url, description))
 }
 
-pub(super) async fn lookup(app: &AppHandle, hh_url: &str) -> Result<String, Problem> {
+pub(super) async fn lookup(
+    app: &AppHandle,
+    hh_url: &str,
+) -> Result<(String, Option<String>), Problem> {
     let id = hh_id(hh_url).ok_or_else(|| {
         Problem::Skip("Некорректная ссылка hh.ru. / Invalid hh.ru posting.".into())
     })?;
@@ -247,6 +256,15 @@ mod tests {
         assert!(from_posting(None,r#"<a href="https://spb.hh.ru./vacancy/1">Apply</a><a href="https://sample.org/">About</a>"#,"Role").is_none());
         assert!(hh_id("https://hh.ru/vacancy/1?next=x").is_none());
     }
+    #[test]
+    fn keeps_requirements_from_the_verified_posting() {
+        let data = br#"{"id":"1","archived":false,"response_url":"https://jobs.example/apply","description":"<p>Experience with Rust</p>"}"#;
+        let Ok((_, Some(full))) = detail_url(data, "1") else {
+            panic!()
+        };
+        assert_eq!(full, "Experience with Rust");
+    }
+
     #[test]
     fn rejects_archived_wrong_or_hh_only_detail() {
         for data in [

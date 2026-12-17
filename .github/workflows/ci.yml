@@ -32,8 +32,10 @@ jobs:
           import json, os, sys, tomllib
           from pathlib import Path
           sys.path.insert(0, ".github/scripts")
-          from release_manifest import stable_version
-          version = stable_version(os.environ["GITHUB_REF_NAME"])
+          from release_manifest import release_notes, stable_version
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = stable_version(tag)
+          release_notes(Path(".github/release-notes"), tag)
           desktop = tomllib.loads(Path("src-tauri/Cargo.toml").read_text())["package"]["version"]
           config = json.loads(Path("src-tauri/tauri.conf.json").read_text())
           if version != desktop or version != config["version"]:
@@ -293,18 +295,8 @@ jobs:
           for asset in packages/*.deb packages/*-setup.exe packages/*.app.tar.gz packages/*.dmg; do
             cargo tauri signer sign --app-version "${GITHUB_REF_NAME#v}" "$asset"
           done
-      - name: Prepare release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          notes=".github/release-notes/$GITHUB_REF_NAME.md"
-          if [[ -s "$notes" ]]; then
-            cp "$notes" "$RUNNER_TEMP/notes.md"
-          else
-            gh api -X POST 'repos/{owner}/{repo}/releases/generate-notes' -f tag_name="$GITHUB_REF_NAME" --jq '.body' > "$RUNNER_TEMP/notes.md"
-          fi
       - name: Verify release assets and build the updater manifest
-        run: python3 .github/scripts/release_manifest.py packages "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/notes.md" > packages/latest.json
+        run: python3 .github/scripts/release_manifest.py packages "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" .github/release-notes > packages/latest.json
       - name: Publish the complete release
         env:
           GH_TOKEN: ${{ github.token }}

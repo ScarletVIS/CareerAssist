@@ -205,8 +205,37 @@ fn distinguishes_empty_results_from_interrupted_or_unrecognized_pages() {
     assert_eq!(listings(&query, b"<html></html>", 1).unwrap_err(), FORMAT);
     assert_eq!(
         listings(&query, b"<form action='/captcha'></form>", 1).unwrap_err(),
-        ACCESS
+        CAPTCHA
     );
+}
+
+#[test]
+fn captcha_takes_priority_over_a_rate_limit_message_only_for_an_explicit_form() {
+    let cooldown = "hh.ru HTTP 429";
+    assert_eq!(
+        blocked_message(b"<form action='/captcha'></form>", cooldown.into()),
+        CAPTCHA
+    );
+    assert_eq!(
+        blocked_message(b"Too many requests", cooldown.into()),
+        cooldown
+    );
+    assert_eq!(blocked_message(b"", cooldown.into()), cooldown);
+}
+
+#[test]
+fn captcha_precedes_embedded_search_or_posting_data_but_plain_text_is_harmless() {
+    let mut row = vacancy(23);
+    row["description"] = json!("Build CAPTCHA widgets");
+    for (input, mut page) in [
+        ("Rust", search(&[row.clone()])),
+        ("https://hh.ru/vacancy/23", detail(row)),
+    ] {
+        let query = endpoint(input, 1).unwrap();
+        assert_eq!(listings(&query, &page, 1).unwrap().len(), 1);
+        page.extend_from_slice(b"<input name='captchaText'>");
+        assert_eq!(listings(&query, &page, 1).unwrap_err(), CAPTCHA);
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {openLinkedInJobs, renderLinkedInSettings} from "../../desktop/components/linkedin-account.mjs";
+import {loadLinkedInJobs, openLinkedInJobs, renderLinkedInSettings} from "../../desktop/components/linkedin-account.mjs";
 import {renderBrowserSetup} from "../../desktop/components/browser-settings.mjs";
 
 function screen(t) {
@@ -45,6 +45,9 @@ test("only confirmed setup installs Chromium and a failed installation can be re
   const install = ui.button("Установить браузер");
   install.onclick();
   assert.equal(document.activeElement, ui.button("Отмена"));
+  const description = ui.find(node => node.id === "browser-install-description").textContent;
+  assert.match(description, /скачает.*uv.*Python/);
+  assert.match(description, /Системный Python останется без изменений/);
   ui.button("Отмена").onclick();
   assert.deepEqual(calls, []);
   install.onclick();
@@ -56,6 +59,23 @@ test("only confirmed setup installs Chromium and a failed installation can be re
   assert.equal(ui.status(), "Браузер установлен.");
   assert.equal(ui.error(), "");
   assert.deepEqual(calls, ["browser_install", "browser_install"]);
+});
+
+test("English setup explains optional downloads and keeps manual commands available", async t => {
+  const ui = screen(t);
+  ui.setup({invoke: async () => {}});
+  assert.match(ui.find(node => node.tag === "code").textContent, /pip install playwright==.*\npython -m playwright install chromium/);
+  const install = ui.button("Install browser");
+  install.onclick();
+  const description = ui.find(node => node.id === "browser-install-description").textContent;
+  assert.match(description, /download.*uv.*Python/);
+  assert.match(description, /system Python.*unchanged/);
+  const pending = ui.button("Install").onclick();
+  assert.equal(install.disabled, true);
+  assert.match(ui.status(), /Python.*Playwright.*Chromium/);
+  await pending;
+  assert.equal(ui.status(), "Browser installed.");
+  assert.equal(install.disabled, false);
 });
 
 test("one LinkedIn profile, explicit actions, independent public search and confirmed removal", async t => {
@@ -148,6 +168,31 @@ test("a rejected session reloads account state and offers a new login, never an 
   assert.equal(ui.button("Disconnect LinkedIn").hidden, false);
   assert.deepEqual(calls, ["linkedin_browser_state", "linkedin_browser_open", "linkedin_browser_state",
     "linkedin_browser_connect", "linkedin_browser_state"]);
+});
+
+test("Settings observes an ongoing import and refreshes the connection even after partial results", async t => {
+  const ui = screen(t);
+  const calls = [], errors = [];
+  let finish;
+  const invoke = async command => {
+    calls.push(command);
+    if (command === "linkedin_browser_state") return {...online, needsLogin: true};
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const args = {input: "", limit: 2, recommendations: true};
+  const pending = loadLinkedInJobs(invoke, "en", args);
+  const ready = ui.render({invoke});
+  assert.match(ui.status(), /Loading LinkedIn jobs/);
+  await openLinkedInJobs({invoke, lang: "en", onError: message => errors.push(message)});
+  assert.match(errors[0], /Finish the current LinkedIn/);
+  await assert.rejects(loadLinkedInJobs(invoke, "en", args), /Finish the current LinkedIn/);
+  const data = {rows: [{title: "Engineer"}], message: "Sign in again"};
+  finish(data);
+  assert.deepEqual(await pending, data);
+  await ready;
+  assert.equal(ui.status(), "");
+  assert.equal(ui.button("Sign in to LinkedIn again").hidden, false);
+  assert.deepEqual(calls, ["linkedin_browser_vacancies", "linkedin_browser_state"]);
 });
 
 test("lost initial state can be retried, and navigating away ignores late replies", async t => {

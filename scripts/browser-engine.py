@@ -23,11 +23,12 @@ def encode(result):
 
     # Leave room for the envelope and separators. Bound output even when a
     # provider returns many large messages with JSON escape sequences.
-    remaining = MAX_RESPONSE - 128
+    remaining = MAX_RESPONSE - max(128, len(dump({**result, "items": []})))
     kept = []
     for item in result["items"]:
-        messages = item["messages"]
-        item["messages"] = []
+        messages = item.get("messages", ())
+        if messages:
+            item["messages"] = []
         remaining -= len(dump(item)) + 1
         if remaining < 0:
             result["partial"] = True
@@ -45,14 +46,24 @@ def encode(result):
     return dump(result)
 
 
-def run(request):
+def notify_captcha():
+    # One optional progress byte before the final JSON reply, only during sign-in.
+    sys.stdout.buffer.write(b"!")
+    sys.stdout.buffer.flush()
+
+
+def run(request, on_captcha=None):
     provider = PROVIDERS.get(request["provider"])
     action = request["action"]
-    if provider is None or action not in ("probe", "connect", "sync", "browse"):
+    if provider is None or action not in ("probe", "connect", "sync", "browse", "import", "scheduled"):
         return reply("layout")
     if action == "sync" and provider is not browser_hh:
         return reply("layout")
-    if action == "browse":
+    importing = action in ("import", "scheduled")
+    if importing:
+        if provider is not browser_linkedin or not provider.valid_import(request.get("url"), request.get("limit")):
+            return reply("layout")
+    elif action == "browse":
         if provider is not browser_linkedin or not provider.jobs_url(request.get("url")):
             return reply("layout")
     elif request.get("url") is not None:
@@ -79,12 +90,12 @@ def run(request):
         profile = Path(request["profile"])
         if not profile.is_absolute() or profile.is_symlink():
             return reply("layout")
-        if action in ("sync", "browse") and not profile.is_dir():
+        if (importing or action in ("sync", "browse")) and not profile.is_dir():
             return reply("login")
         profile.mkdir(parents=True, mode=0o700, exist_ok=True)
         if os.name == "posix":
             profile.chmod(0o700)
-        interactive = action != "sync"
+        interactive = action not in ("sync", "scheduled")
         try:
             # Use the same browser build for interactive login and background reads.
             context = runtime.chromium.launch_persistent_context(
@@ -102,7 +113,10 @@ def run(request):
             context.set_default_navigation_timeout(12000)
             if provider is browser_linkedin:
                 if action == "connect":
-                    provider.connect(context)
+                    provider.connect(context, on_captcha=on_captcha)
+                elif importing:
+                    items, partial = provider.import_jobs(context, request["url"], request["limit"])
+                    return reply("ok", items, partial)
                 else:
                     provider.browse(context, request["url"])
                 return reply("ok")
@@ -114,10 +128,17 @@ def run(request):
                     state = {}
             except (OSError, ValueError):
                 state = {}
-            items, partial = provider.read(context, interactive, request.get("readMessages") is True, state)
+            items, partial = provider.read(context, interactive, request.get("readMessages") is True, state, on_captcha=on_captcha)
             cursor.write_text(json.dumps(state), encoding="ascii")
             return reply("ok", items, partial)
         except provider.Stop as stopped:
+            if importing:
+                result = reply(stopped.result, stopped.items, bool(stopped.items))
+                if action == "scheduled" and stopped.rate_limited:
+                    result["rateLimited"] = True
+                    if stopped.retry_after:
+                        result["retryAfter"] = stopped.retry_after[:128]
+                return result
             return reply(stopped.result)
         except Error as error:
             if "has been closed" in str(error):
@@ -132,7 +153,7 @@ def run(request):
 
 if __name__ == "__main__":
     try:
-        result = run(json.loads(sys.stdin.buffer.read(16384)))
+        result = run(json.loads(sys.stdin.buffer.read(16384)), notify_captcha)
     except (ImportError, OSError):
         result = reply("dependency")
     except Exception:

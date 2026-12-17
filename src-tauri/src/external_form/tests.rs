@@ -45,6 +45,62 @@ fn text_form_uses_saved_resume_and_page_token_only() {
 }
 
 #[test]
+fn generate_only_for_a_single_usable_letter_field_with_a_resume() {
+    for (attributes, expected) in [
+        ("", Some(4000)),
+        ("maxlength=' 32 '", Some(32)),
+        ("maxlength=5000", Some(4000)),
+        ("maxlength=1", None),
+        ("maxlength=0", None),
+        ("minlength=4001", None),
+        ("hidden", None),
+        ("disabled", None),
+    ] {
+        let html = FORM.replace(r#"maxlength="32""#, attributes);
+        let parse::Page::Form(spec) = parse::page(&posting(), &html).unwrap() else {
+            panic!()
+        };
+        let form = Form {
+            posting: posting(),
+            page: posting(),
+            spec,
+            jar: Arc::new(Jar::default()),
+        };
+        let target = form.letter_target(&applicant()).unwrap();
+        let limit = target.map(|target| match target {
+            crate::apply_letter::Target::Website { maximum, .. } => maximum,
+            _ => panic!(),
+        });
+        assert_eq!(limit, expected, "{attributes}");
+    }
+    let letter = r#"<textarea name="cover_letter" maxlength="32"></textarea>"#;
+    let parse::Page::Form(spec) = parse::page(&posting(), &FORM.replace(letter, "")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(spec.letter_limit, None);
+    for html in [
+        FORM.replace(
+            letter,
+            &format!("{letter}<textarea name='application_letter'></textarea>"),
+        ),
+        FORM.replace(r#"maxlength="32""#, "required maxlength=0"),
+        FORM.replace(r#"maxlength="32""#, "required maxlength=4"),
+        FORM.replace(
+            r#"maxlength="32""#,
+            "aria-required=true minlength=33 maxlength=32",
+        ),
+        FORM.replace(
+            r#"<textarea id="c" name="candidate_cv" required></textarea>"#,
+            "",
+        ),
+        FORM.replace(r#"name="candidate_cv""#, "name='candidate_cv' maxlength=0"),
+    ] {
+        assert!(parse::page(&posting(), &html).is_err(), "{html}");
+    }
+}
+
+#[test]
 fn multipart_accepting_text_files_uses_only_the_selected_document() {
     let form = FORM
         .replace(
@@ -58,6 +114,7 @@ fn multipart_accepting_text_files_uses_only_the_selected_document() {
     let parse::Page::Form(spec) = parse::page(&posting(), &form).unwrap() else {
         panic!()
     };
+    assert_eq!(spec.letter_limit, Some(32));
     assert!(
         spec.multipart
             && spec.values(&applicant()).unwrap().contains(&(

@@ -2,9 +2,10 @@ use super::catalog::NOT_IMPORTED;
 use super::{
     Result,
     intake::{self, Draft, Review},
-    linkedin_searches, telegram_channels, vacancy_inbox, vacancy_searches,
+    linkedin_searches::{self, LinkedinMode},
+    telegram_channels, vacancy_inbox, vacancy_searches,
 };
-use crate::{linkedin, telegram::channel_name};
+use crate::telegram::channel_name;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,14 @@ impl Provider {
             "id=?1 AND ?2 IS NOT NULL"
         }
     }
+
+    fn account_pause(self) -> &'static str {
+        if self == Self::Linkedin {
+            "enabled=0 AND linkedin_mode<>'public' AND last_error IS NOT NULL"
+        } else {
+            "0"
+        }
+    }
 }
 
 impl rusqlite::types::FromSql for Provider {
@@ -124,6 +133,7 @@ pub(crate) struct CheckProgress {
 pub(crate) struct Settings {
     pub(crate) id: Option<i64>,
     pub(crate) provider: Provider,
+    pub(crate) linkedin_mode: Option<LinkedinMode>,
     pub(crate) name: String,
     pub(crate) query: String,
     pub(crate) filter: String,
@@ -136,6 +146,7 @@ pub(crate) struct Settings {
 pub(crate) struct Source {
     pub(crate) id: i64,
     pub(crate) provider: Provider,
+    pub(crate) linkedin_mode: LinkedinMode,
     pub(crate) name: String,
     pub(crate) query: String,
     pub(crate) filter: String,
@@ -169,7 +180,7 @@ fn source_query() -> String {
             (SELECT count(*) FROM linkedin_search_post p
              WHERE p.search_id=s.id AND p.dismissed=0 AND p.has_description=0 AND {NOT_IMPORTED}
                AND NOT EXISTS(SELECT 1 FROM linkedin_inbox_state i WHERE i.url=p.url AND i.status='hidden')
-            ) AS linkedin_missing
+            ) AS linkedin_missing,s.linkedin_mode
          FROM linkedin_search s CROSS JOIN linkedin_cooldown c
          UNION ALL
          SELECT s.provider,s.id,s.name,s.input,s.filter,s.interval_minutes,
@@ -178,7 +189,7 @@ fn source_query() -> String {
              WHERE p.search_id=s.id AND p.draft IS NOT NULL AND {NOT_IMPORTED}),
             MAX(s.next_at,c.blocked_until),
             s.last_found,
-            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END, NULL
+            CASE WHEN c.blocked_until>unixepoch() THEN c.blocked_until END, NULL,'public'
          FROM vacancy_search s JOIN vacancy_source_cooldown c USING(provider)
          UNION ALL
          SELECT 'telegram',s.id,s.name,'https://t.me/' || s.channel,s.filter,s.interval_minutes,
@@ -188,7 +199,7 @@ fn source_query() -> String {
              WHERE p.channel_id=s.id AND p.dismissed=0 AND {NOT_IMPORTED}),
             s.next_at,
             s.last_found,
-            NULL, NULL
+            NULL, NULL,'public'
          FROM telegram_channel s"
     )
 }
@@ -220,6 +231,7 @@ fn read_source(row: &Row<'_>) -> rusqlite::Result<Source> {
         },
         pending: row.get(12)?,
         linkedin_missing: row.get(16)?,
+        linkedin_mode: row.get(17)?,
         next_run: if mode == Mode::Active {
             row.get(13)?
         } else {
@@ -321,12 +333,10 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
     let name = settings.name.trim();
     validate_name_and_limit(name, settings.limit)?;
     let query = settings.query.trim();
-    if settings.id.is_none() {
-        if let Some(board) = provider.vacancy_provider() {
-            crate::vacancy_searches::validate(board, query, settings.limit)?;
-        } else if provider == Provider::Linkedin {
-            linkedin::search_url(query, settings.limit)?;
-        }
+    if settings.id.is_none()
+        && let Some(board) = provider.vacancy_provider()
+    {
+        crate::vacancy_searches::validate(board, query, settings.limit)?;
     }
     let channel = (provider == Provider::Telegram)
         .then(|| channel_name(query))
@@ -379,12 +389,20 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
             && existing
                 .as_ref()
                 .is_some_and(|source| source.filter != filter);
-        let changed = filter_changed
+        let mode_changed = provider == Provider::Linkedin
+            && existing.as_ref().is_some_and(|source| {
+                settings
+                    .linkedin_mode
+                    .is_some_and(|mode| source.linkedin_mode != mode)
+            });
+        // Always check the binding when saving an enabled account source.
+        let changed = provider == Provider::Linkedin
+            || filter_changed
             || existing
                 .as_ref()
                 .is_none_or(|source| source.interval != interval || source.limit != limit);
         let id = if changed {
-            let base_time = if current_id.is_some() && !filter_changed {
+            let base_time = if current_id.is_some() && !filter_changed && !mode_changed {
                 now
             } else {
                 now.saturating_sub(interval * 60)
@@ -404,8 +422,15 @@ pub(crate) fn save(conn: &mut Connection, settings: &Settings, now: i64) -> Resu
                 )?
                 .id
             } else {
-                linkedin_searches::save(
-                    &tx, current_id, query, interval, limit, enabled, base_time,
+                linkedin_searches::save_with_mode(
+                    &tx,
+                    current_id,
+                    query,
+                    interval,
+                    limit,
+                    enabled,
+                    base_time,
+                    settings.linkedin_mode,
                 )?;
                 current_id.unwrap_or_else(|| tx.last_insert_rowid())
             }
@@ -481,13 +506,24 @@ pub(crate) fn set_mode(
     _now: i64,
 ) -> Result<Source> {
     let stopped = mode == Mode::Stopped;
+    if provider == Provider::Linkedin && mode == Mode::Active {
+        linkedin_searches::require_connection(conn, linkedin_searches::mode(conn, id)?)?;
+    }
     let changed = conn.execute(
         &format!(
-            "UPDATE {} SET enabled=?3,stopped=?4,revision=revision+?4 WHERE {}",
+            "UPDATE {} SET enabled=?3,stopped=?4,revision=revision+?4,
+             last_error=CASE WHEN ?3 AND (last_error=?5 OR ({})) THEN NULL ELSE last_error END WHERE {}",
             provider.table(),
+            provider.account_pause(),
             provider.row_filter(),
         ),
-        params![id, provider.key(), mode == Mode::Active, stopped],
+        params![
+            id,
+            provider.key(),
+            mode == Mode::Active,
+            stopped,
+            captcha_error(provider)
+        ],
     )?;
     if changed == 0 {
         return Err(NOT_FOUND.into());
@@ -530,6 +566,14 @@ pub(crate) fn queued(conn: &Connection, without_ai: bool) -> Result<Vec<(Provide
         .collect::<rusqlite::Result<_>>()?)
 }
 
+fn captcha_error(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Hh => Some(crate::headhunter::CAPTCHA),
+        Provider::Linkedin => Some(crate::linkedin::CAPTCHA),
+        _ => None,
+    }
+}
+
 pub(crate) fn record_queue_result(
     conn: &Connection,
     provider: Provider,
@@ -553,11 +597,12 @@ pub(crate) fn record_queue_result(
             "UPDATE {} SET
                last_run=CASE WHEN ?3>0 THEN {checked} ELSE last_run END,
                last_added=CASE WHEN ?3>0 AND {checked} IS NOT NULL THEN ?3 ELSE last_added END,
-               last_error={last_error} WHERE {}",
+               last_error=CASE WHEN last_error=?5 OR ({}) THEN last_error ELSE {last_error} END WHERE {}",
             provider.table(),
+            provider.account_pause(),
             provider.row_filter()
         ),
-        params![id, provider.key(), added, error],
+        params![id, provider.key(), added, error, captcha_error(provider)],
     )?;
     Ok(())
 }
@@ -574,11 +619,21 @@ pub(crate) fn record(
     let error = error.map(|value| value.chars().take(1000).collect::<String>());
     let changed = conn.execute(
         &format!(
-            "UPDATE {} SET last_run=?3,last_found=?4,last_added=?5,last_error=?6 WHERE {}",
+            "UPDATE {} SET last_run=?3,last_found=?4,last_added=?5,
+             last_error=CASE WHEN last_error=?7 OR ({}) THEN last_error ELSE ?6 END WHERE {}",
             provider.table(),
+            provider.account_pause(),
             provider.row_filter(),
         ),
-        params![id, provider.key(), checked, found, added, error],
+        params![
+            id,
+            provider.key(),
+            checked,
+            found,
+            added,
+            error,
+            captcha_error(provider)
+        ],
     )?;
     if changed == 0 {
         return Err(NOT_FOUND.into());

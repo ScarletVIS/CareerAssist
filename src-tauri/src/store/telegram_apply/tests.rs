@@ -24,9 +24,12 @@ fn account_check_cannot_overwrite_a_pause_newer_rule_or_restored_collection() {
 
     let before_save = revision(&db).unwrap();
     save(&mut other, &rule, ACCOUNT).unwrap();
-    rule.message = "Stale update".into();
+    rule.letter_provider = Some(crate::ai::Provider::Claude);
     assert!(super::save(&mut db, &rule, ACCOUNT, &before_save).is_err());
-    assert_eq!(load(&db).unwrap().message, "Test");
+    assert_eq!(
+        load(&db).unwrap().letter_provider,
+        Some(crate::ai::Provider::Ollama)
+    );
 
     let before_restore = revision(&db).unwrap();
     let portable = backup::export(&mut other).unwrap();
@@ -44,6 +47,8 @@ fn account_check_cannot_overwrite_a_pause_newer_rule_or_restored_collection() {
 }
 
 fn settings(db: &Connection) -> Rule {
+    db.execute("UPDATE profile SET role='Engineer'", [])
+        .unwrap();
     channels::save(db, "fixture_jobs", 10, "Rust", true).unwrap();
     db.execute(
         "INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Fixture résumé')",
@@ -55,7 +60,8 @@ fn settings(db: &Connection) -> Rule {
         channel_id: 1,
         resume_id: 1,
         daily_limit: 1,
-        message: "Test".into(),
+        letter_provider: Some(crate::ai::Provider::Ollama),
+        filters: Filters::default(),
     }
 }
 fn receive(db: &mut Connection, id: u32, body: &str) {
@@ -157,7 +163,7 @@ fn paused_or_edited_rules_and_skipped_or_manually_applied_jobs_never_send() {
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
     receive(&mut db, 23, "next different");
     let work = next(&mut db).unwrap().unwrap();
-    rule.message = "New message".into();
+    rule.letter_provider = Some(crate::ai::Provider::Codex);
     save(&mut db, &rule, ACCOUNT).unwrap();
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
     pause(&mut db).unwrap();
@@ -240,4 +246,44 @@ fn v23_migration_preserves_collection_and_enables_no_telegram_rule() {
         42
     );
     assert!(!load(&db).unwrap().enabled);
+}
+
+#[test]
+fn exclusions_block_a_telegram_submission_before_reserving_quota() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    rule.filters.key_skills.push("Rust".into());
+    rule.filters.exclude.push("Junior".into());
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 500, "Junior Rust engineer");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    let entry = history(&db).unwrap().remove(0);
+    assert_eq!(entry.status, "skipped");
+    assert!(entry.message.contains("Junior"));
+    receive(&mut db, 501, "Senior Rust engineer");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(reserve(&mut db, &work, TARGET).unwrap());
+}
+
+#[test]
+fn telegram_ai_preparation_checks_filters_and_rechecks_before_sending() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    rule.filters.exclude.push("intern".into());
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 700, "Rust intern");
+    let work = next(&mut db).unwrap().unwrap();
+    assert!(prepare_letter(&mut db, &work, TARGET).is_err());
+    assert_eq!(history(&db).unwrap()[0].status, "skipped");
+    receive(&mut db, 701, "Rust developer");
+    let work = next(&mut db).unwrap().unwrap();
+    assert_eq!(
+        prepare_letter(&mut db, &work, TARGET).unwrap().role,
+        "Engineer"
+    );
+    assert!(next(&mut db).unwrap().is_some());
+    pause(&mut db).unwrap();
+    assert!(prepare_letter(&mut db, &work, TARGET).is_err());
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
 }

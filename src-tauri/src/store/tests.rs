@@ -70,6 +70,42 @@ fn failed_edit_rolls_back_record_and_links() {
 }
 
 #[test]
+fn v36_adds_device_local_usage_without_changing_the_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v35.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    let backup = backup::export(&mut db).unwrap();
+    drop_v36_tables(&db);
+    db.execute_batch("PRAGMA user_version=35; CREATE TABLE ai_token_day(conflict);")
+        .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        35
+    );
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    db.execute_batch("DROP TABLE ai_token_day").unwrap();
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    ai_usage::record(&db, Some((13, 2))).unwrap();
+    assert_eq!(backup::export(&mut db).unwrap(), backup);
+    backup::restore(&mut db, &backup).unwrap();
+    drop(db);
+
+    let mut db = open(&path).unwrap();
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    let days = serde_json::to_value(ai_usage::week(&db).unwrap()).unwrap();
+    assert_eq!(days[6]["inputTokens"], 13);
+    assert_eq!(days[6]["outputTokens"], 2);
+}
+
+#[test]
 fn v34_preserves_checked_deadlines_and_staggers_only_unchecked_telegram_channels() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v33.sqlite");
@@ -915,5 +951,158 @@ fn v25_indexes_old_catalog_and_intake_without_changing_the_report() {
             assert_eq!(found, Some(id));
         }
         assert_eq!(library(&mut db).unwrap().vacancies.len(), 2);
+    }
+}
+
+#[test]
+fn v37_rolls_back_on_failure_and_pauses_mismatched_legacy_contacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v36.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    drop_v37_columns(&db);
+    db.execute_batch("PRAGMA user_version=36;
+        INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+        VALUES(1,'hh','Rust','',60,5,1,0);
+        INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Example');
+        UPDATE external_apply_rule SET enabled=1,search_id=1,resume_id=1,name='Example',email='legacy@example.org',letter='Keep me';
+        ALTER TABLE telegram_apply_rule ADD COLUMN filters TEXT;").unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        36
+    );
+    assert!(
+        db.query_row("SELECT enabled FROM external_apply_rule", [], |r| r
+            .get::<_, bool>(0))
+            .unwrap()
+    );
+    db.execute_batch("ALTER TABLE telegram_apply_rule DROP COLUMN filters")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        let rule = external_apply::load(&db).unwrap();
+        assert!(!rule.enabled);
+        assert_eq!(rule.letter_provider, None);
+        assert_eq!(
+            db.query_row("SELECT letter FROM external_apply_rule", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "Keep me"
+        );
+        assert_eq!(rule.filters.min_match, 0);
+        assert!(
+            telegram_apply::load(&db)
+                .unwrap()
+                .filters
+                .key_skills
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn v38_does_not_send_legacy_rules_to_ai_or_replay_their_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v37.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    drop_v38_columns(&db);
+    db.execute_batch("PRAGMA user_version=37;
+        UPDATE external_apply_rule SET enabled=1,letter='old draft';
+        UPDATE telegram_apply_rule SET enabled=1,message='old message';
+        INSERT INTO external_apply_job(hh_url,search_id,draft,status) VALUES('a',1,'{}','checking'),('b',1,'{}','sent');
+        INSERT INTO telegram_apply_job(post_url,channel_id,title,description,status)
+            VALUES('a',1,'Job','Role','queued'),('b',1,'Job','Role','pending');
+        CREATE TRIGGER reject_migration BEFORE UPDATE ON telegram_apply_rule
+            BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        37
+    );
+    assert!(
+        db.query_row("SELECT enabled FROM external_apply_rule", [], |r| r
+            .get::<_, bool>(0))
+            .unwrap()
+    );
+    db.execute_batch("DROP TRIGGER reject_migration").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        for (table, status) in [("external", "sent"), ("telegram", "pending")] {
+            let sql = format!("SELECT enabled,letter_provider FROM {table}_apply_rule");
+            assert_eq!(
+                db.query_row(&sql, [], |r| Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, Option<String>>(1)?
+                )))
+                .unwrap(),
+                (false, None)
+            );
+            let sql = format!("SELECT group_concat(status) FROM {table}_apply_job");
+            assert_eq!(
+                db.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap(),
+                status
+            );
+        }
+    }
+}
+
+#[test]
+fn v39_keeps_existing_linkedin_schedules_public_and_rolls_back_migration_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v38.sqlite");
+    let mut db = open(&path).unwrap();
+    let job_id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, job_id).unwrap();
+    drop_v39_columns(&db);
+    db.execute_batch(
+        r#"PRAGMA user_version=38;
+           INSERT INTO linkedin_connection VALUES(1,'connected',0);
+           INSERT INTO linkedin_search(input,interval_minutes,result_limit,enabled,next_at,checkpoint)
+               VALUES('Rust',30,20,1,99,'["https://www.linkedin.com/jobs/view/123"]');
+           CREATE TRIGGER pause_linkedin_on_change AFTER DELETE ON linkedin_connection
+               BEGIN SELECT 1; END;"#,
+    ).unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        38
+    );
+    assert!(
+        db.prepare("SELECT linkedin_mode FROM linkedin_search")
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER pause_linkedin_on_change")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, job_id).unwrap(), before);
+        let claim = linkedin_searches::claim(&db, 1, 99, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.linkedin_mode, linkedin_searches::LinkedinMode::Public);
+        assert!(
+            claim
+                .checkpoint
+                .contains("https://www.linkedin.com/jobs/view/123")
+        );
+        assert!(
+            db.execute("UPDATE linkedin_search SET linkedin_mode='unknown'", [])
+                .is_err()
+        );
     }
 }

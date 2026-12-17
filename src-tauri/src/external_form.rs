@@ -146,6 +146,23 @@ impl Form {
         self.posting.as_str()
     }
 
+    pub(crate) fn letter_target(
+        &self,
+        applicant: &Applicant,
+    ) -> Result<Option<crate::apply_letter::Target>, String> {
+        if applicant.resume.trim().is_empty() {
+            return Err(REQUIRED.into());
+        }
+        self.spec.checked_values(applicant, true)?;
+        Ok(self
+            .spec
+            .letter_limit
+            .map(|maximum| crate::apply_letter::Target::Website {
+                minimum: self.spec.letter_minimum,
+                maximum,
+            }))
+    }
+
     pub(crate) async fn submit(self, applicant: &Applicant) -> Outcome {
         let client = match client(&self.spec.action, &self.jar).await {
             Ok(client) => client,

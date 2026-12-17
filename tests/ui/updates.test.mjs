@@ -4,6 +4,12 @@ import {bindUpdateDialog} from "../../desktop/components/updates.mjs";
 import {text} from "../../desktop/i18n.mjs";
 
 class Control extends EventTarget {
+  children = [];
+  ownerDocument = {createElement: tag => Object.assign(new Control(), {tag})};
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  set textContent(value) { this.replaceChildren(value); }
+  get textContent() { return this.children.map(node => node.textContent ?? node).join(""); }
   showModal() { this.open = true; }
   close() { this.open = false; this.dispatchEvent(new Event("close")); }
   focus() { this.focused = true; }
@@ -26,6 +32,47 @@ function setup(respond, values = new Map()) {
 
 const available = version => ({currentVersion: "0.6.0", configured: true,
   update: {version, notes: "First line\n<b>Literal release notes</b>"}});
+
+test("release notes follow the interface language without another check and only render safe formatting", async () => {
+  const result = available("0.7.0");
+  result.update.notes = "### Search\r\n\r\n- **New** filter\r\n- Run `check`\r\n\r\n<img src=x onerror=alert(1)>";
+  result.update.notesRu = "### Поиск\n\n- **Новый** фильтр";
+  const ui = setup(() => result);
+  await ui.background();
+  ui.language("ru");
+  ui.notifications[0].open();
+  const notes = ui.byId("update-notes");
+  assert.equal(notes.textContent, "ПоискНовый фильтр");
+  assert.equal(ui.byId("update-heading").textContent, "Что нового в CareerAssist");
+  notes.scrollTop = 50;
+  ui.language("en");
+  assert.equal(notes.scrollTop, 0);
+  assert.deepEqual(notes.children.map(node => node.tag), ["h3", "ul", "p"]);
+  const [heading, list, paragraph] = notes.children;
+  assert.equal(heading.textContent, "Search");
+  assert.deepEqual(list.children.map(node => node.tag), ["li", "li"]);
+  assert.equal(list.children[0].textContent, "New filter");
+  assert.equal(list.children[0].children[1].tag, "strong");
+  assert.equal(list.children[1].children[1].tag, "code");
+  assert.deepEqual(paragraph.children, ["<img src=x onerror=alert(1)>"]);
+  assert.equal(ui.calls.length, 1);
+  ui.click("prepare-update");
+  assert.equal(notes.hidden, true);
+});
+
+test("legacy notes remain readable and empty translations do not leave an empty panel", async () => {
+  const result = available("0.7.0");
+  const ui = setup(() => result);
+  ui.language("ru");
+  await ui.open();
+  assert.equal(ui.byId("update-notes").textContent, result.update.notes);
+  result.update.notes = "  ";
+  result.update.notesRu = "\n";
+  await ui.open();
+  assert.equal(ui.byId("update-notes").hidden, true);
+  assert.equal(ui.byId("update-heading").textContent, "Обновления CareerAssist");
+  assert.equal(ui.byId("prepare-update").hidden, false);
+});
 
 test("a background check announces a new release without opening a dialog or replacing a draft", async () => {
   let version = "0.7.0";

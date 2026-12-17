@@ -15,6 +15,7 @@ const EMPTY_ANALYSIS: &str = "Введите текст анализа. / Enter 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Suggestions {
+    telegram_description: Option<String>,
     title: Option<String>,
     company: Option<String>,
     skills: Option<Vec<String>>,
@@ -77,6 +78,7 @@ pub(crate) fn save(
 
 fn apply(tx: &Transaction<'_>, id: i64, suggestions: Suggestions) -> Result<()> {
     let Suggestions {
+        telegram_description,
         title,
         company,
         skills,
@@ -89,6 +91,12 @@ fn apply(tx: &Transaction<'_>, id: i64, suggestions: Suggestions) -> Result<()> 
         seniority,
         languages,
     } = suggestions;
+    if let Some(description) = telegram_description
+        && !super::intake::append_telegram_details(tx, id, &description)?
+        && super::intake::source(tx, id)?.is_none_or(|s| s.description != description)
+    {
+        return Err("Описание уже изменилось. Откройте вакансию заново. / Description changed. Reopen the vacancy.".into());
+    }
     if title.is_some() || company.is_some() || skills.is_some() {
         let mut job = read_jobs(tx, Some(id))?.pop().ok_or(MISSING_VACANCY)?;
         let unknown_skills = job.skills.is_empty();

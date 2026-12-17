@@ -89,6 +89,10 @@ impl Queues {
         self.fetch.acquire(Some(provider), manual).await
     }
 
+    pub(crate) async fn external_fetch(&self, manual: bool) -> Permit<'_> {
+        self.fetch.acquire(None, manual).await
+    }
+
     pub(crate) async fn analysis_slot(&self, manual: bool) -> AnalysisSlot<'_> {
         AnalysisSlot {
             _permit: self.analysis.acquire(None, manual).await,

@@ -61,6 +61,7 @@ pub(super) fn observe_known(tx: &Transaction<'_>, draft: &intake::Draft) -> Resu
     let mut candidate = draft.clone();
     candidate.skills.retain(|name| !name.trim().is_empty());
     if let Some(id) = intake::find_duplicate(tx, &candidate)? {
+        intake::fill_linked_description(tx, id, &candidate)?;
         record(
             tx,
             id,
@@ -94,7 +95,7 @@ pub(super) fn validate(events: &[Event], ids: &HashSet<i64>) -> Result<()> {
     for event in events {
         if !ids.contains(&event.vacancy_id)
             || workspace::validate_date(&event.day).is_err()
-            || catalog_identity::url_key(&event.source).as_deref() != Some(&event.source)
+            || catalog_identity::source_key(&event.source).as_deref() != Some(&event.source)
             || !seen.insert((event.vacancy_id, &event.source, &event.day))
             || sources
                 .insert((event.vacancy_id, &event.source), event.confirmed)
@@ -115,6 +116,37 @@ pub(super) fn restore(tx: &Transaction<'_>, events: &[Event]) -> Result<()> {
             event.day,
             event.confirmed
         ])?;
+    }
+    normalize_talanto(tx)
+}
+
+// Older backups and databases can contain tracking variants of the same UUID.
+// Preserve all confirmed dates, or the earliest observation if none are dated.
+pub(super) fn normalize_talanto(tx: &Transaction<'_>) -> Result<()> {
+    let urls = tx
+        .prepare(
+            "SELECT DISTINCT source FROM vacancy_publication
+         WHERE source GLOB '*://talanto.work/jobs/*' OR source GLOB '*://www.talanto.work/jobs/*'",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for url in urls {
+        let Some(key) = catalog_identity::talanto_key(&url).filter(|key| key != &url) else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO vacancy_publication
+             SELECT vacancy_id,?2,day,confirmed FROM vacancy_publication WHERE source=?1
+             ON CONFLICT(vacancy_id,source,day) DO UPDATE SET confirmed=MAX(confirmed,excluded.confirmed)",
+            params![url,key],
+        )?;
+        tx.execute("DELETE FROM vacancy_publication WHERE source=?1", [&url])?;
+        tx.execute(
+            "DELETE FROM vacancy_publication AS h WHERE source=?1 AND confirmed=0 AND EXISTS (
+                SELECT 1 FROM vacancy_publication x WHERE x.vacancy_id=h.vacancy_id AND x.source=h.source
+                AND (x.confirmed=1 OR x.day < h.day))",
+            [&key],
+        )?;
     }
     Ok(())
 }

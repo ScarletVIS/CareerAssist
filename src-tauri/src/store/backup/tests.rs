@@ -281,6 +281,7 @@ fn telegram_schedule_round_trip_preserves_stop_and_retry_state_and_accepts_v9() 
         &Settings {
             id: None,
             provider: Provider::Telegram,
+            linkedin_mode: None,
             name: "Rust vacancies".into(),
             query: "https://t.me/example_jobs".into(),
             filter: "Rust".into(),

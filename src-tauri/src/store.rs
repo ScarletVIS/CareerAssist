@@ -1,4 +1,7 @@
+pub(crate) mod ai_usage;
 pub(crate) mod application_replies;
+mod apply_filters;
+mod apply_provider;
 pub(crate) mod backup;
 pub(crate) mod browser_sync;
 pub(crate) mod catalog;
@@ -40,7 +43,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 34;
+const SCHEMA_VERSION: i64 = 39;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -110,6 +113,27 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 34 {
         tx.execute_batch(include_str!("schema-v34.sql"))?;
         telegram_channels::spread_first_checks(&tx, 0)?;
+    }
+    if version < 35 {
+        tx.execute_batch(include_str!("schema-v35.sql"))?;
+        if version >= 25 {
+            catalog::backfill_linked_keys(&tx)?;
+        }
+        publications::normalize_talanto(&tx)?;
+        telegram_channels::backfill_links(&tx)?;
+    }
+    if version < 36 {
+        tx.execute_batch(include_str!("schema-v36.sql"))?;
+    }
+    if version < 37 {
+        external_apply::migrate_contacts(&tx)?;
+        tx.execute_batch(include_str!("schema-v37.sql"))?;
+    }
+    if version < 38 {
+        tx.execute_batch(include_str!("schema-v38.sql"))?;
+    }
+    if version < 39 {
+        tx.execute_batch(include_str!("schema-v39.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -210,7 +234,56 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v39_columns(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER pause_linkedin_on_disconnect;
+         DROP TRIGGER pause_linkedin_on_change;
+         ALTER TABLE linkedin_search DROP COLUMN linkedin_mode;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v38_columns(conn: &Connection) {
+    drop_v39_columns(conn);
+    conn.execute_batch(
+        "ALTER TABLE external_apply_rule DROP COLUMN letter_provider;
+         ALTER TABLE telegram_apply_rule DROP COLUMN letter_provider;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v37_columns(conn: &Connection) {
+    drop_v38_columns(conn);
+    conn.execute_batch(
+        "ALTER TABLE external_apply_rule DROP COLUMN filters;
+         ALTER TABLE telegram_apply_rule DROP COLUMN filters;
+         ALTER TABLE external_apply_rule ADD COLUMN name TEXT NOT NULL DEFAULT '';
+         ALTER TABLE external_apply_rule ADD COLUMN email TEXT NOT NULL DEFAULT '';",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v36_tables(conn: &Connection) {
+    drop_v37_columns(conn);
+    conn.execute_batch("DROP TABLE ai_token_day").unwrap();
+}
+
+#[cfg(test)]
+fn drop_v35_columns(conn: &Connection) {
+    drop_v36_tables(conn);
+    conn.execute_batch(
+        "DROP INDEX telegram_linked_post;
+         ALTER TABLE telegram_channel_post DROP COLUMN posting_key;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v34_columns(conn: &Connection) {
+    drop_v35_columns(conn);
     conn.execute_batch(
         "ALTER TABLE telegram_channel DROP COLUMN next_at;
          ALTER TABLE telegram_channel DROP COLUMN retry_fetch;",

@@ -26,6 +26,37 @@ pub(crate) static ASHBY: Source = Source::new("Ashby", Provider::Ashby);
 const MIN_SPACING: Duration = Duration::from_secs(1);
 const DEFAULT_COOLDOWN: i64 = 30 * 60;
 
+#[derive(Clone, Copy)]
+pub(crate) enum RequestMode {
+    Manual,
+    Scheduled,
+}
+
+impl RequestMode {
+    pub(crate) async fn wait(self, earliest: Option<Instant>) {
+        let due = match self {
+            Self::Manual => earliest,
+            Self::Scheduled => Some(scheduled_start(
+                Instant::now(),
+                earliest,
+                RandomState::new().hash_one(()),
+            )),
+        };
+        if let Some(due) = due {
+            sleep_until(due).await;
+        }
+    }
+}
+
+// A fresh request waits 1–3 seconds, even after an idle period. If a longer
+// provider minimum is pending, add up to 3 seconds after that deadline.
+fn scheduled_start(now: Instant, earliest: Option<Instant>, sample: u64) -> Instant {
+    match earliest {
+        Some(due) if due > now + MIN_SPACING => due + Duration::from_millis(sample % 3_001),
+        _ => now + Duration::from_millis(1_000 + sample % 2_001),
+    }
+}
+
 pub(crate) struct Source {
     name: &'static str,
     provider: Provider,
@@ -148,6 +179,28 @@ pub(crate) fn schedule_jitter() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_requests_respect_both_ends_of_each_range() {
+        let now = Instant::now();
+        for earliest in [None, Some(now - MIN_SPACING), Some(now + MIN_SPACING)] {
+            assert_eq!(
+                scheduled_start(now, earliest, 0) - now,
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                scheduled_start(now, earliest, 2000) - now,
+                Duration::from_secs(3)
+            );
+        }
+        let due = now + Duration::from_secs(60);
+        assert_eq!(scheduled_start(now, Some(due), 0), due);
+        assert_eq!(
+            scheduled_start(now, Some(due), 3000),
+            due + Duration::from_secs(3)
+        );
+        assert_eq!(scheduled_start(now, Some(due), 3001), due);
+    }
 
     #[test]
     fn cooldown_respects_both_retry_after_formats_and_only_delays_further() {

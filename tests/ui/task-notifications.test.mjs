@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {readFileSync} from "node:fs";
-import {bindTaskNotifications} from "../../desktop/components/task-notifications.mjs";
+import {bindTaskNotifications, siteNotification} from "../../desktop/components/task-notifications.mjs";
 
 class Element extends EventTarget {
   children = [];
@@ -209,4 +209,26 @@ test("the pinned release survives new tasks and collection restores and is repla
   assert.equal(update.hidden, true);
   assert.equal(empty.hidden, false);
   assert.equal(badge.hidden, true);
+});
+
+test("CAPTCHA alerts distinguish account, public search and unsaved import actions", () => {
+  const {notifications, badge, list, setLanguage} = setup();
+  const opened = [];
+  const notify = (provider, action) => notifications.push(siteNotification(
+    {provider, action, event: "captcha"}, (...args) => opened.push(args)));
+  for (const [provider, action] of [["hh", "sync"], ["linkedin", "browse"], ["hh", "search"], ["linkedin", "description"]]) {
+    notify(provider, action);
+    const [row] = list.children;
+    assert.match(row.children[0].children[0].textContent, /CAPTCHA/);
+    row.children.find(child => child.tag === "button").onclick();
+  }
+  assert.deepEqual(opened, [["settings", "hh"], ["settings", "linkedin"], ["scheduled-search"], ["scheduled-search"]]);
+  assert.equal(badge.textContent, "4");
+  setLanguage("ru");
+  assert.match(list.children[0].children[0].children[1].textContent, /приостановлен/);
+  notify("hh", "import");
+  assert.ok(!list.children[0].children.some(child => child.tag === "button"));
+  notify("linkedin", "connect");
+  assert.match(list.children[0].children[0].children[1].textContent, /окне входа/);
+  assert.equal(siteNotification({event: "429", provider: "hh"}), undefined);
 });

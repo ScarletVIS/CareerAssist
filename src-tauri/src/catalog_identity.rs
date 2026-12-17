@@ -22,6 +22,12 @@ fn numeric_path<'a>(url: &'a Url, prefix: &str) -> Option<&'a str> {
 }
 
 pub(crate) fn url_key(input: &str) -> Option<String> {
+    let key = source_key(input)?;
+    Some(talanto_key(&key).unwrap_or(key))
+}
+
+// Older publication histories preserve the original Talanto query and fragment.
+pub(crate) fn source_key(input: &str) -> Option<String> {
     let mut url = Url::parse(input.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
@@ -95,6 +101,39 @@ pub(crate) fn url_key(input: &str) -> Option<String> {
     Some(url.into())
 }
 
+fn uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, c)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                c == b'-'
+            } else {
+                c.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub(crate) fn talanto_key(key: &str) -> Option<String> {
+    let path = key
+        .strip_prefix("https://")
+        .or_else(|| key.strip_prefix("http://"))?;
+    let id = path
+        .strip_prefix("www.")
+        .unwrap_or(path)
+        .strip_prefix("talanto.work/jobs/")?
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/');
+    uuid(id).then(|| format!("https://talanto.work/jobs/{}", id.to_ascii_lowercase()))
+}
+
+pub(crate) fn telegram_link(url: Option<&str>, description: &str) -> Option<String> {
+    let post = crate::store::intake::canonical_telegram_post(url?)?;
+    if post.contains("?n=") {
+        return None;
+    }
+    crate::telegram::details::posting_key(description)
+}
+
 pub(crate) fn stable_id(key: &str) -> bool {
     Url::parse(key).is_ok_and(|url| identifies_posting(&url))
 }
@@ -108,14 +147,7 @@ fn identifies_posting(url: &Url) -> bool {
         match (url.host_str(), team) {
             (Some("jobs.lever.co" | "jobs.eu.lever.co" | "jobs.ashbyhq.com"), _)
             | (Some("talanto.work"), "jobs") => {
-                return id.len() == 36
-                    && id.bytes().enumerate().all(|(index, c)| {
-                        if matches!(index, 8 | 13 | 18 | 23) {
-                            c == b'-'
-                        } else {
-                            c.is_ascii_hexdigit()
-                        }
-                    });
+                return uuid(id);
             }
             (
                 Some(
@@ -148,6 +180,14 @@ pub(crate) fn matches(a: Posting<'_>, b: Posting<'_>) -> bool {
         if left == right {
             return identifies_posting(&left) || same_role();
         }
+        let linked_left = telegram_link(Some(left.as_str()), a.2);
+        let linked_right = telegram_link(Some(right.as_str()), b.2);
+        if linked_left.as_deref() == Some(right.as_str())
+            || linked_right.as_deref() == Some(left.as_str())
+            || (linked_left.is_some() && linked_left == linked_right)
+        {
+            return true;
+        }
         // Separate positions in one post or on one landing page are distinct.
         // New posting IDs can be daily reposts of precisely the same job.
         if left.host_str() == right.host_str()
@@ -165,6 +205,10 @@ mod tests {
     #[test]
     fn stable_job_ids_survive_tracking_slugs_and_regional_domains() {
         for (original, other) in [
+            (
+                "https://www.talanto.work/jobs/ED45DE2C-A54F-4343-93E2-004F3B10D1DC/?ref=telegram#apply",
+                "https://talanto.work/jobs/ed45de2c-a54f-4343-93e2-004f3b10d1dc",
+            ),
             (
                 "https://krsk.hh.ru/vacancy/123?hhtmFrom=search",
                 "https://hh.kz/vacancy/123/",

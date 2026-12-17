@@ -137,7 +137,7 @@ pub(crate) async fn run(
         Err(error) => (Vec::new(), Some(error), None),
     };
     let checked = now() + schedule_jitter();
-    with_db(app.state(), |conn| {
+    let result = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
         }
@@ -150,7 +150,18 @@ pub(crate) async fn run(
             result => result,
         }?;
         Ok(saved.map(|search| (search, found)))
-    })
+    })?;
+    if result.is_some()
+        && claim.provider == Provider::Hh
+        && error.as_deref() == Some(headhunter::CAPTCHA)
+    {
+        crate::site_alerts::captcha(
+            app,
+            crate::browser_engine::Provider::Hh,
+            crate::site_alerts::Action::Search,
+        );
+    }
+    Ok(result)
 }
 
 pub(crate) fn validate(provider: Provider, input: &str, limit: u32) -> Result<(), String> {

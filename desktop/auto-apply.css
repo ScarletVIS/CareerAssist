@@ -85,3 +85,59 @@
   .auto-apply-review dd + dt { margin-top: .6rem; }
   .auto-apply-steps { gap: .45rem; font-size: .82rem; }
 }
+
+.apply-directory, .apply-directory-schedule { display: grid; gap: .75rem; min-width: 0; }
+.apply-directory-list {
+  max-height: 13rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--field);
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-control);
+}
+.apply-directory-list p { margin: .75rem; color: var(--sub); }
+.apply-directory-list label {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .75rem;
+  padding: .55rem .85rem;
+  cursor: pointer;
+}
+.apply-directory-list label + label { border-top: 1px solid var(--line); }
+.apply-directory-list label:hover { background: var(--hover); }
+.apply-directory-list label:has(:checked) { background: var(--active); color: var(--accent); }
+.apply-directory-list label:has(:disabled) { cursor: default; color: var(--sub); }
+.apply-directory-list input[type=radio] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+.apply-directory-list span { display: grid; overflow-wrap: anywhere; }
+.apply-directory small { color: var(--sub); font-weight: 400; }
+.apply-directory-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; overflow-wrap: anywhere; }
+.apply-directory-schedule > button { justify-self: start; }
+@container (max-width: 40rem) {
+  .apply-directory .workspace-fields { grid-template-columns: minmax(0, 1fr); }
+  .apply-directory-list label { grid-template-columns: auto minmax(0, 1fr); gap: .2rem .6rem; }
+  .apply-directory-list label > small { grid-column: 2; }
+}
+
+.apply-criteria { min-width: 0; padding: 0; border: 0; }
+.apply-criteria legend { font-weight: 650; padding: 0; margin-bottom: .75rem; }
+.apply-criteria-fields {
+  display: grid;
+  gap: .85rem;
+  grid-template-columns: minmax(12rem, .75fr) repeat(2, minmax(0, 1fr));
+}
+.apply-criteria-fields input { min-width: 0; }
+.apply-criteria p { margin: .75rem 0 0; }
+.apply-skill-options {
+  margin-top: .65rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  max-height: 7rem;
+  overflow: auto;
+  padding: .2rem;
+}
+.apply-skill-options button { padding: .25rem .65rem; border-radius: var(--radius-pill); overflow-wrap: anywhere; }
+.apply-skill-options button[aria-pressed=true] { color: var(--accent); background: var(--active); border-color: currentColor; }
+@container (max-width: 48rem) {
+  .apply-criteria-fields { grid-template-columns: minmax(0, 1fr); }
+}

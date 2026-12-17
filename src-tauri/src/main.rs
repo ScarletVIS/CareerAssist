@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod ai;
 mod ai_preferences;
+mod apply_letter;
 mod backup_files;
 mod boards;
 mod browser_engine;
@@ -29,6 +30,7 @@ mod onboarding;
 mod resume_options;
 mod scheduled_sources;
 mod search_limits;
+mod site_alerts;
 mod source_requests;
 mod store;
 mod telegram;
@@ -56,6 +58,10 @@ fn with_db<T>(
         .lock()
         .map_err(|_| "Перезапустите приложение, чтобы открыть базу.")?;
     f(&mut conn).map_err(|error| error.to_string())
+}
+#[tauri::command]
+fn ai_token_usage(db: Db<'_>) -> Result<Vec<store::ai_usage::Day>, String> {
+    with_db(db, |conn| store::ai_usage::week(conn))
 }
 #[tauri::command]
 fn library(db: Db<'_>) -> Result<Library, String> {
@@ -256,6 +262,7 @@ fn main() {
         .manage(linkedin_searches::Runs::default())
         .manage(vacancy_searches::Runs::default())
         .manage(scheduled_sources::Runs::default())
+        .manage(Mutex::new(site_alerts::Alerts::default()))
         .manage(external_apply::Runner::default())
         .manage(telegram_apply::Runner::default())
         .on_window_event(|window, event| {
@@ -269,6 +276,18 @@ fn main() {
             }
         })
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main")
+                && let Err(error) = window.with_webview(|webview| {
+                    use webkit2gtk::{SettingsExt, WebViewExt};
+                    // WebKitGTK can keep moving in the old direction after a wheel reversal.
+                    if let Some(settings) = webview.inner().settings() {
+                        settings.set_enable_smooth_scrolling(false);
+                    }
+                })
+            {
+                eprintln!("Не удалось настроить прокрутку окна CareerAssist. {error}");
+            }
             let path = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&path)?;
             app.manage(search_limits::Queues::load(&path));
@@ -285,8 +304,10 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             tray::set_tray_language,
+            site_alerts::listen_site_alerts,
             ai_preferences::load_ai_preferences,
             ai_preferences::save_ai_preferences,
+            ai_token_usage,
             ai::ai_rewrite,
             ai::telegram_search::ai_telegram_search_filter,
             ai::cv::ai_parse_cv,
@@ -351,16 +372,19 @@ fn main() {
             external_apply::external_apply_tick,
             job_boards::job_board_vacancies,
             telegram::telegram_vacancies,
+            telegram::details::telegram_vacancy_details,
             linkedin_browser::linkedin_browser_state,
             linkedin_browser::linkedin_browser_connect,
             linkedin_browser::linkedin_browser_disconnect,
             linkedin_browser::linkedin_browser_open,
+            linkedin_browser::linkedin_browser_vacancies,
             linkedin_searches::linkedin_vacancies,
             linkedin_searches::linkedin_searches,
             linkedin_searches::save_linkedin_search,
             linkedin_searches::remove_linkedin_search,
             linkedin_searches::scan_linkedin_search,
             linkedin_searches::linkedin_search_inbox,
+            linkedin_searches::linkedin_search_description,
             linkedin_searches::dismiss_linkedin_posts,
             vacancy_searches::vacancy_searches,
             vacancy_searches::save_vacancy_search,

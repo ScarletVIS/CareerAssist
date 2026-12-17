@@ -1,15 +1,19 @@
 //! One worker for all active LinkedIn sources. SQLite is the durable queue.
-use super::{LoadError, NEXT_REQUEST, apply_details, client, load, load_posting};
+use super::{LoadError, apply_details, client, load, load_posting};
 use crate::{
+    browser_engine::Provider,
+    linkedin_browser,
     linkedin_searches::{Runs, now},
-    store::linkedin_searches::{self as searches, Detail},
+    site_alerts::{self, Action},
+    source_requests::RequestMode,
+    store::linkedin_searches::{self as searches, Detail, LinkedinMode},
     with_db,
 };
 use reqwest::Url;
 use rusqlite::Connection;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::timeout;
 
 const IDLE: Duration = Duration::from_secs(30);
 
@@ -18,16 +22,9 @@ pub(crate) async fn run(app: AppHandle) {
     loop {
         // Leave the network available for manual loads and scheduled searches
         // while waiting between cards. Re-read eligibility after every wait.
-        let due = *NEXT_REQUEST.lock().await;
-        if let Some(due) = due {
-            sleep_until(due).await;
-        }
+        super::wait_for_background_start().await;
         let request = runs.request.lock().await;
-        if NEXT_REQUEST
-            .lock()
-            .await
-            .is_some_and(|due| due > Instant::now())
-        {
+        if !super::background_ready().await {
             continue;
         }
         let result = step(&app).await;
@@ -48,9 +45,32 @@ async fn step(app: &AppHandle) -> Result<bool, String> {
     if app.state::<Runs>().details_paused(now()) {
         return Ok(false);
     }
-    let Some(detail) = with_db(app.state(), |conn| searches::take_detail(conn, now()))? else {
+    let Some(mut detail) = with_db(app.state(), |conn| searches::take_detail(conn, now()))? else {
         return Ok(false);
     };
+    if detail.linkedin_mode != LinkedinMode::Public && detail.draft.description.trim().is_empty() {
+        let result = linkedin_browser::scheduled(app, &detail.draft.url, 1).await;
+        if !result
+            .as_ref()
+            .is_err_and(|error| error == linkedin_browser::BUSY)
+        {
+            return with_db(app.state(), |conn| {
+                finish_account(conn, detail, result, now())
+            });
+        }
+        // A visible manual session can hold the profile for hours. Leave its
+        // posting untouched and pick a separate public job if one is due.
+        if !super::background_ready().await {
+            return Ok(false);
+        }
+        let Some(public) = with_db(app.state(), |conn| {
+            searches::take_public_detail(conn, now())
+        })?
+        else {
+            return Ok(false);
+        };
+        detail = public;
+    }
     if !detail.draft.description.trim().is_empty() {
         return with_db(app.state(), |conn| {
             searches::finish_detail(conn, &detail, now())
@@ -68,13 +88,56 @@ async fn step(app: &AppHandle) -> Result<bool, String> {
         .unwrap_or(false)
     };
     let response = load_posting(&url, false, &mut move |url| {
-        load(client.clone(), url, streak, active.clone())
+        load(
+            client.clone(),
+            url,
+            streak,
+            RequestMode::Scheduled,
+            active.clone(),
+        )
     })
     .await;
-    if matches!(response, Err(LoadError::Access)) {
+    if matches!(response, Err(LoadError::Access | LoadError::Captcha(_))) {
         app.state::<Runs>().pause_details(now());
     }
-    with_db(app.state(), |conn| finish(conn, detail, response, now()))
+    let captcha = matches!(response, Err(LoadError::Captcha(_)));
+    let saved = with_db(app.state(), |conn| finish(conn, detail, response, now()))?;
+    if saved && captcha {
+        site_alerts::captcha(app, Provider::Linkedin, Action::Description);
+    }
+    Ok(saved && !captcha)
+}
+
+fn finish_account(
+    db: &mut Connection,
+    detail: Detail,
+    result: Result<super::SearchResult, String>,
+    checked: i64,
+) -> crate::store::Result<bool> {
+    let (reason, retry) = match &result {
+        Ok(r) => (r.message.as_deref(), r.retry_at),
+        Err(e) => (Some(e.as_str()), None),
+    };
+    match reason {
+        Some(linkedin_browser::LOGIN) => {
+            let paused =
+                searches::pause_detail_for_login(db, &detail, checked, linkedin_browser::LOGIN)?;
+            if let Some(until) = retry {
+                searches::block_until(db, until)?;
+            }
+            return Ok(paused);
+        }
+        Some(super::CAPTCHA) => return searches::pause_for_captcha(db, &detail, checked, retry),
+        _ => {}
+    }
+    let response = match result {
+        Ok(r) => match r.retry_at {
+            Some(until) => Err(LoadError::RateLimited(until)),
+            None => Ok(r.rows.into_iter().next()),
+        },
+        Err(_) => Err(LoadError::Network),
+    };
+    finish(db, detail, response, checked)
 }
 
 fn finish(
@@ -93,6 +156,9 @@ fn finish(
             // Other URLs already waiting get their turn before this one retries.
             searches::defer_rate_limited_detail(db, &detail, until)?;
             return Ok(false);
+        }
+        Err(LoadError::Captcha(until)) => {
+            return searches::pause_for_captcha(db, &detail, checked, until);
         }
         Err(LoadError::Cancelled) => return Ok(false),
         Ok(None)
@@ -113,6 +179,7 @@ mod tests {
         net::TcpListener,
         path::Path,
     };
+    use tokio::time::Instant;
 
     fn seed(db: &mut Connection, count: usize) -> i64 {
         searches::save(db, None, "Rust", 30, 20, true, 0).unwrap();
@@ -135,6 +202,38 @@ mod tests {
         id
     }
 
+    #[test]
+    fn account_denial_preserves_the_pending_description_and_deadline() {
+        for captcha in [true, false] {
+            let mut db = store::open(Path::new(":memory:")).unwrap();
+            let id = seed(&mut db, 1);
+            db.execute(
+                "UPDATE linkedin_search SET linkedin_mode='account' WHERE id=?1",
+                [id],
+            )
+            .unwrap();
+            let detail = searches::take_detail(&db, 1800).unwrap().unwrap();
+            let result = if captcha {
+                Ok(super::super::SearchResult {
+                    rows: vec![],
+                    observed: vec![],
+                    message: Some(super::super::CAPTCHA.into()),
+                    complete: false,
+                    retry_at: Some(2400),
+                })
+            } else {
+                Err(linkedin_browser::LOGIN.into())
+            };
+            assert!(finish_account(&mut db, detail, result, 1800).unwrap());
+            assert_eq!(
+                searches::blocked_until(&db).unwrap(),
+                if captcha { 2400 } else { 0 }
+            );
+            assert!(searches::next_detail(&db, 2600).unwrap().is_none());
+            assert_eq!(searches::pending_descriptions(&db, id, 5).unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn twenty_descriptions_continue_after_429_on_guest_fallback() {
         let mut db = store::open(Path::new(":memory:")).unwrap();
@@ -145,9 +244,10 @@ mod tests {
         let mut next = None;
         let mut interrupted = false;
         while let Some(detail) = searches::next_detail(&db, clock()).unwrap() {
+            RequestMode::Scheduled.wait(next).await;
             let url = Url::parse(&detail.draft.url).unwrap();
             let response = load_posting(&url, false, &mut async |address: Url| {
-                wait_for_request(&mut next, || true).await?;
+                wait_for_request(&mut next, RequestMode::Scheduled, || true).await?;
                 calls.push((address.path().to_string(), clock()));
                 if !interrupted {
                     if job_id(&address) == Some("7") {
@@ -182,7 +282,7 @@ mod tests {
         for (call, id) in calls[8..].iter().zip((8..=20).chain([7])) {
             assert_eq!(call.0, format!("/jobs/view/{id}"));
         }
-        assert_eq!(calls[8].1 - calls[7].1, 180);
+        assert!((181..=184).contains(&(calls[8].1 - calls[7].1)));
         assert!(calls.windows(2).all(|pair| pair[1].1 - pair[0].1 >= 60));
         let jobs = searches::inbox(&db, id).unwrap();
         assert_eq!(jobs.len(), 20);
@@ -225,10 +325,18 @@ mod tests {
         let job = Url::parse(&detail.draft.url).unwrap();
         let result = load_posting(&job, false, &mut async |url: Url| {
             assert_eq!(url, job, "no fallback after a rate limit");
-            load(client().unwrap(), local.clone(), 0, || true).await
+            load(
+                client().unwrap(),
+                local.clone(),
+                0,
+                RequestMode::Scheduled,
+                || true,
+            )
+            .await
         })
         .await;
         server.join().unwrap();
+        assert!(!crate::linkedin::background_ready().await);
         searches::remove(&db, id).unwrap();
         let other = seed(&mut db, 1);
         assert!(!finish(&mut db, detail, result, now()).unwrap());
@@ -247,6 +355,51 @@ mod tests {
                 .search_id,
             other
         );
+    }
+
+    #[test]
+    fn captcha_keeps_the_interrupted_description_for_manual_resume() {
+        use crate::store::scheduled_sources::{self as sources, Mode, Provider};
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        let id = seed(&mut db, 2);
+        let detail = searches::take_detail(&db, 1800).unwrap().unwrap();
+        let url = detail.draft.url.clone();
+        assert!(finish(&mut db, detail.clone(), Err(LoadError::Captcha(None)), 1801).unwrap());
+        let source = sources::get(&db, Provider::Linkedin, id).unwrap();
+        assert_eq!(source.mode, Mode::Paused);
+        assert_eq!(source.last_error.as_deref(), Some(crate::linkedin::CAPTCHA));
+        assert!(searches::next_detail(&db, 10000).unwrap().is_none());
+        assert_eq!(searches::inbox(&db, id).unwrap().len(), 2);
+        sources::set_mode(&db, Provider::Linkedin, id, Mode::Active, 1802).unwrap();
+        assert!(!finish(&mut db, detail, Err(LoadError::Captcha(None)), 1802).unwrap());
+        assert_eq!(
+            searches::take_detail(&db, 1802).unwrap().unwrap().draft.url,
+            url
+        );
+    }
+
+    #[test]
+    fn captcha_on_429_pauses_the_source_and_records_the_provider_deadline() {
+        use crate::store::scheduled_sources::{self as sources, Mode, Provider};
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        let id = seed(&mut db, 1);
+        let detail = searches::take_detail(&db, 1800).unwrap().unwrap();
+        assert!(
+            finish(
+                &mut db,
+                detail.clone(),
+                Err(LoadError::Captcha(Some(2040))),
+                1801
+            )
+            .unwrap()
+        );
+        let source = sources::get(&db, Provider::Linkedin, id).unwrap();
+        assert_eq!(source.mode, Mode::Paused);
+        assert_eq!(source.last_error.as_deref(), Some(crate::linkedin::CAPTCHA));
+        assert_eq!(searches::blocked_until(&db).unwrap(), 2040);
+        searches::remove(&db, id).unwrap();
+        assert!(!finish(&mut db, detail, Err(LoadError::Captcha(Some(2400))), 2100).unwrap());
+        assert_eq!(searches::blocked_until(&db).unwrap(), 2400);
     }
 
     #[test]
@@ -311,7 +464,7 @@ mod tests {
         let mut next = Some(due);
         let active = || Instant::now() < due;
         assert_eq!(
-            wait_for_request(&mut next, active).await,
+            wait_for_request(&mut next, RequestMode::Scheduled, active).await,
             Err(LoadError::Cancelled)
         );
         assert_eq!(next, Some(due));

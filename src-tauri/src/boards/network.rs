@@ -85,16 +85,20 @@ pub(crate) async fn checked_bytes(response: reqwest::Response) -> Result<Vec<u8>
     response_bytes(response).await
 }
 
-pub(crate) async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_BYTES as u64)
-    {
+pub(crate) async fn response_bytes(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    bounded_bytes(response, MAX_BYTES).await
+}
+
+pub(crate) async fn bounded_bytes(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
         return Err(LARGE.into());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| CONNECT)? {
-        if chunk.len() > MAX_BYTES - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return Err(LARGE.into());
         }
         bytes.extend_from_slice(&chunk);

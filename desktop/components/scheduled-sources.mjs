@@ -5,6 +5,7 @@ import {providerIcon} from "./vacancy-cards.mjs";
 import {createPagination} from "./pagination.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {catalogExamples, companyBoardExamples, scheduledProviderNames} from "./vacancy-providers.mjs";
+import {appendLinkedInMode, linkedInScheduleLabel} from "./linkedin-schedule.mjs";
 
 const importsWithoutAI = provider => provider === "talanto" || Boolean(companyBoardExamples[provider]);
 const keyOf = ({provider, id}) => `${provider}-${id}`;
@@ -12,6 +13,7 @@ const directoryQuery = "catalog:ats-directory";
 const usesDirectory = source => Boolean(companyBoardExamples[source?.provider]) && source.query === directoryQuery;
 
 export function scheduledQueryLabel(source, lang) {
+  if (source.provider === "linkedin") return linkedInScheduleLabel(source, lang);
   if (!usesDirectory(source)) return source.query;
   return lang === "en" ? "Company directory" : "Каталог компаний";
 }
@@ -124,6 +126,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
   const count = value => value == null ? "—" : String(value);
   const scans = new Map();
   const mutations = new Set();
+  let visibleRows = [];
   let rows, timer, removalKey, listRequest = 0, renderedAt = 0, editing = false, disposed = false;
 
   const current = () => !disposed && isCurrent();
@@ -147,11 +150,20 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
   }
 
   function report(message, error = false) {
+    const restore = rememberPosition();
     status.textContent = error ? "" : message;
     listError.textContent = error ? message : "";
+    restore?.();
   }
 
-  async function reload(initialFocus) {
+  function showLoadError(message) {
+    if (loadError.textContent === message) return;
+    const restore = rememberPosition();
+    loadError.textContent = message;
+    restore?.();
+  }
+
+  async function reload() {
     if (!current() || editing) return;
     clearTimeout(timer);
     const request = ++listRequest;
@@ -159,7 +171,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     try {
       const next = await invoke("scheduled_sources");
       if (!current() || editing || request !== listRequest) return;
-      loadError.textContent = "";
+      showLoadError("");
       const now = Date.now() / 1000;
       const deadlinePassed = next.some(({nextRun, blockedUntil}) =>
         [nextRun, blockedUntil].some(deadline => deadline > renderedAt && deadline <= now));
@@ -168,12 +180,11 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
           key: addedSourceKey ?? returnFocusKey, action: addedSourceKey ? "settings" : "review", scroll: true,
         } : undefined;
         rows = next;
-        renderRows(focused === document.activeElement ? initialFocus ?? returnFocus : undefined);
+        renderRows(focused === document.activeElement ? returnFocus : undefined);
       }
     } catch (cause) {
       if (current() && !editing && request === listRequest) {
-        const message = errorText(cause);
-        if (loadError.textContent !== message) loadError.textContent = message;
+        showLoadError(errorText(cause));
         if (!rows) list.replaceChildren();
       }
     } finally {
@@ -337,8 +348,30 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     return block;
   }
 
+  // Capture at commit time: the user may have scrolled while the request was in flight.
+  function rememberPosition() {
+    if (!globalThis.window?.scrollY) return;
+    let anchor;
+    for (const {card, key} of visibleRows) {
+      const {top, bottom} = card.getBoundingClientRect();
+      if (bottom <= 0) continue;
+      if (top >= window.innerHeight) break;
+      // A clipped row can lose its progress bar while the next heading stays visible.
+      anchor = {key, top};
+      if (top >= 0) break;
+    }
+    if (!anchor) return;
+    return () => {
+      const current = visibleRows.find(row => row.key === anchor.key);
+      if (!current) return;
+      const delta = current.card.getBoundingClientRect().top - anchor.top;
+      if (delta) window.scrollBy({top: delta, behavior: "instant"});
+    };
+  }
+
   function renderRows(preferredFocus) {
     if (!current() || editing) return;
+    const restore = preferredFocus === null || preferredFocus?.scroll ? undefined : rememberPosition();
     updateQueues();
     const now = renderedAt = Date.now() / 1000;
     const focused = list.contains(document.activeElement) ? document.activeElement : null;
@@ -349,16 +382,26 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     const focusedIndex = focus?.key ? rows?.findIndex(source => keyOf(source) === focus.key) : undefined;
     const {start, end} = pagination.update(rows?.length ?? 0, focusedIndex);
     if (!rows?.length) {
+      visibleRows = [];
       list.replaceChildren(node("p", rows
         ? tr("Откройте «Каталог каналов», чтобы добавить первый источник.", "Open the channel directory to add your first source.")
         : tr("Загружаем источники…", "Loading sources…"), "empty"));
       return;
     }
-    let focusTarget;
-    const cards = rows.slice(start, end).map(source => {
+    const page = rows.slice(start, end);
+    const samePage = page.length === visibleRows.length &&
+      page.every((source, i) => keyOf(source) === visibleRows[i].key);
+    const nextRows = page.map((source, i) => {
+      const key = keyOf(source);
+      const telegram = source.provider === "telegram";
+      const analysis = telegram && settings.telegramAnalysisEnabled(source.id);
+      const blocked = source.blockedUntil > now;
+      const scheduled = source.nextRun > now;
+      const pending = mutations.has(key);
+      const signature = JSON.stringify([source, analysis, blocked, scheduled, pending, scans.get(key), removalKey === key]);
+      if (samePage && visibleRows[i].signature === signature) return visibleRows[i];
       const card = node("article", null, "scheduled-source");
       const summary = node("div", null, "scheduled-source-summary");
-      const key = keyOf(source);
       const id = `scheduled-source-${key}`;
       card.dataset.sourceKey = key;
       const sourceName = scheduledProviderNames[source.provider];
@@ -369,8 +412,6 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
       const running = scans.get(key) ?? source.running;
       const phase = source.progress?.phase;
       const waiting = running && (phase === "waitingFetch" || phase === "waitingAnalysis");
-      const blocked = source.blockedUntil > now;
-      const scheduled = source.nextRun > now;
       const state = waiting ? phase : source.mode !== "active" ? source.mode
         : running ? "running" : blocked ? "blocked" : scheduled ? "active" : "due";
       const stateLabel = linkedin && state === "blocked"
@@ -378,7 +419,6 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
       const badge = node("span", stateLabel, "scheduled-mode");
       badge.dataset.mode = state;
       const text = node("div", null, "scheduled-source-name");
-      const telegram = source.provider === "telegram";
       const query = telegram ? source.query.replace(/^https:\/\/t\.me\//, "@") : scheduledQueryLabel(source, lang);
       const subtitle = [source.name && !telegram && sourceName, query, displayTelegramFilter(source.filter)].filter(Boolean).join(" · ");
       text.append(sourceHeading, node("small", subtitle || tr("Свежие вакансии", "Latest vacancies")));
@@ -409,11 +449,10 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
         detail(totals, tr("Ждут описания", "Awaiting descriptions"), count(source.linkedinMissing));
       }
       if (telegram) {
-        interval.textContent += settings.telegramAnalysisEnabled(source.id)
+        interval.textContent += analysis
           ? tr(" · ИИ вкл.", " · AI on") : tr(" · ИИ выкл.", " · AI off");
       }
 
-      const pending = mutations.has(key);
       const controls = node("div", null, "scheduled-source-actions");
       controls.setAttribute("role", "group");
       controls.setAttribute("aria-labelledby", id);
@@ -484,14 +523,22 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
         confirmation.prepend(warning);
         card.append(confirmation);
       }
-      if (focus?.key === key) {
-        focusTarget = [...card.querySelectorAll("button:not(:disabled)")]
-          .find(control => control.dataset.action === focus.action) ?? card.querySelector("button:not(:disabled)");
-      }
-      return card;
+      return {key, card, signature};
     });
-    list.replaceChildren(header, ...cards);
-    focusTarget?.focus({preventScroll: !focus?.scroll});
+    // Emptying the entire list temporarily collapses the document in WebKitGTK.
+    if (samePage) {
+      nextRows.forEach(({card}, i) => {
+        if (card !== visibleRows[i].card) visibleRows[i].card.replaceWith(card);
+      });
+    } else list.replaceChildren(header, ...nextRows.map(row => row.card));
+    visibleRows = nextRows;
+    const target = visibleRows.find(row => row.key === focus?.key)?.card;
+    if (target && (preferredFocus || !target.contains(focused))) {
+      const buttons = [...target.querySelectorAll("button:not(:disabled)")];
+      const control = buttons.find(button => button.dataset.action === focus.action) ?? buttons[0];
+      control?.focus({preventScroll: !focus.scroll});
+    }
+    restore?.();
   }
 
   function renderList({message = "", focus} = {}) {
@@ -504,7 +551,7 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     report(message);
     if (focus && !focus.key) section.focus();
     renderRows(focus);
-    void reload(focus);
+    void reload();
   }
 
   function renderEditor(source) {
@@ -547,6 +594,7 @@ export function createSourceForm({provider, source, lang, aiPreferences, setting
   const latest = Boolean(catalogExamples[provider]);
   const form = node("form", null, source ? "card workspace-form scheduled-edit" : "workspace-form directory-form");
   if (source) form.append(node("h2", scheduledProviderNames[provider]));
+  const linkedin = provider === "linkedin" ? appendLinkedInMode(form, lang) : null;
   const directory = node("input");
   directory.type = "checkbox";
   directory.checked = Boolean(board) && (!source || usesDirectory(source));
@@ -578,7 +626,10 @@ export function createSourceForm({provider, source, lang, aiPreferences, setting
         : latest ? tr("Оставьте поле пустым, чтобы получать свежие вакансии.", "Leave blank to get the latest jobs.") : "";
     hint.hidden = !hint.textContent;
   };
-  directory.onchange();
+  if (linkedin) {
+    hint.hidden = true;
+    linkedin.edit(source, query);
+  } else directory.onchange();
   const filter = board || telegram ? input(form, board
     ? tr("Текст в названии, описании или локации", "Text in title, description or location")
     : tr("Слова в тексте поста", "Words in post text"), {
@@ -639,7 +690,7 @@ export function createSourceForm({provider, source, lang, aiPreferences, setting
   form.onsubmit = async event => {
     event.preventDefault();
     if (save.disabled || !isCurrent()) return;
-    const criteria = directory.checked ? directoryQuery : query.value.trim();
+    const criteria = directory.checked ? directoryQuery : linkedin?.select.value === "recommendations" ? "" : query.value.trim();
     if (board && !directory.checked && criteria === directoryQuery) {
       error.textContent = tr("Укажите ссылку на компанию или выберите поиск по каталогу.",
         "Enter a company URL or select the company directory.");
@@ -654,6 +705,7 @@ export function createSourceForm({provider, source, lang, aiPreferences, setting
     const draft = {id: source?.id ?? null, provider, name: name.value.trim(), query: criteria,
       filter: telegram ? saveTelegramFilter(filter.value, source.filter) : filter?.value.trim() ?? "",
       interval: Number(interval.value), limit: Number(limit.value)};
+    if (linkedin) draft.linkedinMode = linkedin.select.value;
     const focused = document.activeElement;
     error.textContent = "";
     save.disabled = form.inert = true;

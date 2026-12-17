@@ -120,6 +120,9 @@ fn reason(result: &str) -> &'static str {
     match result {
         "login" => LOGIN,
         "busy" => BUSY,
+        "captcha" => {
+            "hh.ru запрашивает CAPTCHA. Операция остановлена. Повторите вход и пройдите проверку вручную. / hh.ru requires a CAPTCHA. Operation stopped. Sign in again and complete verification manually."
+        }
         "challenge" => {
             "hh.ru запрашивает проверку или ограничил доступ. Синхронизация остановлена. / hh.ru requires verification or has restricted access. Sync stopped."
         }
@@ -185,6 +188,7 @@ pub(crate) async fn browser_connect(
     let rev = with_db(app.state(), |conn| revision(conn))?;
     let (staging, profile) = Provider::Hh.stage(&app, &dir)?;
     let reply = browser_engine::run(
+        &app,
         &dir,
         Request {
             provider: Provider::Hh,
@@ -266,6 +270,7 @@ async fn check(app: &AppHandle, scheduled: bool) -> Result<Option<State>, String
     }
     let profile = Provider::Hh.profile_path(&dir, &acc.profile)?;
     let reply = browser_engine::run(
+        app,
         &dir,
         Request {
             provider: Provider::Hh,
@@ -277,7 +282,7 @@ async fn check(app: &AppHandle, scheduled: bool) -> Result<Option<State>, String
     )
     .await?;
     if reply.result != "ok" {
-        let login = matches!(reply.result.as_str(), "login" | "challenge");
+        let login = matches!(reply.result.as_str(), "login" | "challenge" | "captcha");
         if login || matches!(reply.result.as_str(), "layout" | "dependency") {
             with_db(app.state(), |conn| {
                 conn.execute(
@@ -343,7 +348,7 @@ fn hh_url(id: Option<String>) -> Result<String, String> {
 }
 #[tauri::command]
 pub(crate) async fn browser_open_hh(vacancy_id: Option<String>) -> Result<(), String> {
-    browser_link::open(&hh_url(vacancy_id)?).await
+    browser_link::open_hh(&hh_url(vacancy_id)?).await
 }
 
 #[cfg(test)]

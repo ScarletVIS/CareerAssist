@@ -1,7 +1,8 @@
 //! Search of public LinkedIn Jobs pages.
 use crate::{
     boards::{Listing, plain, response_bytes},
-    linkedin_searches,
+    linkedin_searches, site_alerts,
+    source_requests::RequestMode,
     store::intake::Metadata,
 };
 use dom_query::Document;
@@ -15,10 +16,7 @@ use std::{
     collections::HashSet,
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::{
-    sync::Mutex,
-    time::{Instant, sleep_until},
-};
+use tokio::{sync::Mutex, time::Instant};
 
 const SEARCH: &str = "https://www.linkedin.com/jobs/search/";
 const MORE: &str = "/jobs-guest/jobs/api/seeMoreJobPostings/search";
@@ -32,6 +30,7 @@ static NEXT_REQUEST: Mutex<Option<Instant>> = Mutex::const_new(None);
 const INPUT: &str = "Введите ключевые слова или ссылку на поиск LinkedIn Jobs с параметром keywords. / Enter keywords or a LinkedIn Jobs search URL containing keywords.";
 const FILTER: &str = "Фильтр ссылки не поддерживается. Упростите поиск LinkedIn или введите ключевые слова. / Unsupported search filter. Simplify the LinkedIn search or enter keywords.";
 pub(crate) const ACCESS: &str = "LinkedIn ограничил доступ к публичному поиску. Откройте поиск на LinkedIn или повторите позже. / LinkedIn restricted access to public search. Open the search on LinkedIn or try again later.";
+pub(crate) const CAPTCHA: &str = "LinkedIn запросил CAPTCHA. Загрузка остановлена. Пройдите проверку на LinkedIn вручную. / LinkedIn requested a CAPTCHA. Loading stopped. Complete the check manually on LinkedIn.";
 const NETWORK: &str = "Не удалось загрузить публичный поиск LinkedIn. Проверьте сеть и повторите позже. / Could not load public LinkedIn search. Check your connection and try again later.";
 const FORMAT: &str = "Не удалось прочитать публичную выдачу LinkedIn. Откройте поиск на LinkedIn. / Could not read the public LinkedIn results. Open the search on LinkedIn.";
 const PARTIAL: &str = "Показаны полученные вакансии. Не удалось загрузить остальные результаты LinkedIn. / Showing the vacancies received so far. The remaining LinkedIn results could not be loaded.";
@@ -166,18 +165,50 @@ fn client() -> Result<Client, String> {
 enum LoadError {
     Cancelled,
     Access,
+    Captcha(Option<i64>),
     RateLimited(i64),
     Missing,
     Gone,
     Network,
 }
 
+// Wait outside the shared request lock so a manual load can go first.
+pub(crate) async fn wait_for_background_start() {
+    let earliest = *NEXT_REQUEST.lock().await;
+    RequestMode::Scheduled.wait(earliest).await;
+}
+
+// Check under Runs::request, after the initial wait. Another operation may
+// have started a new interval while this task was waiting for a download slot.
+pub(crate) async fn background_ready() -> bool {
+    NEXT_REQUEST
+        .lock()
+        .await
+        .is_none_or(|due| due <= Instant::now())
+}
+
+// Manual runs of a saved source can begin before a scheduled slot is due.
+// Wait before claiming the source, without holding the browser profile lock.
+pub(crate) async fn wait_for_manual_start() {
+    let earliest = *NEXT_REQUEST.lock().await;
+    RequestMode::Manual.wait(earliest).await;
+}
+
+// Headless scans and their description queue share the same start clock
+// as public loads. The scheduler waits outside the browser profile lock.
+pub(crate) async fn note_browser_start() {
+    *NEXT_REQUEST.lock().await = Some(Instant::now() + REQUEST_SPACING);
+}
+
 async fn wait_for_request(
     next: &mut Option<Instant>,
+    mode: RequestMode,
     active: impl Fn() -> bool,
 ) -> Result<(), LoadError> {
-    if let Some(due) = *next {
-        sleep_until(due).await;
+    // The first scheduled request was paced before taking the lock. Recheck
+    // for intervening loads, redirects, guest fallbacks and later pages.
+    if next.is_some_and(|due| due > Instant::now()) {
+        mode.wait(*next).await;
     }
     // Recheck after waiting, including redirects and the guest fallback.
     if !active() {
@@ -187,16 +218,25 @@ async fn wait_for_request(
     Ok(())
 }
 
-fn redirect_target(url: &Url, location: &str, original_job: Option<&str>) -> Option<Url> {
-    let target = url.join(location).ok()?;
+fn redirect_target(
+    url: &Url,
+    location: &str,
+    original_job: Option<&str>,
+) -> Result<Url, LoadError> {
+    let target = url.join(location).map_err(|_| LoadError::Access)?;
+    if linkedin_url(&target) && target.path().split('/').any(|part| part == "captcha") {
+        return Err(LoadError::Captcha(None));
+    }
     (public_path(&target) && original_job.is_none_or(|id| job_id(&target) == Some(id)))
         .then_some(target)
+        .ok_or(LoadError::Access)
 }
 
 async fn load(
     client: Client,
     mut url: Url,
     streak: usize,
+    mode: RequestMode,
     active: impl Fn() -> bool,
 ) -> Result<Vec<u8>, LoadError> {
     let original_job = job_id(&url)
@@ -205,7 +245,7 @@ async fn load(
     let mut next = NEXT_REQUEST.lock().await;
     let mut remaining_redirects = MAX_REDIRECTS;
     let response = loop {
-        wait_for_request(&mut next, &active).await?;
+        wait_for_request(&mut next, mode, &active).await?;
         let response = client
             .get(url.clone())
             .send()
@@ -218,33 +258,48 @@ async fn load(
             return Err(LoadError::Access);
         }
         remaining_redirects -= 1;
-        url = response
+        let location = response
             .headers()
             .get(LOCATION)
             .and_then(|location| location.to_str().ok())
-            .and_then(|location| redirect_target(&url, location, original_job.as_deref()))
             .ok_or(LoadError::Access)?;
+        url = redirect_target(&url, location, original_job.as_deref())?;
     };
     match response.status().as_u16() {
         200..=299 => response_bytes(response)
             .await
             .map_err(|_| LoadError::Network),
-        429 => Err(LoadError::RateLimited(retry_at(
-            response
-                .headers()
-                .get(RETRY_AFTER)
-                .and_then(|value| value.to_str().ok()),
-            linkedin_searches::now(),
-            streak,
-        ))),
-        300..=399 | 401 | 403 | 999 => Err(LoadError::Access),
+        status @ (403 | 429 | 999) => {
+            let until = (status == 429).then(|| {
+                retry_at(
+                    response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok()),
+                    linkedin_searches::now(),
+                    streak,
+                )
+            });
+            let bytes = response_bytes(response).await.unwrap_or_default();
+            Err(blocked_error(&bytes, until))
+        }
+        300..=399 | 401 => Err(LoadError::Access),
         404 => Err(LoadError::Missing),
         410 => Err(LoadError::Gone),
         _ => Err(LoadError::Network),
     }
 }
 
-fn retry_at(header: Option<&str>, now: i64, streak: usize) -> i64 {
+fn blocked_error(bytes: &[u8], until: Option<i64>) -> LoadError {
+    if let Ok(html) = std::str::from_utf8(bytes)
+        && site_alerts::has_captcha(&Document::from(html))
+    {
+        return LoadError::Captcha(until);
+    }
+    until.map_or(LoadError::Access, LoadError::RateLimited)
+}
+
+pub(crate) fn retry_at(header: Option<&str>, now: i64, streak: usize) -> i64 {
     let end = header.and_then(|value| {
         let value = value.trim();
         if value.bytes().all(|byte| byte.is_ascii_digit()) && !value.is_empty() {
@@ -285,6 +340,7 @@ pub(crate) struct SearchResult {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SearchError {
     Failure(&'static str),
+    Captcha(Option<i64>),
     RateLimited(i64),
     Storage(String),
 }
@@ -305,7 +361,7 @@ fn access_wall(doc: &Document) -> bool {
     }) || doc.select("body.authwall, #challenge-form, form[action*='/checkpoint/challenge/'], #login-form").length() > 0
 }
 
-fn canonical_posting(id: &str) -> String {
+pub(crate) fn canonical_posting(id: &str) -> String {
     format!("https://www.linkedin.com/jobs/view/{id}")
 }
 
@@ -375,16 +431,20 @@ async fn collect_pages(
                 Err(ACCESS)
             }
             Err(LoadError::Access) => Err(ACCESS),
+            Err(LoadError::Captcha(until)) => {
+                cooldown = until;
+                Err(CAPTCHA)
+            }
             Err(_) => Err(NETWORK),
         };
         let results = match results {
             Ok(results) => results,
+            Err(CAPTCHA) if items.is_empty() => return Err(SearchError::Captcha(cooldown)),
             Err(message) if items.is_empty() => return Err(message.into()),
             Err(error) => {
-                let access_restricted = error == ACCESS;
                 message = Some(
-                    if access_restricted && cooldown.is_none() {
-                        ACCESS
+                    if error == CAPTCHA || (error == ACCESS && cooldown.is_none()) {
+                        error
                     } else {
                         PARTIAL
                     }
@@ -462,11 +522,12 @@ pub(crate) async fn search(
     checkpoint: &HashSet<String>,
     staged: &HashSet<String>,
     streak: usize,
+    mode: RequestMode,
     mut reset_streak: impl FnMut() -> Result<(), String>,
 ) -> Result<SearchResult, SearchError> {
     let client = client().map_err(|_| SearchError::Failure(NETWORK))?;
     if job_id(&url).is_some() {
-        let mut fetch = move |url| load(client.clone(), url, streak, || true);
+        let mut fetch = move |url| load(client.clone(), url, streak, mode, || true);
         let result = single_posting(url, &mut fetch).await?;
         if streak != 0 {
             reset_streak().map_err(SearchError::Storage)?;
@@ -480,7 +541,7 @@ pub(crate) async fn search(
         staged,
         streak,
         reset_streak,
-        move |url, count| load(client.clone(), url, count, || true),
+        move |url, count| load(client.clone(), url, count, mode, || true),
     )
     .await
 }
@@ -500,6 +561,7 @@ async fn single_posting(
         Err(LoadError::RateLimited(until)) => Err(SearchError::RateLimited(until)),
         Err(LoadError::Network) => Err(NETWORK.into()),
         Err(LoadError::Access) => Err(ACCESS.into()),
+        Err(LoadError::Captcha(until)) => Err(SearchError::Captcha(until)),
         _ => Err(POSTING_UNAVAILABLE.into()),
     }
 }
@@ -565,21 +627,133 @@ mod tests {
             "/authwall",
             "https://example.org/jobs/view/123",
         ] {
-            assert!(redirect_target(&url, location, Some("123")).is_none());
+            assert_eq!(
+                redirect_target(&url, location, Some("123")),
+                Err(LoadError::Access)
+            );
         }
+        assert_eq!(
+            redirect_target(&url, "/captcha?token=x", Some("123")),
+            Err(LoadError::Captcha(None))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_load_during_the_initial_pause_moves_the_background_deadline() {
+        let mut next = None;
+        let start = Instant::now();
+        let mut pending = Box::pin(RequestMode::Scheduled.wait(next));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        wait_for_request(&mut next, RequestMode::Manual, || true)
+            .await
+            .unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        pending.await;
+        assert!((Duration::from_secs(1)..Duration::from_millis(3002)).contains(&start.elapsed()));
+        wait_for_request(&mut next, RequestMode::Scheduled, || true)
+            .await
+            .unwrap();
+        assert!(
+            (Duration::from_secs(60)..Duration::from_millis(63_002)).contains(&start.elapsed())
+        );
+        let manual = Instant::now();
+        wait_for_request(&mut next, RequestMode::Manual, || true)
+            .await
+            .unwrap();
+        assert!(
+            (Duration::from_secs(60)..Duration::from_millis(60_002)).contains(&manual.elapsed())
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancelled_wait_preserves_the_next_request_time() {
         let mut next = None;
-        wait_for_request(&mut next, || true).await.unwrap();
+        wait_for_request(&mut next, RequestMode::Manual, || true)
+            .await
+            .unwrap();
         let expected = next;
         assert!(
-            tokio::time::timeout(Duration::from_secs(1), wait_for_request(&mut next, || true))
-                .await
-                .is_err()
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                wait_for_request(&mut next, RequestMode::Manual, || true)
+            )
+            .await
+            .is_err()
         );
         assert_eq!(next, expected);
+    }
+
+    #[tokio::test]
+    async fn captcha_stops_search_and_posting_before_further_requests() {
+        let wall = b"<form id='captcha-form'></form><div class='no-results'></div>";
+        let url = import_url("https://www.linkedin.com/jobs/view/123", 1).unwrap();
+        let result = single_posting(url.clone(), &mut async |request| {
+            assert_eq!(request, url);
+            Ok(wall.to_vec())
+        })
+        .await;
+        assert!(matches!(result, Err(SearchError::Captcha(None))));
+
+        let search = search_url("Rust", 10).unwrap();
+        let empty = HashSet::new();
+        let first = collect(search.clone(), 10, &empty, &empty, async |_| {
+            Ok(wall.to_vec())
+        })
+        .await;
+        assert!(matches!(first, Err(SearchError::Captcha(None))));
+        let mut calls = 0;
+        let partial = collect(search, 10, &empty, &empty, async |_| {
+            calls += 1;
+            match calls {
+                1 => Ok(format!(
+                    "{}<button class='infinite-scroller__show-more-button'></button>",
+                    card(42, "CAPTCHA Engineer")
+                )
+                .into_bytes()),
+                2 => Ok(wall.to_vec()),
+                _ => panic!("unexpected request after CAPTCHA"),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(partial.rows.len(), 1);
+        assert_eq!(partial.rows[0].url, canonical_posting("42"));
+        assert_eq!(partial.message.as_deref(), Some(CAPTCHA));
+        assert!(!partial.complete);
+        assert!(partial.retry_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn captcha_on_429_preserves_the_deadline_and_previously_received_rows() {
+        let until = retry_at(Some("240"), 1000, 0);
+        let wall = b"<form action='/captcha'></form>";
+        assert_eq!(
+            blocked_error(b"", Some(until)),
+            LoadError::RateLimited(until)
+        );
+        let search = search_url("Rust", 10).unwrap();
+        let empty = HashSet::new();
+        let first = collect(search.clone(), 10, &empty, &empty, async |_| {
+            Err(blocked_error(wall, Some(until)))
+        })
+        .await;
+        assert!(matches!(first, Err(SearchError::Captcha(Some(1240)))));
+        let partial = collect(search, 10, &empty, &empty, async |url| {
+            if url.path() == MORE {
+                return Err(blocked_error(wall, Some(until)));
+            }
+            Ok(format!(
+                "{}<button class='infinite-scroller__show-more-button'></button>",
+                card(42, "Rust")
+            )
+            .into_bytes())
+        })
+        .await
+        .unwrap();
+        assert_eq!(partial.rows.len(), 1);
+        assert_eq!(partial.message.as_deref(), Some(CAPTCHA));
+        assert_eq!(partial.retry_at, Some(1240));
+        assert!(!partial.complete);
     }
 
     #[tokio::test]
@@ -682,14 +856,25 @@ mod tests {
     async fn paginates_and_deduplicates_without_requesting_posting_pages() {
         let mut requests = vec![];
         let mut next = None;
-        let started = Instant::now();
+        RequestMode::Scheduled.wait(next).await;
         let result = collect(
             search_url("Rust", 3).unwrap(),
             3,
             &HashSet::new(),
             &HashSet::new(),
             async |url| {
-                wait_for_request(&mut next, || true).await.unwrap();
+                let started = Instant::now();
+                wait_for_request(&mut next, RequestMode::Scheduled, || true)
+                    .await
+                    .unwrap();
+                if requests.is_empty() {
+                    assert_eq!(started.elapsed(), Duration::ZERO);
+                } else {
+                    assert!(
+                        (Duration::from_secs(60)..Duration::from_millis(63_002))
+                            .contains(&started.elapsed())
+                    );
+                }
                 requests.push(url.to_string());
                 Ok(match url.path() {
                     "/jobs/search/" => format!(
@@ -714,7 +899,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(requests.len(), 3);
-        assert!((Duration::from_secs(120)..Duration::from_secs(121)).contains(&started.elapsed()));
         assert_eq!(result.message, None);
         let jobs = result.rows;
         assert_eq!(

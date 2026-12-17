@@ -132,3 +132,28 @@ test("ignores repeated clicks and replies arriving after navigation", async t =>
   await view.find("Save analysis").onclick();
   assert.equal(view.calls.length, 1);
 });
+
+test("a saved Telegram post gets linked details before analysis and keeps them only when selected", async t => {
+  const source = {url:"https://t.me/example_jobs/42", description:"PHP Developer", analysis:"First"};
+  const details = source.description + "\n\nMore details from the job page";
+  const view = screen(t, command => {
+    if (command === "telegram_vacancy_details") return details;
+    if (command === "ai_analyze_vacancy") return {analysis:"Updated"};
+  }, {sources:[source]});
+  await view.find("Run analysis again").onclick();
+  assert.deepEqual(view.calls[0], ["telegram_vacancy_details", {id:17}]);
+  assert.equal(view.calls[1][1].posting.description, "Reviewed notes\n\n" + details);
+  const accept = view.box("Append job details");
+  assert.equal(accept.checked, false);
+  accept.checked = true;
+  await view.find("Save analysis").onclick();
+  assert.deepEqual(view.calls[2], ["save_vacancy_analysis", {id:17, analysis:"Updated", suggestions:{telegramDescription:details}}]);
+});
+
+test("an unavailable Telegram detail page leaves the original text usable", async t => {
+  const view = screen(t, command => command === "telegram_vacancy_details" ? null : {analysis:"Original only"},
+    {sources:[{url:"https://t.me/example_jobs/1", description:"Original"}]});
+  await view.find("Run analysis").onclick();
+  assert.equal(view.calls[1][1].posting.description, "Reviewed notes\n\nOriginal");
+  assert.equal(view.find("Append job details"), undefined);
+});

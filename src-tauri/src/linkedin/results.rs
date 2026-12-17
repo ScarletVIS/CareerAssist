@@ -124,6 +124,9 @@ pub(super) fn search_page(
 ) -> Result<SearchPage, &'static str> {
     let html = std::str::from_utf8(bytes).map_err(|_| FORMAT)?;
     let doc = Document::from(html);
+    if site_alerts::has_captcha(&doc) {
+        return Err(CAPTCHA);
+    }
     if access_wall(&doc) {
         return Err(ACCESS);
     }

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {setupAutoApply} from "./auto-apply-view.mjs";
 
+const reviewedContacts = {name: "Demo", email: "contact@example.org"};
+
 test("website submissions require review and confirmation, and pausing keeps edits", async t => {
   const {open, actions, rules, pause, refresh} = await setupAutoApply(t);
   const flow = open("external");
@@ -12,21 +14,21 @@ test("website submissions require review and confirmation, and pausing keeps edi
   await flow.next();
   const origins = flow.find(item => item.placeholder === "https://careers.example.com");
   origins.value = "\n  https://jobs.example.org  \nhttps://work.example.org";
-  flow.find(item => item.type === "email").value = " contact@example.org ";
-  flow.find(item => item.tag === "textarea" && item !== origins).value = " See my CV ";
+  assert.equal(flow.find(item => item.type === "email" || item.autocomplete === "name"), undefined);
+  assert.equal(flow.find(item => item.tag === "textarea" && item !== origins), undefined);
   const limit = flow.find(item => item.type === "number");
   limit.value = "6";
   await flow.next();
   assert.deepEqual(actions, []);
   assert.ok(flow.find(item => item.textContent === "https://jobs.example.org\nhttps://work.example.org"));
   assert.ok(flow.find(item => item.textContent === "Demo · contact@example.org"));
-  assert.ok(flow.find(item => item.textContent === "See my CV"));
+  assert.ok(flow.find(item => item.textContent?.includes("AI will write a new letter for each job")));
   flow.button("Back").onclick();
   assert.equal(flow.find(item => item.type === "number").value, "6");
   await flow.next();
   assert.deepEqual(actions, []);
   await flow.button("Enable automatic submissions").onclick();
-  assert.deepEqual(actions, [["external_apply_save", {rule: {...original, enabled: true, email: "contact@example.org", letter: "See my CV",
+  assert.deepEqual(actions, [["external_apply_save", {reviewedContacts, rule: {...original, enabled: true,
     origins: ["https://jobs.example.org", "https://work.example.org"], dailyLimit: 6}}]]);
   assert.equal(pause("telegram"), undefined);
   await open("external").next();
@@ -35,7 +37,7 @@ test("website submissions require review and confirmation, and pausing keeps edi
   assert.equal(actions.length, 1);
   assert.ok(flow.find(item => item.tag === "dd" && item.textContent === "9"));
   await flow.button("Save changes").onclick();
-  assert.deepEqual(actions.at(-1), ["external_apply_save", {rule: {...actions[0][1].rule, dailyLimit: 9}}]);
+  assert.deepEqual(actions.at(-1), ["external_apply_save", {reviewedContacts, rule: {...actions[0][1].rule, dailyLimit: 9}}]);
   await pause("external").onclick();
   assert.deepEqual(actions.at(-1), ["external_apply_pause", undefined]);
   await refresh("external");
@@ -79,7 +81,7 @@ test("large search and résumé selectors keep distant saved choices without cre
   await flow.next();
   assert.ok(flow.find(item => item.textContent === "Any employer site linked for applications in the posting"));
   await flow.button("Enable automatic submissions").onclick();
-  assert.deepEqual(actions, [["external_apply_save", {rule: expected}]]);
+  assert.deepEqual(actions, [["external_apply_save", {reviewedContacts, rule: expected}]]);
 });
 
 test("a failed source or résumé lookup does not hide the pause action", async t => {
@@ -89,4 +91,48 @@ test("a failed source or résumé lookup does not hide the pause action", async 
     assert.deepEqual(actions, [["external_apply_pause", undefined]]);
     assert.equal(pause("external"), undefined);
   }
+});
+
+test("missing profile contacts block website confirmation without blocking Telegram", async t => {
+  const {open, actions} = await setupAutoApply(t, {contacts: null});
+  const flow = open("external");
+  await flow.next();
+  assert.ok(flow.button("Open profile"));
+  assert.ok(flow.button("Review settings").disabled);
+  await flow.next();
+  assert.equal(flow.button("Enable automatic submissions"), undefined);
+  flow.button("Back").onclick();
+  const telegram = open("telegram");
+  await telegram.next();
+  assert.equal(telegram.button("Review settings").disabled, false);
+  assert.deepEqual(actions, []);
+});
+
+test("filters and provider reach confirmation without sending a prompt or copying credentials into the rule", async t => {
+  const {open, actions} = await setupAutoApply(t, {
+    aiPreferences: {provider: "ollama", models: {ollama: "fixture"}}, letterProvider: null,
+  });
+  const flow = open("external");
+  flow.find(item => item.max === "100").value = "70";
+  flow.button("Rust").onclick();
+  const skills = flow.find(item => item.placeholder === "PHP, Laravel");
+  assert.equal(skills.value, "Rust");
+  skills.value += ", SQL, rust";
+  skills.oninput();
+  assert.equal(flow.button("SQL").attributes["aria-pressed"], "true");
+  flow.find(item => item.placeholder === "Internship, on-site").value = "Internship, junior";
+  await flow.next();
+  assert.equal(flow.button("Generate with AI"), undefined);
+  assert.ok(flow.find(item => item.textContent?.includes("Requests run locally")));
+  await flow.next();
+  for (const text of ["70%", "rust, SQL", "Internship, junior", "AI cover letter"]) {
+    assert.ok(flow.find(item => item.textContent === text));
+  }
+  assert.ok(flow.find(item => item.tag === "dd" && item.textContent.includes("Ollama")));
+  assert.deepEqual(actions, []);
+  await flow.button("Enable automatic submissions").onclick();
+  const {rule} = actions[0][1];
+  assert.deepEqual(rule.filters, {minMatch: 70, keySkills: ["rust", "SQL"], exclude: ["Internship", "junior"]});
+  assert.equal(rule.letterProvider, "ollama");
+  for (const key of ["email", "name", "letter", "model", "apiKey"]) assert.ok(!(key in rule));
 });

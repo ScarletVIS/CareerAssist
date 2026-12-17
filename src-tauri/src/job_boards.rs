@@ -206,6 +206,13 @@ impl<'a> Source<'a> {
     }
 }
 
+pub(crate) fn talanto_posting(url: &Url, bytes: &[u8]) -> Option<Listing> {
+    let Target::Card(card) = target(Provider::Talanto, url.as_str(), 1).ok()? else {
+        return None;
+    };
+    talanto::read_card(&card, bytes).ok()
+}
+
 fn read_card(url: &Url, bytes: &[u8]) -> Result<Listing, FetchError> {
     let html = std::str::from_utf8(bytes).map_err(|_| FetchError::Failed(FORMAT.into()))?;
     let mut row = job_postings(url, html, "", 1)

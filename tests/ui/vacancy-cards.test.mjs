@@ -532,34 +532,6 @@ test("an empty active collection links directly to archived vacancies", async t 
   assert.equal(find("Show").children[0].value, "archived");
 });
 
-test("reversing a vertical wheel gesture on Linux stops the old vacancy scroll", t => {
-  globalThis.document = {createElement: tag => new Element(tag)};
-  const stops = [];
-  globalThis.window = {navigator: {userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15"},
-    scrollY: 640, scrollTo: position => stops.push(position)};
-  t.after(() => { delete globalThis.document; delete globalThis.window; });
-  const {element} = createVacancyCollection({lang: "en", layout: "list", filters: {query: ""}});
-  const results = element.descendants().find(node => node.attributes.role === "region");
-  const wheel = (deltaY, fields = {}) => {
-    const event = Object.assign(new Event("wheel", {cancelable: true}), {deltaY, deltaX: 0, ...fields});
-    assert.equal(results.dispatchEvent(event), true);
-  };
-
-  wheel(40);
-  wheel(60);
-  wheel(-40, {deltaX: 80});
-  wheel(-40, {ctrlKey: true});
-  wheel(-40, {shiftKey: true});
-  assert.deepEqual(stops, []);
-  wheel(-40);
-  wheel(-20);
-  assert.deepEqual(stops, [{top: 640, behavior: "instant"}]);
-  window.scrollY = 571;
-  wheel(25);
-  assert.deepEqual(stops.at(-1), {top: 571, behavior: "instant"});
-  assert.equal(stops.length, 2);
-});
-
 test("source badges group corresponding domains and keep unrelated hosts distinct", () => {
   assert.equal(vacancySource({source:"spb.hh.ru"}, "en").key, "hh");
   assert.equal(vacancySource({source:"www.t.me"}, "en").icon, "telegram");

@@ -1,4 +1,5 @@
 //! Text-only, user-initiated calls. Endpoints are fixed by the application.
+use super::TokenUsage;
 use reqwest::{Client, RequestBuilder, Response, StatusCode, header::HeaderValue, redirect};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -118,11 +119,29 @@ fn claude_request(
 struct ClaudeReply {
     content: Vec<Value>,
     stop_reason: String,
+    #[serde(default)]
+    usage: Value,
 }
 
-fn claude_text(bytes: &[u8]) -> Result<String, String> {
+// Claude API and Claude Code both report cache reads and writes separately
+// from ordinary input. Ignore malformed counters without losing a valid reply.
+pub(super) fn claude_usage(usage: &Value) -> Option<TokenUsage> {
+    let mut input = usage["input_tokens"].as_u64()?;
+    for field in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+        if !usage[field].is_null() {
+            input = input.checked_add(usage[field].as_u64()?)?;
+        }
+    }
+    Some(TokenUsage {
+        input,
+        output: usage["output_tokens"].as_u64()?,
+    })
+}
+
+fn claude_text(bytes: &[u8], usage: &mut Option<TokenUsage>) -> Result<String, String> {
     let reply: ClaudeReply = serde_json::from_slice(bytes)
         .map_err(|_| "Некорректный ответ Claude. / Invalid response from Claude.".to_string())?;
+    *usage = claude_usage(&reply.usage);
     if reply.stop_reason == "refusal" {
         return Err("Claude отклонил запрос. / Claude declined the request.".into());
     }
@@ -143,9 +162,10 @@ pub(super) async fn claude(
     model: &str,
     api_key: &str,
     output_tokens: u32,
+    usage: &mut Option<TokenUsage>,
 ) -> Result<String, String> {
     let request = claude_request(&client()?, prompt, model, api_key, output_tokens)?;
-    claude_text(&send(request, Service::Claude).await?)
+    claude_text(&send(request, Service::Claude).await?, usage)
 }
 
 /// Ollama resolves an explicit source suffix locally and rejects remote model aliases.
@@ -190,6 +210,10 @@ struct OllamaReply {
     message: OllamaMessage,
     done: bool,
     done_reason: Option<String>,
+    #[serde(default)]
+    prompt_eval_count: Value,
+    #[serde(default)]
+    eval_count: Value,
 }
 
 #[derive(Deserialize)]
@@ -198,9 +222,14 @@ struct OllamaMessage {
     content: String,
 }
 
-fn ollama_text(bytes: &[u8]) -> Result<String, String> {
+fn ollama_text(bytes: &[u8], usage: &mut Option<TokenUsage>) -> Result<String, String> {
     let reply: OllamaReply = serde_json::from_slice(bytes)
         .map_err(|_| "Некорректный ответ Ollama. / Invalid response from Ollama.".to_string())?;
+    *usage = reply
+        .prompt_eval_count
+        .as_u64()
+        .zip(reply.eval_count.as_u64())
+        .map(|(input, output)| TokenUsage { input, output });
     if !reply.done
         || reply.message.role != "assistant"
         || reply
@@ -225,9 +254,10 @@ pub(super) async fn ollama(
     prompt: &str,
     model: &str,
     output_tokens: u32,
+    usage: &mut Option<TokenUsage>,
 ) -> Result<String, String> {
     let request = ollama_request(&client()?, prompt, model, output_tokens)?;
-    ollama_text(&send(request, Service::Ollama).await?)
+    ollama_text(&send(request, Service::Ollama).await?, usage)
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ import {openCvImport} from "./components/cv-import.mjs";
 import {createExperienceChat} from "./components/experience-ai.mjs";
 import {bindBackupDialog} from "./components/backup-dialog.mjs";
 import {bindUpdateDialog} from "./components/updates.mjs";
-import {bindTaskNotifications} from "./components/task-notifications.mjs";
+import {bindTaskNotifications, siteNotification} from "./components/task-notifications.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
 import {renderExperience} from "./components/experience.mjs";
 import {editCaseDetails} from "./components/case-details.mjs";
@@ -83,6 +83,12 @@ const taskNotifications = bindTaskNotifications({
   trigger: byId("task-notifications"), dialog: byId("task-notifications-dialog"), getLanguage: () => lang,
 });
 let collectionRevision = 0;
+const siteAlerts = new window.__TAURI__.core.Channel();
+siteAlerts.onmessage = alert => {
+  const notification = siteNotification(alert, openTaskPage);
+  if (notification) taskNotifications.push(notification);
+};
+invoke("listen_site_alerts", {channel: siteAlerts}).catch(console.error);
 
 function collectionNotifier() {
   const revision = collectionRevision;
@@ -388,7 +394,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       openSettings: () => navigate("settings", "gmail")})
       .then(reload => { if (isCurrent()) refreshGmail = reload; }).catch(showError);
   } else if (page === "auto-apply") {
-    renderAutoApply({...context, openSources: () => navigate("scheduled-search"),
+    renderAutoApply({...context, settings, openSources: () => navigate("scheduled-search"),
+      onSourceAdded: () => { void syncScheduledSources(); },
+      openProfile: () => navigate("profile"), openSettings: () => navigate("settings", "ai"),
       openResumes: () => navigate("documents")}).then(refreshView => {
       if (isCurrent()) refreshAutoApplyView = refreshView;
     }).catch(showError);
@@ -426,6 +434,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       addedSourceKey, sectionNavigation, onImported: refreshScheduledVacancies,
       onAnalysisChanged: syncScheduledSources,
       onScanComplete({source, found, imported, linkedinReady, error}) {
+        // CAPTCHA already has a dedicated notification, including for background checks.
+        if (["hh", "linkedin"].includes(source.provider) && error?.includes("CAPTCHA")) return;
         const title = error ? ["Ошибка проверки источника", "Source check reported an error"]
           : ["Проверка источника завершена", "Source check complete"];
         const name = lang => source.name || scheduledQueryLabel(source, lang);
@@ -686,7 +696,7 @@ async function syncScheduledSources() {
         detail: [`Добавлено — ${imported}`, `Added — ${imported}`], open: () => navigate("vacancies")});
       for (const {id, name, count} of linkedinReady) {
         notifyCollection({title: ["Новые вакансии LinkedIn на проверку", "New LinkedIn vacancies ready for review"],
-          detail: [`${name} · Новых — ${count}`, `${name} · New — ${count}`], open: () => navigate("linkedin-inbox", id)});
+          detail: [`${name || "Рекомендации LinkedIn"} · Новых — ${count}`, `${name || "LinkedIn recommendations"} · New — ${count}`], open: () => navigate("linkedin-inbox", id)});
       }
       if (imported) await refreshScheduledVacancies();
     } catch (error) {
@@ -995,6 +1005,7 @@ async function reportHhError(error, revision) {
     // conversations with that summary when switching views during a request.
     if (refreshView === refreshHh) return refreshView(cached, error);
   }
+  if (String(error).includes("CAPTCHA")) return;
   taskNotifications.push({title: ["Не удалось проверить hh.ru", "Could not check hh.ru"],
     detail: [providerError(error, "ru"), providerError(error, "en")], open: () => navigate("settings", "hh")});
 }
@@ -1032,7 +1043,7 @@ function startApplicationScheduler(channel, command) {
     if (running) return;
     running = true;
     try {
-      const sent = await invoke(command);
+      const sent = await invoke(command, {options: vacancyAnalysisOptions(settings.aiPreferences), language: lang});
       if (sent > 0) {
         await Promise.all([refreshScheduledVacancies(), refreshReminders()]);
         refreshOpenTracker();

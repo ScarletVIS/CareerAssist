@@ -1,5 +1,7 @@
 //! Reads vacancy data embedded in the public hh.ru search and posting pages.
 use crate::boards::{Listing, plain, response_bytes};
+use crate::browser_engine::Provider;
+use crate::site_alerts::{self, Action};
 use crate::store::intake::Metadata;
 use dom_query::Document;
 use reqwest::{Client, RequestBuilder, StatusCode, Url, redirect, retry};
@@ -14,6 +16,7 @@ const FORMAT: &str =
     "Не удалось прочитать публичную страницу hh.ru. / Could not read the public hh.ru page.";
 const NETWORK: &str = "Не удалось связаться с hh.ru. / Could not connect to hh.ru.";
 const ACCESS: &str = "hh.ru ограничил доступ к публичной странице. Откройте её на hh.ru или повторите позже. / hh.ru restricted access to the public page. Open it on hh.ru or try again later.";
+pub(crate) const CAPTCHA: &str = "hh.ru запросил CAPTCHA. Загрузка остановлена. Пройдите проверку на hh.ru вручную. / hh.ru requested a CAPTCHA. Loading stopped. Complete the check manually on hh.ru.";
 
 struct Query {
     url: Url,
@@ -401,20 +404,13 @@ impl Vacancy {
 fn listings(query: &Query, bytes: &[u8], limit: usize) -> Result<Vec<Listing>, String> {
     let html = std::str::from_utf8(bytes).map_err(|_| FORMAT)?;
     let doc = Document::from(html);
+    if site_alerts::has_captcha(&doc) {
+        return Err(CAPTCHA.into());
+    }
     // HTML template content is in a separate fragment. Decode its HTML entities once
     // before parsing the embedded JSON, keeping descriptions encoded for plain().
     let template = doc.select("template#HH-Lux-InitialState").html();
-    let Some((_, body)) = template.split_once('>') else {
-        return Err(if doc
-            .select("form[action*='captcha'], input[name='captchaText']")
-            .exists()
-        {
-            ACCESS
-        } else {
-            FORMAT
-        }
-        .into());
-    };
+    let (_, body) = template.split_once('>').ok_or(FORMAT)?;
     let json = Document::fragment(body.strip_suffix("</template>").ok_or(FORMAT)?).text();
     if let Some(id) = query.vacancy {
         #[derive(Deserialize)]
@@ -459,13 +455,46 @@ fn listings(query: &Query, bytes: &[u8], limit: usize) -> Result<Vec<Listing>, S
         .collect())
 }
 
+fn blocked_message(bytes: &[u8], fallback: String) -> String {
+    if let Ok(html) = std::str::from_utf8(bytes)
+        && site_alerts::has_captcha(&Document::from(html))
+    {
+        return CAPTCHA.into();
+    }
+    fallback
+}
+
 async fn fetch(app: &AppHandle, query: Query, limit: u32) -> Result<Vec<Listing>, String> {
     let request = request(&query)?;
     let permit = crate::source_requests::HH.acquire().await?;
     let response = request.send().await.map_err(|_| NETWORK)?;
-    permit.check(&response, app)?;
-    if !response.status().is_success() {
-        return Err(response_error(response.status()));
+    // Persist Retry-After even when the body also requires manual verification.
+    let check = permit.check(&response, app);
+    let status = response.status();
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+    ) {
+        let fallback = check.err().unwrap_or_else(|| response_error(status));
+        let bytes = response_bytes(response).await.unwrap_or_default();
+        return Err(blocked_message(&bytes, fallback));
+    }
+    check?;
+    if !status.is_success() {
+        if status.is_redirection()
+            && let Some(target) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|location| query.url.join(location).ok())
+            && target
+                .domain()
+                .is_some_and(|host| host == "hh.ru" || host.ends_with(".hh.ru"))
+            && target.path().split('/').any(|part| part == "captcha")
+        {
+            return Err(CAPTCHA.into());
+        }
+        return Err(response_error(status));
     }
     listings(&query, &response_bytes(response).await?, limit as usize)
 }
@@ -484,7 +513,11 @@ pub(crate) async fn headhunter_vacancies(
     input: String,
     limit: u32,
 ) -> Result<Vec<Listing>, String> {
-    fetch(&app, endpoint(&input, limit)?, limit).await
+    let result = fetch(&app, endpoint(&input, limit)?, limit).await;
+    if result.as_ref().is_err_and(|message| message == CAPTCHA) {
+        site_alerts::captcha(&app, Provider::Hh, Action::Import);
+    }
+    result
 }
 
 #[cfg(test)]

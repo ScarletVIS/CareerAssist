@@ -324,19 +324,6 @@ async fn run(
             }
         },
         |url, processed, total| async move {
-            let request = if let ScanMode::Source { stop, .. } = mode {
-                stop.phase(CheckPhase::WaitingAnalysis);
-                let Some(request) = stop.analysis_slot(queues, force).await else {
-                    return Err(PostError::Cancelled);
-                };
-                if !stop.uses_current_analysis_settings() {
-                    return Err(PostError::Cancelled);
-                }
-                stop.report_analysis(processed, total);
-                request
-            } else {
-                queues.analysis_slot(force).await
-            };
             let Some(original) = with_db(app.state(), |conn| {
                 if mode.cancelled() {
                     return Ok(None);
@@ -351,7 +338,37 @@ async fn run(
                     Ok(PostResult::Existing)
                 };
             };
-            let analysis = analyze_telegram(app, options, &original, language).await;
+            // Resolve the optional page without holding a DB lock or a model slot.
+            let mut posting = original.clone();
+            if let ScanMode::Source { stop, .. } = mode {
+                if !stop.uses_current_analysis_settings() {
+                    return Err(PostError::Cancelled);
+                }
+                stop.report_companies(processed, total);
+            }
+            telegram::details::enrich(app, &mut posting, force).await;
+            let request = if let ScanMode::Source { stop, .. } = mode {
+                stop.phase(CheckPhase::WaitingAnalysis);
+                let Some(request) = stop.analysis_slot(queues, force).await else {
+                    return Err(PostError::Cancelled);
+                };
+                if !stop.uses_current_analysis_settings() {
+                    return Err(PostError::Cancelled);
+                }
+                stop.report_analysis(processed, total);
+                request
+            } else {
+                queues.analysis_slot(force).await
+            };
+            // A parallel job-board scan can have imported it in the meantime.
+            if !with_db(app.state(), |conn| {
+                Ok(channels::pending_draft(conn, check, &url)?.as_ref() == Some(&original))
+            })
+            .map_err(PostError::Stop)?
+            {
+                return Ok(PostResult::Existing);
+            }
+            let analysis = analyze_telegram(app, options, &posting, language).await;
             drop(request);
             let analysis = match analysis {
                 Ok(result) => result,

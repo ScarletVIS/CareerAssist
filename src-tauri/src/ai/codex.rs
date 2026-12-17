@@ -1,5 +1,5 @@
 //! Text-only sessions in the official Codex CLI's stdio app-server.
-use super::cli;
+use super::{TokenUsage, cli};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, io, path::Path, process::Stdio, time::Duration};
@@ -251,6 +251,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
         prompt: String,
         cwd: &Path,
         model: Option<&str>,
+        usage: &mut Option<TokenUsage>,
     ) -> Result<String, String> {
         self.initialize_signed_in().await?;
         let servers = self
@@ -288,6 +289,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
                 continue;
             }
             match msg["method"].as_str() {
+                Some("thread/tokenUsage/updated") => {
+                    // Each request starts a fresh ephemeral thread. Its cumulative
+                    // counts already include cached input and reasoning output.
+                    let total = &params["tokenUsage"]["total"];
+                    if let (Some(input), Some(output)) = (
+                        total["inputTokens"].as_u64(),
+                        total["outputTokens"].as_u64(),
+                    ) {
+                        *usage = Some(TokenUsage { input, output });
+                    }
+                }
                 Some("item/completed") => {
                     let item = &params["item"];
                     if item["type"] == "agentMessage"
@@ -402,12 +414,13 @@ pub(super) async fn generate(
     prompt: String,
     state_dir: &Path,
     model: Option<&str>,
+    usage: &mut Option<TokenUsage>,
 ) -> Result<String, String> {
     let cwd = tempfile::tempdir().map_err(|_| START)?;
     let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
     let result = timeout(
         Duration::from_secs(120),
-        protocol.run(prompt, cwd.path(), model),
+        protocol.run(prompt, cwd.path(), model, usage),
     )
     .await;
     drop(protocol);
@@ -452,6 +465,15 @@ mod tests {
             json!({"id":3,"result":{"data":[],"nextCursor":null}}),
             json!({"id":4,"result":session}),
             json!({"id":5,"result":{"turn":{"id":"one"}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t",
+                "tokenUsage":{"total":{"inputTokens":5,"outputTokens":1}}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t",
+                "tokenUsage":{"total":{"inputTokens":30,"cachedInputTokens":8,"outputTokens":9,"reasoningOutputTokens":4},
+                              "last":{"inputTokens":25,"outputTokens":8}}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"other",
+                "tokenUsage":{"total":{"inputTokens":900,"outputTokens":900}}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t",
+                "tokenUsage":{"total":{"inputTokens":-2,"outputTokens":12}}}}),
             json!({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"commentary","text":"Working"}}}),
             json!({"method":"item/completed","params":{"threadId":"other","item":{"type":"agentMessage","text":"Other session"}}}),
             json!({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","phase":"final_answer","text":"Revised résumé"}}}),
@@ -468,8 +490,14 @@ mod tests {
                 input: &mut requests,
                 output: BufReader::new(wire.as_bytes()),
             };
+            let mut usage = None;
             let answer = protocol
-                .run("Synthetic application".into(), Path::new("empty"), model)
+                .run(
+                    "Synthetic application".into(),
+                    Path::new("empty"),
+                    model,
+                    &mut usage,
+                )
                 .await;
             let lines: Vec<Value> = String::from_utf8(requests)
                 .unwrap()
@@ -482,6 +510,7 @@ mod tests {
                 .unwrap();
             assert_eq!(start["params"].get("model").and_then(Value::as_str), model);
             if model == Some("unavailable-model") {
+                assert_eq!(usage, None);
                 assert_eq!(answer.unwrap_err(), MODEL_MISMATCH);
                 assert!(lines.iter().all(|line| line["method"] != "turn/start"));
                 assert!(
@@ -492,6 +521,13 @@ mod tests {
                 continue;
             }
             assert_eq!(answer.unwrap(), "Revised résumé");
+            assert_eq!(
+                usage,
+                Some(TokenUsage {
+                    input: 30,
+                    output: 9
+                })
+            );
             assert_eq!(
                 lines.last().unwrap()["params"]["input"][0]["text"],
                 "Synthetic application"

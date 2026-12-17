@@ -160,19 +160,6 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
   results.tabIndex = -1;
   results.setAttribute("role", "region");
   results.setAttribute("aria-label", tr("Результаты поиска вакансий", "Vacancy results"));
-  const viewport = globalThis.window;
-  if (viewport?.navigator.userAgent.includes("Linux")) {
-    let direction = 0;
-    results.addEventListener("wheel", event => {
-      if (event.defaultPrevented || event.ctrlKey || event.shiftKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
-      const nextDirection = Math.sign(event.deltaY);
-      if (direction && nextDirection !== direction) {
-        // Stop WebKitGTK's in-flight animation before it handles the reverse wheel input.
-        viewport.scrollTo({top: viewport.scrollY, behavior: "instant"});
-      }
-      direction = nextDirection;
-    }, {passive: true});
-  }
   const pagination = createPagination({
     lang, label: tr("Страницы вакансий", "Vacancy pages"),
     onPageChange: start => load({start, scroll: true}),

@@ -1,5 +1,7 @@
 const copy = {
   updates: ["Обновления CareerAssist", "CareerAssist updates"],
+  whatsNew: ["Что нового в CareerAssist", "What’s new in CareerAssist"],
+  releaseNotes: ["Список изменений", "Release notes"],
   checkUpdates: ["Проверить обновления", "Check for updates"],
   viewUpdate: ["Посмотреть", "View update"],
   deferUpdate: ["Отложить эту версию", "Defer this version"],
@@ -7,7 +9,7 @@ const copy = {
   prepareUpdate: ["Установить…", "Install…"],
   confirmUpdate: ["Установить и перезапустить", "Install and restart"],
   currentVersion: ["Установлена версия", "Installed version"],
-  availableVersion: ["Доступна версия", "Version available"],
+  availableVersion: ["Доступна версия", "Available version"],
   checkingUpdate: ["Проверяем обновления…", "Checking for updates…"],
   upToDate: ["Установлена актуальная версия.", "You have the latest version."],
   noUpdateChannel: ["Для этой сборки канал обновлений не настроен.", "This build has no update channel configured."],

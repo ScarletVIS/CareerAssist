@@ -50,7 +50,7 @@ function screen(t, respond) {
   return {dialog, find, input, edit, calls, saves};
 }
 
-function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, projects:{}}, resolveSavedQuestion, preferences) {
+function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, projects:{}, choices:[]}, resolveSavedQuestion, preferences) {
   const documentBefore = globalThis.document;
   globalThis.document = {createElement: tag => new Element(tag)};
   t.after(() => { globalThis.document = documentBefore; });
@@ -343,6 +343,99 @@ test("can review without answering and retains edits through screen changes and 
   assert.equal(view.find("Review draft").hidden, true);
 });
 
+const savedChoices = [
+  {key:"saved:1", id:1, kind:"workplace", title:"Engineer", company:"Studio", startMonth:"2022-01", workplaceId:null},
+  {key:"saved:2", id:2, kind:"workplace", title:"Lead", company:"Lab", startMonth:"", workplaceId:null},
+  {key:"saved:3", id:3, kind:"project", title:"Search", company:"", startMonth:"", workplaceId:1},
+  {key:"saved:4", id:4, kind:"project", title:"Search", company:"", startMonth:"", workplaceId:2},
+];
+
+test("a case-only chat offers saved experience and saves just the chosen project after reopening", async t => {
+  const matches = {workplaces:{}, projects:{}, choices:savedChoices};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:1}
+    : {draft:{cases:[{title:"Deployments"}]}, questions:[]}, undefined, matches);
+  view.edit("I automated deployments");
+  await view.submit();
+  const reopened = view.reopen();
+  await reopened.ready;
+  await reopened.choose(1);
+  await reopened.find("Review draft").onclick();
+  const workplace = reopened.find("Workplace").children[0];
+  const project = reopened.find("Project").children[0];
+  assert.deepEqual(workplace.children.map(o => o.textContent), ["Unspecified", "Engineer · Studio · 2022-01", "Lead · Lab"]);
+  assert.deepEqual(project.children.map(o => o.textContent), ["Unspecified", "Search · Studio", "Search · Lab"]);
+  workplace.value = "saved:1";
+  project.value = "saved:4";
+  project.onchange();
+  assert.equal(workplace.disabled, true);
+  assert.equal(workplace.value, "saved:2");
+  project.value = "";
+  project.onchange();
+  assert.equal(workplace.disabled, false);
+  assert.equal(workplace.value, "saved:1");
+  project.value = "saved:4";
+  project.onchange();
+  await reopened.find("Save selected").onclick();
+  const [command, args] = reopened.calls.at(-1);
+  assert.equal(command, "experience_chat_apply");
+  assert.deepEqual(args.draft.workplaces, []);
+  assert.deepEqual(args.draft.projects, []);
+  assert.equal(args.draft.cases[0].projectKey, "saved:4");
+  assert.equal(args.draft.cases[0].workplaceKey, undefined);
+  assert.deepEqual(args.matches.choices, [savedChoices[3]]);
+  assert.ok(reopened.find("Records added — 1."));
+});
+
+test("new projects and achievements can reference saved workplaces alongside draft records", async t => {
+  const matches = {workplaces:{w:1}, projects:{p:3}, choices:savedChoices,
+    suggestedLinks:{projects:{1:{workplaceKey:"saved:1"}}}};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:2}
+    : {draft:{
+      workplaces:[{key:"w", title:"Engineer", company:"Studio"}],
+      projects:[{key:"p", title:"Search", workplaceKey:"w"}, {key:"new", title:"Builds"}],
+      achievements:[{title:"Faster builds", projectKey:"p"}],
+    }, questions:[]}, undefined, matches);
+  view.edit("Faster builds");
+  await view.submit();
+  await view.find("Review draft").onclick();
+  const [owner, workplace] = [...view.element.walk()].filter(n => n.textContent === "Workplace").map(n => n.children[0]);
+  const project = view.find("Project").children[0];
+  assert.equal(owner.children.length, 3);
+  assert.equal(owner.value, "saved:1");
+  assert.equal(project.children.length, 4);
+  assert.equal(project.value, "saved:3");
+  assert.equal(workplace.value, "saved:1");
+  project.value = "";
+  project.onchange();
+  owner.value = "saved:2";
+  workplace.value = "saved:1";
+  await view.find("Save selected").onclick();
+  const [, args] = view.calls.at(-1);
+  assert.equal(args.draft.projects.length, 1);
+  assert.equal(args.draft.projects[0].workplaceKey, "saved:2");
+  assert.equal(args.draft.achievements[0].workplaceKey, "saved:1");
+  assert.equal(args.draft.achievements[0].projectKey, undefined);
+  assert.deepEqual(args.matches.choices, savedChoices.slice(0, 2));
+});
+
+test("returning to an untouched review reloads saved options without replacing later edits", async t => {
+  const matches = {workplaces:{}, projects:{}, choices:[]};
+  const view = experienceScreen(t, () => ({draft:{cases:[{title:"Deployments"}]}, questions:[]}), undefined, matches);
+  view.edit("I automated deployments");
+  await view.submit();
+  await view.find("Review draft").onclick();
+  assert.equal(view.find("Workplace").children[0].children.length, 1);
+  matches.choices = savedChoices;
+  await view.activate("en");
+  assert.equal(view.find("Workplace").children[0].children.length, 3);
+  const project = view.find("Project").children[0];
+  project.value = "saved:4";
+  project.onchange();
+  [...view.element.walk()].find(node => node.attributes["aria-label"] === "Experience records").onchange();
+  await view.activate("en");
+  assert.equal(view.find("Project").children[0].value, "saved:4");
+});
+
 test("a case inherits the workplace of the project selected in the review", async t => {
   const view = experienceScreen(t, command => {
     if (command === "experience_chat_apply") return {added:5};
@@ -361,38 +454,102 @@ test("a case inherits the workplace of the project selected in the review", asyn
   assert.equal(workplace.disabled, true);
   project.value = "p2";
   project.onchange();
+  assert.equal(workplace.value, "w2");
+  const lead = view.find("Lead · Lab").parent.children[0];
+  lead.checked = false;
+  lead.onchange();
+  assert.equal(workplace.value, "");
+  lead.checked = true;
+  lead.onchange();
+  assert.equal(workplace.value, "w2");
   await view.find("Save selected").onclick();
   const [, {draft:{cases}}] = view.calls.at(-1);
   assert.equal(cases[0].projectKey, "p2");
   assert.equal(cases[0].workplaceKey, undefined);
 });
 
-test("the chat marks existing experience and keeps the project owner when saving a new case", async t => {
+test("the chat shows only the new case and preselects its saved project and workplace", async t => {
   const workplace = {key:"w1", title:"Engineer", company:"Studio", description:"AI phrasing"};
-  const project = {key:"p1", title:"Search", workplaceKey:"w1"};
-  const matches = {workplaces:{w1:11}, projects:{p1:12}};
-  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:1, existing:2}
+  const project = {key:"p1", title:"Сёрч", workplaceKey:"w1"};
+  const matches = {workplaces:{w1:1}, projects:{p1:3}, choices:savedChoices};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:1}
     : {draft:{workplaces:[workplace], projects:[project], cases:[{title:"Faster releases", projectKey:"p1"}]}, questions:[]},
   undefined, matches);
   view.edit("I automated deployments for the Search project at Studio.");
   await view.submit();
   await view.find("Review draft").onclick();
   assert.deepEqual(view.calls.at(-1), ["experience_chat_matches", {id:1, revision:1}]);
-  const reused = [...view.element.walk()].filter(node => node.textContent === "Already in experience");
-  assert.equal(reused.length, 2);
-  assert.equal([...view.element.walk()].filter(node => node.textContent === "Review and edit").length, 1);
-  const workplaceCheckbox = reused[0].parent.children[0];
-  workplaceCheckbox.checked = false;
-  workplaceCheckbox.onchange();
+  assert.equal(view.find("Workplaces"), undefined);
+  assert.equal(view.find("Projects"), undefined);
+  assert.equal([...view.element.walk()].filter(node => node.tag === "article").length, 1);
+  assert.equal(view.find("Review and edit").parent.open, true);
+  assert.equal(view.find("Workplace").children[0].value, "saved:1");
+  const projectInput = view.find("Project").children[0];
+  assert.equal(projectInput.value, "saved:3");
+  assert.equal(projectInput.children.find(option => option.value === projectInput.value).textContent, "Search · Studio");
   await view.find("Save selected").onclick();
   const [command, args] = view.calls.at(-1);
   assert.equal(command, "experience_chat_apply");
   assert.equal(args.tab, "cases");
-  assert.equal(args.matches, matches);
-  assert.deepEqual(args.draft.workplaces, [workplace]);
-  assert.deepEqual(args.draft.projects, [project]);
-  assert.equal(args.draft.cases[0].projectKey, "p1");
-  assert.ok(view.find("Records added — 1. Already present — 2."));
+  assert.deepEqual(args.matches.choices, [savedChoices[2]]);
+  assert.deepEqual(args.draft.workplaces, []);
+  assert.deepEqual(args.draft.projects, []);
+  assert.equal(args.draft.cases[0].projectKey, "saved:3");
+  assert.ok(view.find("Records added — 1."));
+});
+
+test("a suggested project fills an existing workplace link and can be cleared before saving", async t => {
+  const matches = {workplaces:{w:1}, projects:{}, choices:savedChoices,
+    suggestedLinks:{cases:{0:{projectKey:"saved:3"}}, achievements:{0:{workplaceKey:"saved:2"}}}};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:2}
+    : {draft:{
+      workplaces:[{key:"w", title:"Engineer", company:"Studio"}],
+      cases:[{title:"Release pipeline", workplaceKey:"w", projectKey:""}],
+      achievements:[{title:"Award"}],
+    }, questions:[]},
+  undefined, matches);
+  view.edit("I automated deployments and received an award");
+  await view.submit();
+  await view.find("Review draft").onclick();
+  const [achievement, example] = [...view.element.walk()].filter(node => node.tag === "article");
+  const field = (card, name) => [...card.walk()].find(node => node.textContent === name).children[0];
+  const workplace = field(achievement, "Workplace");
+  assert.equal(workplace.value, "saved:2");
+  workplace.value = "saved:1";
+  const project = field(example, "Project");
+  assert.equal(project.value, "saved:3");
+  assert.equal(field(example, "Workplace").value, "saved:1");
+  project.value = "";
+  project.onchange();
+  assert.equal(field(example, "Workplace").value, "saved:1");
+  field(example, "Workplace").value = "";
+  await view.find("Save selected").onclick();
+  const [, args] = view.calls.at(-1);
+  assert.equal(args.draft.cases[0].projectKey, undefined);
+  assert.equal(args.draft.cases[0].workplaceKey, undefined);
+  assert.equal(args.draft.achievements[0].workplaceKey, "saved:1");
+  assert.deepEqual(args.matches, {workplaces:{w:1}, projects:{}, choices:[savedChoices[0]]});
+});
+
+test("a draft with only matched records explains why there is nothing to save", async t => {
+  const matches = {workplaces:{w:1}, projects:{p:3}, choices:savedChoices};
+  const view = experienceScreen(t, () => ({draft:{
+    workplaces:[{key:"w", title:"Engineer", company:"Studio"}],
+    projects:[{key:"p", title:"Search", workplaceKey:"w"}],
+  }, questions:[]}), undefined, matches);
+  view.edit("I worked on Search at Studio");
+  await view.submit();
+  await view.find("Review draft").onclick();
+  assert.ok(view.find("All suggested records are already in your experience. Return to the chat and describe what you did."));
+  assert.equal(view.find("Save selected").hidden, true);
+  assert.equal(view.find("Save selected").disabled, true);
+  assert.equal(view.find("Back to chat").hidden, false);
+  await view.find("Save selected").onclick();
+  assert.equal(view.calls.some(([command]) => command === "experience_chat_apply"), false);
+  await view.activate("ru");
+  assert.ok(view.find("Все предложенные записи уже есть в опыте. Вернитесь в чат и опишите, что вы сделали."));
+  view.find("Вернуться в чат").onclick();
+  assert.equal(view.find("Отправить").parent.hidden, false);
 });
 
 test("reopens an earlier chat after restart and continues after a skipped question", async t => {

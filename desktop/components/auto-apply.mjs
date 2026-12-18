@@ -87,8 +87,7 @@ export async function renderAutoApply(ctx) {
   function createChannel(key, title, {rule, contacts}, catalog) {
     const telegram = key === "telegram";
     let available = catalog?.filter(s => s.provider === (telegram ? "telegram" : "hh") && s.mode === "active");
-    const sourceKey = telegram ? "channelId" : "searchId";
-    const sourceTitle = telegram ? tr("Канал с вакансиями", "Job channel") : tr("Поиск hh.ru", "Scheduled hh.ru search");
+    const sourceTitle = telegram ? tr("Каналы с вакансиями", "Job channels") : tr("Поиск hh.ru", "Scheduled hh.ru search");
     const flow = element("section", null, "auto-apply-flow");
     flow.id = "auto-apply-" + key;
     flow.hidden = true;
@@ -121,7 +120,7 @@ export async function renderAutoApply(ctx) {
       const sourceForm = element("form", null, "workspace-form");
       const prompt = available.length ? tr("Выберите поиск", "Choose a search") : tr("Нет активного поиска hh.ru", "No active hh.ru search");
       const source = telegram
-        ? telegramChannelPicker(context, sourceForm, catalog, rule.channelId, () => {
+        ? telegramChannelPicker(context, sourceForm, catalog, rule.channelIds, () => {
           available = source.activeSources;
           update();
         })
@@ -138,7 +137,8 @@ export async function renderAutoApply(ctx) {
       const details = element("form", null, "workspace-form");
       const fields = element("div", null, "auto-apply-fields");
       const resume = generalResumeField(fields, documents, rule.resumeId, lang, tr, ctx.openResumes);
-      const limitTitle = tr("Дневной лимит отправок", "Daily submission limit");
+      const limitTitle = telegram ? tr("Общий дневной лимит", "Shared daily limit")
+        : tr("Дневной лимит отправок", "Daily submission limit");
       const limit = field(fields, limitTitle, "input", {
         type: "number", min: "1", max: "200", step: "1", required: true, value: String(rule.dailyLimit),
       });
@@ -169,24 +169,29 @@ export async function renderAutoApply(ctx) {
       view.updateControls = () => {
         letter.update?.(rule.letterProvider);
         confirm.disabled = change.disabled = writing;
-        next.disabled = writing || (telegram ? !source.value : !available.length);
+        next.disabled = writing || (telegram ? !source.ready : !available.length);
         confirm.textContent = rule.enabled ? tr("Сохранить изменения", "Save changes") : tr("Включить автоотклики", "Enable automatic submissions");
       };
       view.updateControls();
 
       sourceForm.onsubmit = event => {
         event.preventDefault();
-        if (view === selected && step === 0 && source.value && !writing) show(view, 1);
+        if (view === selected && step === 0 && (telegram ? source.ready : source.value) && !writing) show(view, 1);
       };
       details.onsubmit = event => {
         event.preventDefault();
         if (selected !== view || step !== 1 || !resume.select.value || review.disabled || writing) return;
-        pendingRule = {enabled: true, [sourceKey]: Number(source.value), resumeId: Number(resume.select.value),
+        const target = telegram ? {channelIds: source.channelIds} : {searchId: Number(source.value)};
+        pendingRule = {enabled: true, ...target, resumeId: Number(resume.select.value),
           dailyLimit: Number(limit.value), filters: criteria.values(), letterProvider: letter.provider, ...extra.values()};
         summary.replaceChildren();
         const add = (label, value) => summary.append(element("dt", label), element("dd", value));
         add(titles[0], title);
-        add(sourceTitle, telegram ? source.label : source.selectedOptions[0].textContent);
+        if (telegram) {
+          const channels = element("dd", source.label, "auto-apply-review-channels");
+          channels.tabIndex = 0;
+          summary.append(element("dt", sourceTitle + " · " + pendingRule.channelIds.length), channels);
+        } else add(sourceTitle, source.selectedOptions[0].textContent);
         criteria.review(pendingRule.filters, add);
         add(tr("Резюме", "Résumé"), resume.select.selectedOptions[0].textContent);
         add(limitTitle, String(pendingRule.dailyLimit));
@@ -199,8 +204,10 @@ export async function renderAutoApply(ctx) {
     }
 
     function update() {
-      const current = available?.find(source => source.id === rule[sourceKey]);
-      const name = current?.name || current?.query;
+      const ids = new Set(telegram ? rule.channelIds : [rule.searchId]);
+      const current = available?.filter(source => ids.has(source.id));
+      const name = current?.length > 1 ? tr(`Каналов · ${current.length}`, `Channels · ${current.length}`)
+        : current?.[0]?.name || current?.[0]?.query;
       const provider = configuredProviderOptions(ctx.aiPreferences)?.provider;
       const waiting = rule.enabled && (!provider || rule.letterProvider !== provider);
       status.textContent = !rule.enabled ? tr("Выключено", "Off")

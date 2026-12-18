@@ -104,9 +104,13 @@ pub(crate) fn retire(app: AppHandle) {
 }
 
 #[tauri::command]
-pub(crate) async fn browser_install(app: AppHandle) -> Result<(), String> {
-    let _guard = SESSION.try_lock().map_err(|_| BUSY)?;
-    browser_engine::install(&root(&app)?).await
+pub(crate) async fn browser_install(app: AppHandle) -> Result<&'static str, String> {
+    let dir = root(&app)?;
+    let _guard = SESSION.try_lock().map_err(|_| {
+        crate::diagnostics::record(&dir, "worker", BUSY, "browser_install: session_busy".into());
+        BUSY
+    })?;
+    browser_engine::install(&dir).await
 }
 
 #[tauri::command]
@@ -126,9 +130,7 @@ fn reason(result: &str) -> &'static str {
         "challenge" => {
             "hh.ru запрашивает проверку или ограничил доступ. Синхронизация остановлена. / hh.ru requires verification or has restricted access. Sync stopped."
         }
-        "dependency" => {
-            "Не удалось запустить Chromium. Проверьте установку браузера и системные библиотеки. / Chromium failed to start. Check browser installation and system libraries."
-        }
+        "dependency" => browser_engine::LAUNCH_FAILED,
         "cancelled" => {
             "Окно закрыто или время входа истекло. / Sign-in window closed or timed out."
         }

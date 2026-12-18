@@ -86,58 +86,63 @@
   .auto-apply-steps { gap: .45rem; font-size: .82rem; }
 }
 
-.apply-directory, .apply-directory-schedule { display: grid; gap: .75rem; min-width: 0; }
-.apply-directory-list {
-  max-height: 13rem;
+.apply-directory > div {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  padding: 1rem;
+}
+.apply-directory .directory-filters { padding-bottom: 0; }
+.apply-directory .directory-telegram-tools { padding-bottom: .75rem; }
+.apply-directory .directory-rows { max-height: 19rem; overscroll-behavior: contain; }
+.apply-directory .directory-channel label { display: flex; gap: .75rem; }
+.apply-directory .directory-channel small { font-weight: 400; }
+.apply-directory .directory-channel:has(:checked) {
+  color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent);
+}
+.apply-directory-detail, .apply-directory-schedule { display: grid; gap: .85rem; }
+.apply-directory .directory-channel-line h3 { flex: 1; min-width: 8rem; }
+.apply-directory-selection {
+  max-height: 15rem;
   overflow-y: auto;
+  scrollbar-width: thin;
   overscroll-behavior: contain;
-  background: var(--field);
-  border: 1px solid var(--control-line);
-  border-radius: var(--radius-control);
 }
-.apply-directory-list p { margin: .75rem; color: var(--sub); }
-.apply-directory-list label {
-  grid-template-columns: auto minmax(0, 1fr) auto;
+.apply-directory-selection > div {
+  display: flex;
   align-items: center;
-  gap: .75rem;
-  padding: .55rem .85rem;
-  cursor: pointer;
+  justify-content: space-between;
+  gap: .5rem;
+  border-top: 1px solid var(--line);
+  padding: .35rem 0;
+  font-size: .85rem;
 }
-.apply-directory-list label + label { border-top: 1px solid var(--line); }
-.apply-directory-list label:hover { background: var(--hover); }
-.apply-directory-list label:has(:checked) { background: var(--active); color: var(--accent); }
-.apply-directory-list label:has(:disabled) { cursor: default; color: var(--sub); }
-.apply-directory-list input[type=radio] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
-.apply-directory-list span { display: grid; overflow-wrap: anywhere; }
-.apply-directory small { color: var(--sub); font-weight: 400; }
-.apply-directory-selection { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; overflow-wrap: anywhere; }
-.apply-directory-schedule > button { justify-self: start; }
-@container (max-width: 40rem) {
-  .apply-directory .workspace-fields { grid-template-columns: minmax(0, 1fr); }
-  .apply-directory-list label { grid-template-columns: auto minmax(0, 1fr); gap: .2rem .6rem; }
-  .apply-directory-list label > small { grid-column: 2; }
-}
+.apply-directory-selection button { padding: .15rem .5rem; font-size: 1.1rem; }
+.apply-directory-schedule { border-top: 1px solid var(--line); padding-top: .75rem; }
+.apply-directory-selection:has(+ .apply-directory-schedule:not([hidden])) { max-height: 6rem; }
+.auto-apply-review-channels { max-height: 15rem; overflow: auto; }
+.apply-directory-skip:not(:focus) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; padding: 0; }
 
 .apply-criteria { min-width: 0; padding: 0; border: 0; }
 .apply-criteria legend { font-weight: 650; padding: 0; margin-bottom: .75rem; }
 .apply-criteria-fields {
   display: grid;
-  gap: .85rem;
-  grid-template-columns: minmax(12rem, .75fr) repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: .65rem .85rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .apply-criteria-fields input { min-width: 0; }
 .apply-criteria p { margin: .75rem 0 0; }
-.apply-skill-options {
-  margin-top: .65rem;
+.apply-skill-editor { position: relative; min-width: 0; }
+.apply-skill-tags {
+  grid-area: 2 / 2 / 3 / -1;
   display: flex;
   flex-wrap: wrap;
   gap: .4rem;
-  max-height: 7rem;
-  overflow: auto;
-  padding: .2rem;
 }
-.apply-skill-options button { padding: .25rem .65rem; border-radius: var(--radius-pill); overflow-wrap: anywhere; }
-.apply-skill-options button[aria-pressed=true] { color: var(--accent); background: var(--active); border-color: currentColor; }
+.apply-skill-tags button { max-width: 100%; overflow-wrap: anywhere; }
 @container (max-width: 48rem) {
   .apply-criteria-fields { grid-template-columns: minmax(0, 1fr); }
+  .apply-skill-tags { grid-area: auto; }
 }

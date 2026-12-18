@@ -65,9 +65,7 @@ fn reason(result: &str) -> &'static str {
         "challenge" => {
             "LinkedIn запросил проверку или ограничил доступ. Просмотр остановлен. / LinkedIn requires verification or has restricted access. Browsing stopped."
         }
-        "dependency" => {
-            "Не удалось запустить Chromium. Проверьте установку браузера и системные библиотеки. / Chromium failed to start. Check browser installation and system libraries."
-        }
+        "dependency" => browser_engine::LAUNCH_FAILED,
         "cancelled" => {
             "Вход в LinkedIn отменён или время истекло. / LinkedIn sign-in cancelled or timed out."
         }
@@ -496,6 +494,7 @@ mod tests {
             partial: result != "ok",
             rate_limited: false,
             retry_after: None,
+            diagnostic: None,
         }
     }
 

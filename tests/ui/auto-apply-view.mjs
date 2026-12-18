@@ -39,12 +39,12 @@ export async function setupAutoApply(t, {
   aiPreferences = {provider: "codex"}, letterProvider = "codex", profile = {role: "Engineer", skills: ["Rust", "SQL"]},
 } = {}) {
   const previous = globalThis.document;
-  globalThis.document = {createElement: tag => new Element(tag)};
+  globalThis.document = {createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag)};
   t.after(() => { globalThis.document = previous; });
   const content = new Element("main");
   const rules = {
     external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
-    telegram: {enabled: false, channelId: 17, resumeId: 3, dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
+    telegram: {enabled: false, channelIds: [17], resumeId: 3, dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
   };
   const actions = [];
   const refresh = await renderAutoApply({

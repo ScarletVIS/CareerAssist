@@ -28,14 +28,14 @@ export function browserConfirmation({id, lang, title, description, accept, destr
 
 let installing;
 
-export function renderBrowserSetup({content, lang, invoke, isCurrent}) {
+export function renderBrowserSetup({content, lang, invoke, isCurrent, openLogs}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const confirm = browserConfirmation({
     id: "browser-install", lang,
     title: tr("Установить браузер?", "Install browser?"),
     description: tr(
-      "CareerAssist установит Playwright и Chromium в папку приложения. При необходимости приложение скачает утилиту uv и отдельную копию Python. Системный Python останется без изменений.",
-      "CareerAssist will install Playwright and Chromium in its own folder. If needed, it will also download uv and a private copy of Python. Your system Python will remain unchanged."),
+      "CareerAssist установит Playwright и Chromium в папку приложения. При необходимости приложение скачает утилиту uv и отдельную копию Python. Системный Python останется без изменений. Если Linux заблокирует запуск Chromium, CareerAssist попробует открыть установленный Google Chrome с отдельным профилем.",
+      "CareerAssist will install Playwright and Chromium in its own folder. If needed, it will also download uv and a private copy of Python. Your system Python will remain unchanged. If Linux blocks Chromium, CareerAssist will try to run Google Chrome with a separate profile if it’s installed."),
     accept: tr("Установить", "Install"), onConfirm: installBrowser,
   });
   const install = button(tr("Установить браузер", "Install browser"), confirm.ask);
@@ -50,24 +50,38 @@ export function renderBrowserSetup({content, lang, invoke, isCurrent}) {
   status.setAttribute("role", "status");
   const error = element("p", "", "workspace-error");
   error.setAttribute("role", "alert");
+  const logs = button(tr("Посмотреть в логах", "View in logs"), () => openLogs(error.textContent));
+  logs.hidden = true;
   content.append(element("p", tr(
     "CareerAssist автоматически подготовит Python и установит Chromium для hh.ru и LinkedIn. Сеансы хранятся в отдельных профилях на этом устройстве.",
     "CareerAssist automatically sets up Python and installs Chromium for both hh.ru and LinkedIn. Each site keeps its session in a separate profile on this device.")),
-    install, manual, status, error, confirm.dialog);
+    install, manual, status, error, logs, confirm.dialog);
 
   async function installBrowser() {
     if (!isCurrent() || install.disabled) return;
     install.disabled = true;
+    logs.hidden = true;
     error.textContent = "";
     status.textContent = tr("Готовим Python, Playwright и Chromium. Загрузка может занять несколько минут…", "Setting up Python, Playwright and Chromium. Downloads can take several minutes…");
     try {
       installing ??= invoke("browser_install").finally(() => { installing = undefined; });
-      await installing;
-      if (isCurrent()) status.textContent = tr("Браузер установлен.", "Browser installed.");
+      const browser = await installing;
+      if (!isCurrent()) return;
+      if (browser === "chrome_ready") {
+        status.textContent = tr("Google Chrome готов к работе в отдельном профиле.",
+          "Google Chrome is ready to use with a separate profile.");
+      } else if (browser === "chrome") {
+        status.textContent = tr("Система заблокировала запуск Chromium. CareerAssist использует Google Chrome с отдельным профилем.",
+          "The system blocked Chromium. CareerAssist is using Google Chrome with a separate profile.");
+        logs.hidden = !openLogs;
+      } else {
+        status.textContent = tr("Браузер установлен.", "Browser installed.");
+      }
     } catch (cause) {
       if (!isCurrent()) return;
       status.textContent = "";
       error.textContent = providerError(cause, lang);
+      logs.hidden = !openLogs;
     } finally {
       if (isCurrent()) install.disabled = false;
     }

@@ -1,6 +1,7 @@
 use crate::{
     Db,
     browser_engine::Provider,
+    diagnostics::background,
     linkedin, linkedin_browser,
     scheduled_sources::Cancellation,
     site_alerts::{self, Action},
@@ -132,6 +133,11 @@ pub(crate) async fn linkedin_vacancies(
     let fetched = fetch(&app, url, limit, &empty, &empty, RequestMode::Manual).await;
     if captcha_requested(&fetched) {
         site_alerts::captcha(&app, Provider::Linkedin, Action::Import);
+    }
+    if let Ok(result) = &fetched
+        && let Some(reason) = linkedin::queue::search_error(result)
+    {
+        background(&app, "linkedin", "linkedin_vacancies", reason);
     }
     fetched
 }
@@ -291,6 +297,12 @@ pub(crate) async fn run_saved(
     })?;
     drop(_run);
     if checked.is_some() {
+        if let Some(reason) = match &fetched {
+            Ok(result) => linkedin::queue::search_error(result),
+            Err(reason) => Some(reason.as_str()),
+        } {
+            background(app, "linkedin", "scan_linkedin_search", reason);
+        }
         if claim.linkedin_mode == LinkedinMode::Public && captcha_requested(&fetched) {
             site_alerts::captcha(app, Provider::Linkedin, Action::Search);
         }
@@ -392,6 +404,11 @@ pub(crate) async fn linkedin_search_description(
     }
     with_db(app.state(), |conn| require_account_post(conn, id, &url))?;
     let result = fetch_account(&app, &url, 1).await;
+    if let Ok(fetched) = &result
+        && let Some(reason) = linkedin::queue::search_error(fetched)
+    {
+        background(&app, "linkedin", "linkedin_search_description", reason);
+    }
     with_db(app.state(), |conn| {
         require_account_post(conn, id, &url)?;
         let reason = match &result {

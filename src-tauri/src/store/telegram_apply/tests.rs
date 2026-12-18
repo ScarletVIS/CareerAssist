@@ -57,7 +57,7 @@ fn settings(db: &Connection) -> Rule {
     .unwrap();
     Rule {
         enabled: true,
-        channel_id: 1,
+        channel_ids: vec![1],
         resume_id: 1,
         daily_limit: 1,
         letter_provider: Some(crate::ai::Provider::Ollama),
@@ -65,11 +65,13 @@ fn settings(db: &Connection) -> Rule {
     }
 }
 fn receive(db: &mut Connection, id: u32, body: &str) {
-    let check = channels::begin(db, "fixture_jobs", 100, true)
-        .unwrap()
-        .unwrap();
+    receive_from(db, "fixture_jobs", id, body);
+}
+
+fn receive_from(db: &mut Connection, channel: &str, id: u32, body: &str) {
+    let check = channels::begin(db, channel, 100, true).unwrap().unwrap();
     let draft = intake::Draft {
-        url: format!("https://t.me/fixture_jobs/{id}"),
+        url: format!("https://t.me/{channel}/{id}"),
         title: format!("Job {id}"),
         company: String::new(),
         description: body.into(),
@@ -127,6 +129,7 @@ fn filtered_new_posts_only_and_confirmed_resume_survives_backup() {
     assert!(!portable.contains(ACCOUNT));
     backup::restore(&mut db, &portable).unwrap();
     assert!(!load(&db).unwrap().enabled);
+    assert!(load(&db).unwrap().channel_ids.is_empty());
     assert!(!reserve(&mut db, &next_day, TARGET).unwrap());
     assert_eq!(documents::sent_versions(&db).unwrap().len(), 1);
 }
@@ -286,4 +289,92 @@ fn telegram_ai_preparation_checks_filters_and_rechecks_before_sending() {
     pause(&mut db).unwrap();
     assert!(prepare_letter(&mut db, &work, TARGET).is_err());
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
+}
+
+#[test]
+fn selected_channels_share_quota_and_repost_protection_across_restarts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("profile.db");
+    let mut db = store::open(&path).unwrap();
+    let mut rule = settings(&db);
+    channels::save(&db, "more_jobs", 10, "", true).unwrap();
+    channels::save(&db, "other_jobs", 10, "", true).unwrap();
+    rule.channel_ids.push(2);
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive_from(&mut db, "other_jobs", 1, "Rust not selected");
+    receive(&mut db, 1, "Rust developer. Apply to @RecruiterExample");
+    receive_from(
+        &mut db,
+        "more_jobs",
+        2,
+        "rust Developer. APPLY   TO @recruiterexample",
+    );
+    receive_from(&mut db, "more_jobs", 3, "Second opening");
+    drop(db);
+
+    let mut db = store::open(&path).unwrap();
+    let saved = load(&db).unwrap();
+    assert!(saved.enabled);
+    assert_eq!(saved.channel_ids, [1, 2]);
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap()["channelIds"],
+        serde_json::json!([1, 2])
+    );
+    let first = next(&mut db).unwrap().unwrap();
+    assert_eq!(first.channel_id, 1);
+    assert!(reserve(&mut db, &first, TARGET).unwrap());
+    finish(&mut db, &first, &Delivery::Uncertain("Timeout".into())).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    rule.daily_limit = 2;
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    let copy = next(&mut db).unwrap().unwrap();
+    assert_eq!(copy.channel_id, 2);
+    assert!(!reserve(&mut db, &copy, TARGET).unwrap());
+    let other = next(&mut db).unwrap().unwrap();
+    assert!(other.post_url.ends_with("/more_jobs/3"));
+    assert!(reserve(&mut db, &other, TARGET).unwrap());
+}
+
+#[test]
+fn invalid_sets_roll_back_and_removing_a_channel_only_discards_its_queue() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    channels::save(&db, "more_jobs", 10, "", true).unwrap();
+    channels::save(&db, "paused_jobs", 10, "", false).unwrap();
+    rule.channel_ids.push(2);
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    receive(&mut db, 1, "Rust first");
+    receive_from(&mut db, "more_jobs", 2, "Second");
+    let first = next(&mut db).unwrap().unwrap();
+    let before = revision(&db).unwrap();
+    for invalid in [vec![], vec![1, 1], vec![2, 99], vec![1, 3]] {
+        rule.channel_ids = invalid;
+        assert!(save(&mut db, &rule, ACCOUNT).is_err());
+        assert_eq!(load(&db).unwrap().channel_ids, [1, 2]);
+        assert!(before == revision(&db).unwrap());
+        assert_eq!(next(&mut db).unwrap().unwrap().post_url, first.post_url);
+    }
+    rule.channel_ids = vec![2];
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    assert!(!reserve(&mut db, &first, TARGET).unwrap());
+    rule.channel_ids.push(1);
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    let second = next(&mut db).unwrap().unwrap();
+    assert_eq!(second.channel_id, 2);
+    receive(&mut db, 3, "Rust third");
+    channels::remove(&db, "more_jobs").unwrap();
+    assert!(!reserve(&mut db, &second, TARGET).unwrap());
+    let remaining = load(&db).unwrap();
+    assert!(remaining.enabled);
+    assert_eq!(remaining.channel_ids, [1]);
+    assert!(next(&mut db).unwrap().unwrap().post_url.ends_with("/3"));
+    channels::remove(&db, "fixture_jobs").unwrap();
+    assert!(!load(&db).unwrap().enabled);
+    assert!(load(&db).unwrap().channel_ids.is_empty());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM telegram_apply_job", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

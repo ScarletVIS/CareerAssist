@@ -1,7 +1,9 @@
 //! Read a single public vacancy. Never open a browser, submit a form or follow links from the page.
 use crate::{
     boards::{Listing, job_listing, network, visit_job_postings},
-    catalog_identity, job_boards, source_requests,
+    catalog_identity, job_boards,
+    search_limits::Queues,
+    source_requests,
 };
 use dom_query::Document;
 use reqwest::{StatusCode, Url, header};
@@ -10,6 +12,8 @@ use tauri::AppHandle;
 
 const PAGE_LIMIT: usize = 3 * 1024 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+const UNREADABLE: &str = "Не удалось выделить одну вакансию. Проверьте ссылку или вставьте текст объявления. / Could not identify a single vacancy. Check the URL or paste the vacancy text.";
 
 fn source(host: &str) -> Option<&'static source_requests::Source> {
     use source_requests::*;
@@ -27,51 +31,71 @@ fn source(host: &str) -> Option<&'static source_requests::Source> {
     })
 }
 
-pub(super) async fn fetch(url: &Url, app: &AppHandle) -> Option<Listing> {
-    let bytes = tokio::time::timeout(TIME_LIMIT, download(url, app))
-        .await
-        .ok()??;
-    parse(url, &bytes)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Telegram,
+    Company,
 }
 
-async fn download(url: &Url, app: &AppHandle) -> Option<Vec<u8>> {
-    network::public_url(url.as_str()).ok()?;
-    let host = url.domain()?;
+#[tauri::command]
+pub(crate) async fn company_vacancy(
+    app: AppHandle,
+    queues: tauri::State<'_, Queues>,
+    input: String,
+) -> Result<Listing, String> {
+    let url = network::public_url(&input)?;
+    let _permit = queues.external_fetch(true).await;
+    fetch(&url, &app, Origin::Company).await
+}
+
+pub(crate) async fn fetch(url: &Url, app: &AppHandle, origin: Origin) -> Result<Listing, String> {
+    let bytes = tokio::time::timeout(TIME_LIMIT, download(url, app))
+        .await
+        .map_err(|_| network::CONNECT)??;
+    parse(url, &bytes, origin).ok_or_else(|| UNREADABLE.into())
+}
+
+async fn download(url: &Url, app: &AppHandle) -> Result<Vec<u8>, String> {
+    network::public_url(url.as_str())?;
+    let host = url.domain().ok_or(UNREADABLE)?;
     if !host.contains('.')
         || host.ends_with('.')
         || host == "linkedin.com"
         || host.ends_with(".linkedin.com")
     {
-        return None;
+        return Err(UNREADABLE.into());
     }
     let permit = match source(host) {
-        Some(rate) => Some(rate.acquire().await.ok()?),
+        Some(rate) => Some(rate.acquire().await?),
         None => None,
     };
     // Public client checks every DNS answer and pins the validated addresses.
     // It has neither automatic redirects nor a proxy, cookie jar or account credentials.
     let client = network::public_client(url)
-        .await
-        .ok()?
+        .await?
         .retry(reqwest::retry::never())
         .build()
-        .ok()?;
-    let response = client.get(url.clone()).send().await.ok()?;
+        .map_err(|_| network::CONNECT)?;
+    let response = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|_| network::CONNECT)?;
     if let Some(permit) = permit {
-        permit.check(&response, app).ok()?;
+        permit.check(&response, app)?;
     }
     if !html_response(
         response.status(),
         response
             .headers()
-            .get(header::CONTENT_TYPE)?
-            .to_str()
-            .ok()?,
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default(),
         response.headers().contains_key(header::CONTENT_DISPOSITION),
     ) {
-        return None;
+        return Err("Нужна прямая ссылка на открытую HTML-страницу вакансии. / Enter a direct link to the public vacancy HTML page.".into());
     }
-    network::bounded_bytes(response, PAGE_LIMIT).await.ok()
+    network::bounded_bytes(response, PAGE_LIMIT).await
 }
 
 fn html_response(status: StatusCode, content_type: &str, disposition: bool) -> bool {
@@ -82,7 +106,27 @@ fn html_response(status: StatusCode, content_type: &str, disposition: bool) -> b
             || mime.eq_ignore_ascii_case("application/xhtml+xml"))
 }
 
-pub(crate) fn parse(url: &Url, bytes: &[u8]) -> Option<Listing> {
+fn same_page(url: &Url, reference: &str, origin: Origin) -> bool {
+    let Ok(mut link) = url.join(reference) else {
+        return false;
+    };
+    if reference.is_empty() {
+        return false;
+    }
+    link.set_fragment(None);
+    let mut page = url.clone();
+    if origin == Origin::Company {
+        // A direct link can point to the application section of a single posting.
+        page.set_fragment(None);
+        if link == page {
+            return true;
+        }
+    }
+    let key = catalog_identity::url_key(link.as_str());
+    key.is_some() && key == catalog_identity::url_key(page.as_str())
+}
+
+pub(crate) fn parse(url: &Url, bytes: &[u8], origin: Origin) -> Option<Listing> {
     if url.domain() == Some("talanto.work") {
         // Check the requested UUID, is_active and is_locked. Never fall back to
         // arbitrary markup on an unavailable card with similar jobs below it.
@@ -96,22 +140,14 @@ pub(crate) fn parse(url: &Url, bytes: &[u8]) -> Option<Listing> {
         if count > 1 {
             return false;
         }
-        let mut job = job_listing(url, row);
         // A recommendation for another vacancy can be the only marked-up job.
         // Never use the page's own URL as a new destination or application link.
-        if let Some(address) = row.get("url").or_else(|| row.get("@id")) {
-            let reference = address.as_str().unwrap_or_default().trim();
-            let key = url.join(reference).ok().and_then(|mut link| {
-                link.set_fragment(None);
-                catalog_identity::url_key(link.as_str())
-            });
-            if reference.is_empty()
-                || key.is_none()
-                || key != catalog_identity::url_key(url.as_str())
-            {
-                return true;
-            }
+        if let Some(address) = row.get("url").or_else(|| row.get("@id"))
+            && !same_page(url, address.as_str().unwrap_or_default().trim(), origin)
+        {
+            return true;
         }
+        let mut job = job_listing(url, row);
         job.url = url.as_str().into();
         job.skills.retain(|s| !s.trim().is_empty());
         if !job.title.is_empty() && !job.description.is_empty() {
@@ -120,28 +156,53 @@ pub(crate) fn parse(url: &Url, bytes: &[u8]) -> Option<Listing> {
         true
     });
     match count {
-        0 => visible_listing(url, &doc),
+        0 => visible_listing(url, &doc, origin),
         1 => listing,
         _ => None,
     }
 }
 
-fn visible_listing(url: &Url, doc: &Document) -> Option<Listing> {
+fn visible_listing(url: &Url, doc: &Document, origin: Origin) -> Option<Listing> {
     doc.select("script, style, template, noscript, iframe, nav, footer, aside, form, button, [hidden], [aria-hidden='true']").remove();
-    let title = doc.select("h1");
-    if title.length() != 1 {
-        return None;
+    let manual = origin == Origin::Company;
+    if manual {
+        doc.select(".t-tildalabel, .t-btn, [role='navigation'], [role='button']")
+            .remove();
+        if doc.select("article").length() > 1 {
+            return None;
+        }
     }
-    let title = title.formatted_text().trim().to_owned();
+    let heading = doc.select("h1");
+    let title = match heading.length() {
+        1 => heading.formatted_text().trim().to_owned(),
+        0 if manual => doc
+            .select("meta[property='og:title']")
+            .attr("content")
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| doc.select("title").text().trim().to_owned()),
+        _ => return None,
+    };
     let body = doc.select("[data-qa='vacancy-description'], .vacancy-description, .job-description, #job-description, #job-details, [itemprop='description']:not(meta)");
     let description = match body.length() {
         1 => body.formatted_text(),
         0 => {
-            // A bare main element alone could be an employer profile, a login
-            // page or a search result. Require a job-specific section heading.
-            let main = doc.select("main");
+            // Only an explicit import can use a standalone landing page. Telegram
+            // enrichment still requires a single h1 and a dedicated main element.
+            let mut main = doc.select("main");
+            let mut headings = "h2, h3, strong";
+            if manual {
+                if main.length() == 0 {
+                    main = doc.select("#allrecords, article");
+                    if main.length() == 0 {
+                        main = doc.select("body");
+                    }
+                }
+                headings =
+                    "h2, h3, h4, strong, b, [role='heading'], .t-card__title, .t-section__title";
+            }
             if main.length() != 1
-                || !main.select("h2, h3, strong").iter().any(|h| {
+                || !main.select(headings).iter().any(|h| {
                     let text = h.text().trim().trim_end_matches(':').to_lowercase();
                     matches!(
                         text.as_str(),
@@ -170,7 +231,14 @@ fn visible_listing(url: &Url, doc: &Document) -> Option<Listing> {
     }
     Some(Listing {
         title,
-        company: String::new(),
+        company: if manual {
+            doc.select("meta[property='og:site_name']")
+                .attr("content")
+                .map(|name| name.trim().to_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
         description: description.into(),
         skills: vec![],
         url: url.as_str().into(),
@@ -189,7 +257,84 @@ mod tests {
         parse(
             &Url::parse("https://example.org/jobs/42").unwrap(),
             html.as_bytes(),
+            Origin::Telegram,
         )
+    }
+
+    #[test]
+    fn standalone_company_page_keeps_its_sections_and_source_after_reopening() {
+        let url = Url::parse("https://example.tilda.ws/backendtechlead").unwrap();
+        let html = r#"<head><title>Careers</title>
+            <meta property="og:title" content="Backend Tech Lead"></head>
+            <body><div id="allrecords">
+                <div class="t-title">Ищем <strong>Backend Tech Lead</strong> в команду Пример</div>
+                <a class="t-btn" href="https://other.example">Apply</a>
+                <div class="t-card__title">Требования:</div>
+                <div class="t-card__descr"><ul><li>PHP и Laravel</li></ul></div>
+                <div class="t-section__title">Что мы предлагаем:</div><p>Удалённая работа</p>
+                <script>tracking</script><form>Subscribe</form><div hidden>Hidden</div>
+            </div><div class="t-tildalabel">Site builder</div></body>"#;
+        assert!(employer(html).is_none());
+        let job = parse(&url, html.as_bytes(), Origin::Company).unwrap();
+        assert_eq!(job.title, "Backend Tech Lead");
+        assert_eq!(job.url, url.as_str());
+        assert!(job.application_url.is_none());
+        for part in [
+            "команду Пример",
+            "Требования:",
+            "PHP и Laravel",
+            "Удалённая работа",
+        ] {
+            assert!(job.description.contains(part), "{part}");
+        }
+        for noise in ["Apply", "Subscribe", "tracking", "Hidden", "Site builder"] {
+            assert!(!job.description.contains(noise), "{noise}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("company.sqlite3");
+        let mut db = crate::store::open(&file).unwrap();
+        let saved = crate::store::intake::save(&mut db, &job).unwrap();
+        assert!(!saved.existing);
+        drop(db);
+        let mut db = crate::store::open(&file).unwrap();
+        let duplicate = crate::store::intake::save(&mut db, &job).unwrap();
+        assert!(duplicate.existing);
+        assert_eq!(duplicate.id, saved.id);
+        let sources = crate::intake::sources(&db, saved.id).unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].url.as_deref(), Some(url.as_str()));
+        assert_eq!(sources[0].description, job.description);
+    }
+
+    #[test]
+    fn manual_import_matches_a_single_job_without_losing_the_original_anchor() {
+        for path in ["/jobs/42", "/careers"] {
+            let url = Url::parse(&format!("https://example.org{path}#apply")).unwrap();
+            let html = format!(
+                r#"<script type="application/ld+json">
+                {{"@type":"JobPosting","url":"{path}","title":"Developer","description":"Build APIs."}}
+                </script>"#
+            );
+            let job = parse(&url, html.as_bytes(), Origin::Company).unwrap();
+            assert_eq!(job.url, url.as_str());
+            assert_eq!(job.description, "Build APIs.");
+        }
+        let html = "<main><h1>Careers</h1><article><h2>Requirements</h2>Rust</article>
+                    <article><h2>Requirements</h2>SQL</article></main>";
+        let url = Url::parse("https://example.org/careers").unwrap();
+        assert!(parse(&url, html.as_bytes(), Origin::Company).is_none());
+    }
+
+    #[test]
+    fn company_page_can_use_the_document_title_and_site_name() {
+        let url = Url::parse("https://careers.example/roles/42").unwrap();
+        let html = br#"<title>Developer</title><meta property="og:site_name" content="Example">
+            <article><h2>Responsibilities</h2><p>Design APIs.</p></article>"#;
+        let job = parse(&url, html, Origin::Company).unwrap();
+        assert_eq!(job.title, "Developer");
+        assert_eq!(job.company, "Example");
+        assert!(job.description.contains("Design APIs."));
     }
 
     #[test]
@@ -229,6 +374,11 @@ mod tests {
             r#"<h1>Job</h1><div class="job-description" hidden>Hidden</div>"#,
         ] {
             assert!(employer(html).is_none(), "{html}");
+            let url = Url::parse("https://example.org/jobs/42").unwrap();
+            assert!(
+                parse(&url, html.as_bytes(), Origin::Company).is_none(),
+                "{html}"
+            );
         }
     }
 
@@ -259,7 +409,7 @@ mod tests {
                 r#"<script>self.__next_f.push({flight})</script>
                 <h1>Similar Jobs</h1><div class="job-description">Other job</div>"#
             );
-            parse(&url, html.as_bytes())
+            parse(&url, html.as_bytes(), Origin::Telegram)
         };
         assert_eq!(page(id, false).unwrap().description, "Maintain APIs");
         assert!(page(id, true).is_none());

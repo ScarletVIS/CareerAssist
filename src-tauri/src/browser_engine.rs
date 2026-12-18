@@ -1,6 +1,10 @@
 //! A worker owns one isolated browser profile for the lifetime of a request.
 //! Only bundled providers can run. The webview cannot supply a script, driver or URL.
 mod bootstrap;
+mod diagnostic;
+
+use crate::diagnostics::record;
+use diagnostic::Diagnostic;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -26,7 +30,6 @@ const DEPENDENCY: &str = "Установите браузер в «Настро�
 const PYTHON: &str = "Не удалось подготовить Python. Проверьте доступ к GitHub и свободное место на диске или выберите установку вручную. / Could not set up Python. Check GitHub access and available disk space or use manual installation.";
 const PLAYWRIGHT: &str = "Не удалось установить Playwright. Проверьте доступ к PyPI и повторите установку. / Could not install Playwright. Check PyPI access and retry.";
 const CHROMIUM: &str = "Не удалось установить Chromium. Проверьте подключение и свободное место на диске. / Could not install Chromium. Check your connection and available disk space.";
-const PROBE: &str = "Не удалось запустить Chromium. Проверьте системные библиотеки браузера. / Chromium failed to start. Check the browser’s system libraries.";
 const WORKER: &str =
     "Нет корректного ответа от браузера. / The browser did not return a valid result.";
 pub(crate) const STORAGE: &str =
@@ -71,6 +74,7 @@ pub(crate) struct Reply<T> {
     pub rate_limited: bool,
     #[serde(rename = "retryAfter")]
     pub retry_after: Option<String>,
+    pub diagnostic: Option<Diagnostic>,
 }
 
 fn configured_python() -> Result<Option<OsString>, String> {
@@ -84,7 +88,7 @@ fn configured_python() -> Result<Option<OsString>, String> {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
         {
-            return Err("Проверьте путь к Python в CAREERASSIST_BROWSER_PYTHON. / Check the Python path in CAREERASSIST_BROWSER_PYTHON.".into());
+            return Err(INVALID_PYTHON.into());
         }
     }
     Ok(path)
@@ -303,8 +307,32 @@ async fn prepare_python(
     install_with_uv(dir, &uv, staging.path(), None).await
 }
 
-async fn probe(root: &Path, dir: &Path) -> bool {
-    run_worker::<serde_json::Value>(
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Channel {
+    Chromium,
+    Chrome,
+}
+
+impl Channel {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::Chrome => "chrome",
+        }
+    }
+
+    fn installed(dir: &Path) -> Option<Self> {
+        let marker = fs::read_to_string(dir.join("ready")).ok()?;
+        match marker.as_str() {
+            VERSION => Some(Self::Chromium),
+            "chrome" if cfg!(target_os = "linux") => Some(Self::Chrome),
+            _ => None,
+        }
+    }
+}
+
+async fn probe(root: &Path, dir: &Path, channel: Channel) -> Result<(), Diagnostic> {
+    let check = run_worker::<serde_json::Value>(
         root,
         Request {
             provider: Provider::Hh,
@@ -313,31 +341,25 @@ async fn probe(root: &Path, dir: &Path) -> bool {
             profile: dir,
             read_messages: false,
         },
-        Some(managed_python(dir).into_os_string()),
+        Some(channel),
         || {},
     )
-    .await
-    .is_ok_and(|check| check.result == "ok")
+    .await;
+    match check {
+        Ok(reply) if reply.result == "ok" => Ok(()),
+        Ok(reply) => Err(reply.diagnostic.unwrap_or_default()),
+        Err(e) if e == DEPENDENCY => Err(Diagnostic::Dependency),
+        Err(e) if e == TIMEOUT => Err(Diagnostic::Timeout),
+        Err(_) => Err(Diagnostic::Unknown),
+    }
 }
 
-pub(crate) async fn install(root: &Path) -> Result<(), String> {
-    const BUSY: &str = "Перед установкой закройте окна браузера CareerAssist. / Close CareerAssist browser windows before installing.";
-    let _hh = Provider::Hh.lock(root, BUSY)?;
-    let _linkedin = Provider::Linkedin.lock(root, BUSY)?;
-    let dir = runtime(root);
-    fs::create_dir_all(&dir).map_err(|_| STORAGE)?;
-    let ready = dir.join("ready");
-    if ready.is_file() {
-        if probe(root, &dir).await {
-            return Ok(());
-        }
-        fs::remove_file(&ready).map_err(|_| STORAGE)?;
-    }
+async fn download(dir: &Path) -> Result<(), String> {
     let base = configured_python()?.or_else(installed_python);
-    prepare_python(&dir, base, installed_tool("uv")).await?;
-    let scratch = tempfile::tempdir_in(&dir).map_err(|_| STORAGE)?;
+    prepare_python(dir, base, installed_tool("uv")).await?;
+    let scratch = tempfile::tempdir_in(dir).map_err(|_| STORAGE)?;
     if !succeeds(
-        setup_command(&managed_python(&dir).into_os_string(), scratch.path())
+        setup_command(&managed_python(dir).into_os_string(), scratch.path())
             .env("PLAYWRIGHT_BROWSERS_PATH", dir.join("chromium"))
             .args([
                 "-I",
@@ -353,10 +375,83 @@ pub(crate) async fn install(root: &Path) -> Result<(), String> {
     {
         return Err(CHROMIUM.into());
     }
-    if !probe(root, &dir).await {
-        return Err(PROBE.into());
+    Ok(())
+}
+
+const BUSY: &str = "Перед установкой закройте окна браузера CareerAssist. / Close CareerAssist browser windows before installing.";
+
+pub(crate) async fn install(root: &Path) -> Result<&'static str, String> {
+    let setup_error = |error: String| {
+        let (stage, code) = match error.as_str() {
+            CHROMIUM => ("chromium", "playwright install --no-shell chromium"),
+            PLAYWRIGHT => ("playwright", "pip install playwright"),
+            STORAGE => ("worker", "browser-runtime"),
+            BUSY => ("worker", "profile_locked"),
+            _ => ("python", "browser_install"),
+        };
+        record(root, stage, &error, diagnostic::details(code));
+        error
+    };
+    let storage_error = |_| setup_error(STORAGE.into());
+    let _hh = Provider::Hh.lock(root, BUSY).map_err(setup_error)?;
+    let _linkedin = Provider::Linkedin.lock(root, BUSY).map_err(setup_error)?;
+    let dir = runtime(root);
+    fs::create_dir_all(&dir).map_err(storage_error)?;
+    let ready = dir.join("ready");
+
+    // Recheck an already selected Chrome offline, even if the Chromium cache is gone.
+    if Channel::installed(&dir) == Some(Channel::Chrome)
+        && probe(root, &dir, Channel::Chrome).await.is_ok()
+    {
+        return Ok("chrome_ready");
     }
-    fs::write(ready, VERSION).map_err(|_| STORAGE.to_string())
+
+    // An earlier install may have completed the download but failed the launch check.
+    let mut channel = Channel::Chromium;
+    let mut check = if managed_python(&dir).is_file() {
+        probe(root, &dir, channel).await
+    } else {
+        Err(Diagnostic::Dependency)
+    };
+    if check.is_err() && ready.is_file() {
+        fs::remove_file(&ready).map_err(storage_error)?;
+    }
+    if matches!(
+        check,
+        Err(Diagnostic::Dependency | Diagnostic::MissingExecutable | Diagnostic::Unknown)
+    ) {
+        download(&dir).await.map_err(setup_error)?;
+        check = probe(root, &dir, channel).await;
+    }
+    // Only a sandbox failure can select the system browser. Never disable sandboxing.
+    if cfg!(target_os = "linux") && matches!(check, Err(Diagnostic::Sandbox)) {
+        Diagnostic::Sandbox.log(root, "probe", channel, "BrowserType.launch");
+        channel = Channel::Chrome;
+        check = probe(root, &dir, channel).await;
+    }
+    if let Err(error) = check {
+        error.log(root, "probe", channel, "BrowserType.launch");
+        return Err(error.message(channel).into());
+    }
+    let marker = if channel == Channel::Chrome {
+        "chrome"
+    } else {
+        VERSION
+    };
+    fs::write(ready, marker).map_err(storage_error)?;
+    Ok(channel.name())
+}
+
+const TIMEOUT: &str = "Истекло время ожидания браузера. / Browser timed out.";
+
+pub(crate) const LAUNCH_FAILED: &str = "Не удалось запустить браузер. Подробности в «Настройки → Логи». / Could not launch the browser. See Settings → Logs for details.";
+const INVALID_PYTHON: &str = "Проверьте путь к Python в CAREERASSIST_BROWSER_PYTHON. / Check the Python path in CAREERASSIST_BROWSER_PYTHON.";
+
+pub(crate) fn already_reported(message: &str) -> bool {
+    matches!(
+        message,
+        LAUNCH_FAILED | WORKER | TIMEOUT | DEPENDENCY | INVALID_PYTHON
+    )
 }
 
 pub(crate) async fn run<T: DeserializeOwned>(
@@ -365,10 +460,7 @@ pub(crate) async fn run<T: DeserializeOwned>(
     request: Request<'_>,
 ) -> Result<Reply<T>, String> {
     let dir = runtime(root);
-    let managed = dir
-        .join("ready")
-        .is_file()
-        .then(|| managed_python(&dir).into_os_string());
+    let managed = Channel::installed(&dir);
     use crate::site_alerts;
     let provider = request.provider;
     let action = match request.action {
@@ -382,16 +474,35 @@ pub(crate) async fn run<T: DeserializeOwned>(
         Action::Sync => site_alerts::Action::Sync,
         Action::Probe => unreachable!("probes use run_worker directly"),
     };
-    run_worker(root, request, managed, || {
+    let result = run_worker::<T>(root, request, managed, || {
         site_alerts::captcha(app, provider, action)
     })
-    .await
+    .await;
+    let site = match provider {
+        Provider::Hh => "hh.ru",
+        Provider::Linkedin => "LinkedIn",
+    };
+    match &result {
+        Ok(reply) if reply.result == "dependency" => {
+            reply
+                .diagnostic
+                .as_ref()
+                .unwrap_or(&Diagnostic::Dependency)
+                .log(root, "worker", managed.unwrap_or(Channel::Chromium), site);
+        }
+        // STORAGE can also originate before run_worker. Let the calling operation report it.
+        Err(message) if message != STORAGE => {
+            record(root, "worker", message, diagnostic::details(site))
+        }
+        _ => (),
+    }
+    result
 }
 
 async fn run_worker<T: DeserializeOwned>(
     root: &Path,
     request: Request<'_>,
-    managed: Option<OsString>,
+    managed: Option<Channel>,
     on_captcha: impl FnOnce(),
 ) -> Result<Reply<T>, String> {
     let scripts = tempfile::Builder::new()
@@ -402,8 +513,9 @@ async fn run_worker<T: DeserializeOwned>(
     fs::write(&script, ENGINE).map_err(|_| STORAGE)?;
     fs::write(scripts.path().join("browser_hh.py"), HH).map_err(|_| STORAGE)?;
     fs::write(scripts.path().join("browser_linkedin.py"), LINKEDIN).map_err(|_| STORAGE)?;
-    let mut cmd = if let Some(python) = managed {
-        let mut cmd = command(&python);
+    let mut cmd = if let Some(channel) = managed {
+        let mut cmd = command(&managed_python(&runtime(root)).into_os_string());
+        cmd.env("CAREERASSIST_BROWSER_CHANNEL", channel.name());
         cmd.env("PLAYWRIGHT_BROWSERS_PATH", runtime(root).join("chromium"));
         cmd
     } else {
@@ -446,7 +558,7 @@ async fn run_worker<T: DeserializeOwned>(
         Ok(reply)
     })
     .await
-    .map_err(|_| "Истекло время ожидания браузера. / Browser timed out.")?
+    .map_err(|_| TIMEOUT)?
 }
 
 // Interactive sign-in can signal a CAPTCHA before the user finishes. Consume
@@ -618,6 +730,80 @@ mod tests {
         install(root.path()).await.unwrap();
         assert!(python.is_file());
         assert_eq!(fs::read_to_string(dir.join("ready")).unwrap(), VERSION);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandbox_failure_reuses_download_and_saves_tested_channel_for_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = runtime(root.path());
+        let python = managed_python(&dir);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        executable(
+            &python,
+            r#"cat >/dev/null
+        if [ "$CAREERASSIST_BROWSER_CHANNEL" = chromium ]; then
+            echo '{"result":"dependency","items":[],"partial":false,"diagnostic":{"code":"sandbox","stderr":"private"}}'
+        else
+            echo '{"result":"ok","items":[],"partial":false}'
+        fi"#,
+        );
+        assert_eq!(install(root.path()).await.unwrap(), "chrome");
+        assert_eq!(Channel::installed(&dir), Some(Channel::Chrome));
+        let log = fs::read_to_string(root.path().join("diagnostics.json")).unwrap();
+        assert!(log.contains("Chromium sandboxing failed!"));
+        assert!(!log.contains("private"));
+        assert_eq!(install(root.path()).await.unwrap(), "chrome_ready");
+        assert_eq!(
+            fs::read_to_string(root.path().join("diagnostics.json")).unwrap(),
+            log
+        );
+        assert!(
+            probe(root.path(), &dir, Channel::installed(&dir).unwrap())
+                .await
+                .is_ok()
+        );
+        executable(
+            &python,
+            r#"cat >/dev/null
+        if [ "$CAREERASSIST_BROWSER_CHANNEL" = chromium ]; then
+            echo '{"result":"dependency","items":[],"partial":false,"diagnostic":{"code":"sandbox"}}'
+        else
+            echo '{"result":"dependency","items":[],"partial":false,"diagnostic":{"code":"missing_executable"}}'
+        fi"#,
+        );
+        assert!(
+            install(root.path())
+                .await
+                .unwrap_err()
+                .contains("Google Chrome")
+        );
+        assert!(Channel::installed(&dir).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn library_failure_never_switches_channels_or_leaks_worker_output() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = runtime(root.path());
+        let python = managed_python(&dir);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        for name in ["libX11.so.6", "libX.so?token=private"] {
+            executable(
+                &python,
+                &format!(
+                    r#"cat >/dev/null
+            test "$CAREERASSIST_BROWSER_CHANNEL" = chromium
+            echo '{{"result":"dependency","items":[],"partial":false,"diagnostic":{{"code":"missing_library","library":"{name}"}}}}'"#
+                ),
+            );
+            let message = install(root.path()).await.unwrap_err();
+            let log = fs::read_to_string(root.path().join("diagnostics.json")).unwrap();
+            assert!(log.contains(&message));
+            assert!(log.contains("libX11.so.6"));
+            assert!(!log.contains("private"));
+            assert!(Channel::installed(&dir).is_none());
+        }
     }
 
     #[test]

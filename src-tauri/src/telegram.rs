@@ -1,5 +1,4 @@
 pub(crate) mod details;
-mod pages;
 
 use crate::{
     boards::{Listing, network},

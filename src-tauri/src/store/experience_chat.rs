@@ -187,8 +187,11 @@ pub(crate) fn matches(
     id: i64,
     revision: i64,
 ) -> Result<cv_import::ExperienceMatches> {
-    let chat = active_chat(conn, id, Some(revision))?;
-    cv_import::experience_matches(conn, &chat.draft.ok_or(NO_DRAFT)?)
+    let tx = conn.transaction()?;
+    let chat = active_chat(&tx, id, Some(revision))?;
+    let draft = chat.draft.ok_or(NO_DRAFT)?;
+    let context = experience_context::lookup(&tx, &chat.source, &chat.clarifications)?;
+    cv_import::experience_matches(&tx, &draft, &context)
 }
 
 pub(crate) fn resolve_saved_question(

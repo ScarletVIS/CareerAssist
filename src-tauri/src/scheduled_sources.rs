@@ -1,5 +1,6 @@
 use crate::{
     ai::vacancy::{AutomaticAnalysisError, AutomaticAnalysisOptions, analyze_scheduled_posting},
+    diagnostics::background,
     linkedin_searches::{self, now},
     search_limits::Queues,
     source_requests::RequestMode,
@@ -423,6 +424,28 @@ struct BoardCheck {
     new_linkedin_urls: Vec<String>,
 }
 
+// Keep only the first failure per import batch, just like the source status.
+// One bad response must not fill the diagnostic log with every pending post.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ImportFailure {
+    Analysis(String),
+    Storage(String),
+}
+
+impl ImportFailure {
+    pub(crate) fn report(self, app: &AppHandle, provider: Provider) -> String {
+        let telegram = provider == Provider::Telegram;
+        let (stage, operation, reason) = match (self, telegram) {
+            (Self::Analysis(error), true) => ("ai", "analyze_telegram", error),
+            (Self::Analysis(error), false) => ("ai", "analyze_scheduled_posting", error),
+            (Self::Storage(error), true) => ("storage", "save_telegram_post", error),
+            (Self::Storage(error), false) => ("storage", "save_scheduled_post", error),
+        };
+        background(app, stage, operation, &reason);
+        reason
+    }
+}
+
 async fn check_boards(
     app: &AppHandle,
     entry: &Source,
@@ -497,12 +520,12 @@ async fn import_queue(
             match analyze_scheduled_posting(app, options, &original, language).await {
                 Ok(value) => Some(value),
                 Err(AutomaticAnalysisError::Provider(message)) => {
-                    error.get_or_insert(message);
+                    error.get_or_insert(ImportFailure::Analysis(message));
                     break;
                 }
                 Err(AutomaticAnalysisError::Post(message)) => {
                     defer()?;
-                    error.get_or_insert(message);
+                    error.get_or_insert(ImportFailure::Analysis(message));
                     continue;
                 }
             }
@@ -531,11 +554,11 @@ async fn import_queue(
             Ok(None) => break,
             Err(message) => {
                 defer()?;
-                error.get_or_insert(message);
+                error.get_or_insert(ImportFailure::Storage(message));
             }
         }
     }
-    Ok(error)
+    Ok(error.map(|failure| failure.report(app, entry.provider)))
 }
 
 async fn run_check(
@@ -600,7 +623,10 @@ async fn run_check(
                 }
                 Ok(None) if !manual => return Ok(()),
                 Ok(None) => None,
-                Err(error) if manual => Some(error),
+                Err(error) if manual => {
+                    background(app, "search", "scan_scheduled_source", &error);
+                    Some(error)
+                }
                 Err(error) => return Err(error),
             }
         };
@@ -734,7 +760,7 @@ async fn run(
                         Some(&error),
                     )
                 })?;
-                counts.error = Some(error);
+                counts.error = Some(ImportFailure::Storage(error).report(app, provider));
             }
             Ok(counts)
         }
@@ -867,7 +893,9 @@ async fn sync_sources(
             } else {
                 None
             };
-            let mut result = run(app, key, kind, analysis, language, Some(generation)).await;
+            let mut result = run(app, key, kind, analysis, language, Some(generation))
+                .await
+                .inspect_err(|error| background(app, "search", "sync_scheduled_sources", error));
             if follow_up
                 && let Ok(counts) = &mut result
                 && counts.found.is_some()
@@ -881,6 +909,7 @@ async fn sync_sources(
                     Some(generation),
                 )
                 .await
+                .inspect_err(|error| background(app, "search", "sync_scheduled_sources", error))
             {
                 counts.imported += batch.imported;
                 counts.analysis_failed = batch.analysis_failed;
@@ -895,6 +924,7 @@ async fn sync_sources(
                             &counts.linkedin_urls,
                         )
                     })
+                    .inspect_err(|error| background(app, "storage", "count_linkedin_posts", error))
                     .unwrap_or(ready.count);
                     if ready.count == 0 {
                         counts.linkedin_ready = None;

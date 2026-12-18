@@ -51,11 +51,18 @@ pub(crate) struct Queues {
 impl Queues {
     pub(crate) fn load(profile: &Path) -> Self {
         let path = profile.join("search-limits.json");
-        let limits = std::fs::read(&path)
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Limits>(&data).ok())
-            .filter(Limits::valid)
-            .unwrap_or_default();
+        let limits = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Limits::default(),
+            data => data.ok()
+                .and_then(|bytes| serde_json::from_slice::<Limits>(&bytes).ok())
+                .filter(Limits::valid)
+                .unwrap_or_else(|| {
+                    crate::diagnostics::record(profile, "settings",
+                        "Не удалось загрузить ограничения поиска. Применены значения по умолчанию. / Could not load search limits. Using defaults.",
+                        "operation=load_search_limits".into());
+                    Limits::default()
+                }),
+        };
         Self {
             path,
             fetch: Queue::new(limits.fetch, limits.telegram_delay_ms),

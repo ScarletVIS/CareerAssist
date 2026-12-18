@@ -1,7 +1,8 @@
 use crate::{
     Db,
     ai::vacancy::{AutomaticAnalysisError, AutomaticAnalysisOptions, analyze_telegram},
-    scheduled_sources::{Cancellation, CheckKind},
+    diagnostics::background,
+    scheduled_sources::{Cancellation, CheckKind, ImportFailure},
     search_limits::Queues,
     store::{
         intake::Review,
@@ -88,9 +89,15 @@ impl ScanMode<'_> {
 }
 
 enum PostError {
-    Retry(String),
-    Stop(String),
+    Retry(ImportFailure),
+    Stop(ImportFailure),
     Cancelled,
+}
+
+impl PostError {
+    fn storage(message: String) -> Self {
+        Self::Stop(ImportFailure::Storage(message))
+    }
 }
 
 impl Scans {
@@ -158,7 +165,7 @@ async fn process_pending<F>(
     result: &mut ImportResult,
     mut on_import: impl FnMut(),
     mut process: impl FnMut(String, usize, usize) -> F,
-) -> Option<String>
+) -> Option<ImportFailure>
 where
     F: Future<Output = Result<PostResult, PostError>>,
 {
@@ -202,7 +209,7 @@ fn defer_post(
             }
             channels::mark_schedule_attempt(conn, check, url, now())
         })
-        .map_err(PostError::Stop)?;
+        .map_err(PostError::storage)?;
     }
     Ok(())
 }
@@ -295,6 +302,9 @@ async fn run(
         result.found = network.is_ok().then_some(scan.added + scan.existing);
         result.scan = scan;
         result.error = network.err();
+        if let Some(error) = &result.error {
+            background(app, "telegram", "scan_telegram_channel", error);
+        }
     }
     drop(permit);
     let Some(options) = options.filter(|_| mode.allows_analysis(check.id)) else {
@@ -330,7 +340,7 @@ async fn run(
                 }
                 channels::pending_draft(conn, check, &url)
             })
-            .map_err(PostError::Stop)?
+            .map_err(PostError::storage)?
             else {
                 return if mode.cancelled() {
                     Err(PostError::Cancelled)
@@ -364,7 +374,7 @@ async fn run(
             if !with_db(app.state(), |conn| {
                 Ok(channels::pending_draft(conn, check, &url)?.as_ref() == Some(&original))
             })
-            .map_err(PostError::Stop)?
+            .map_err(PostError::storage)?
             {
                 return Ok(PostResult::Existing);
             }
@@ -372,10 +382,12 @@ async fn run(
             drop(request);
             let analysis = match analysis {
                 Ok(result) => result,
-                Err(AutomaticAnalysisError::Provider(error)) => return Err(PostError::Stop(error)),
+                Err(AutomaticAnalysisError::Provider(error)) => {
+                    return Err(PostError::Stop(ImportFailure::Analysis(error)));
+                }
                 Err(AutomaticAnalysisError::Post(error)) => {
                     defer_post(app, mode, check, &original.url)?;
-                    return Err(PostError::Retry(error));
+                    return Err(PostError::Retry(ImportFailure::Analysis(error)));
                 }
             };
             let reviewed = analysis.as_ref().map(|vacancy| {
@@ -397,18 +409,21 @@ async fn run(
                 Ok(stored) => stored.ok_or(PostError::Cancelled),
                 Err(error) if matches!(mode, ScanMode::Source { .. }) => {
                     defer_post(app, mode, check, &original.url)?;
-                    Err(PostError::Retry(error))
+                    Err(PostError::Retry(ImportFailure::Storage(error)))
                 }
-                Err(error) => Err(PostError::Stop(error)),
+                Err(error) => Err(PostError::storage(error)),
             }
         },
     )
     .await;
-    if let Some(error) = error {
-        if !matches!(mode, ScanMode::Source { .. }) {
-            let _ = with_db(app.state(), |conn| {
+    if let Some(failure) = error {
+        let error = failure.report(app, Provider::Telegram);
+        if !matches!(mode, ScanMode::Source { .. })
+            && let Err(reason) = with_db(app.state(), |conn| {
                 channels::record_analysis_error(conn, check, &error)
-            });
+            })
+        {
+            background(app, "storage", "save_telegram_post", &reason);
         }
         result.analysis_failed = true;
         result.error = Some(error);
@@ -532,6 +547,7 @@ pub(crate) async fn sync_telegram_channels(
             None,
         )
         .await
+        .inspect_err(|error| background(&app, "telegram", "sync_telegram_channels", error))
         {
             imported += result.imported;
         }
@@ -596,6 +612,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_imports_stay_quiet_and_database_failures_keep_their_source() {
+        for (outcome, expected) in [
+            (PostError::Cancelled, None),
+            (
+                PostError::storage("write failed".into()),
+                Some(ImportFailure::Storage("write failed".into())),
+            ),
+        ] {
+            let mut outcome = Some(outcome);
+            let mut result = ImportResult::default();
+            let error = process_pending(
+                vec!["first".into(), "unreached".into()],
+                |_, _| {},
+                &mut result,
+                || panic!("no import expected"),
+                |_, _, _| ready(Err(outcome.take().unwrap())),
+            )
+            .await;
+            assert_eq!(error, expected);
+            assert_eq!(result.imported, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn malformed_posts_allow_later_imports_but_provider_failure_stops_the_batch() {
         let scans = Scans::default();
         let running = scans.try_claim("engineers").unwrap().unwrap();
@@ -611,10 +651,14 @@ mod tests {
             || {},
             |draft, _, _| {
                 let outcome = match draft.as_str() {
-                    "malformed" => Err(PostError::Retry("Malformed result".into())),
+                    "malformed" => Err(PostError::Retry(ImportFailure::Analysis(
+                        "Malformed result".into(),
+                    ))),
                     "vacancy" => Ok(PostResult::Imported),
                     "announcement" => Ok(PostResult::Skipped),
-                    "offline" => Err(PostError::Stop("Unavailable provider".into())),
+                    "offline" => Err(PostError::Stop(ImportFailure::Analysis(
+                        "Unavailable provider".into(),
+                    ))),
                     _ => panic!("The provider should receive no more posts"),
                 };
                 attempted.push(draft);
@@ -627,7 +671,10 @@ mod tests {
             attempted,
             ["malformed", "vacancy", "announcement", "offline"]
         );
-        assert_eq!(error.as_deref(), Some("Malformed result"));
+        assert_eq!(
+            error,
+            Some(ImportFailure::Analysis("Malformed result".into()))
+        );
         assert_eq!((result.imported, result.skipped), (1, 1));
         let progress = scans.progress.lock().unwrap()["engineers"];
         assert_eq!((progress.processed, progress.total), (3, Some(5)));

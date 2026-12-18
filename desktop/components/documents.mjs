@@ -1,8 +1,11 @@
-import {createAiDraft, createRewriteState} from "./ai-draft.mjs";
+import {createAiDraft, createRewriteState, providerError} from "./ai-draft.mjs";
 import {readingView, readingButton} from "./document-reading.mjs";
+import {applicationMessage, mentionsSkill} from "./application-message.mjs";
+import {resumePdfBlocks} from "./reading-sections.mjs";
 
 const copy = {
   ru: {
+    pdf: "Сохранить в PDF", pdfSaved: "Резюме сохранено в PDF.",
     improve: "Улучшить с помощью ИИ", review: "Посмотреть правку ИИ", waiting: "Готовится правка…",
     edit: "Править", read: "Читать", documents: "Документы", back: "К вакансиям", backProfile: "К профилю",
     general: "Общее резюме", generalAction: "Составить общее резюме", tailoredAction: "Резюме под вакансию",
@@ -14,8 +17,8 @@ const copy = {
     history: "Сохранённые версии", empty: "Сохранённых версий пока нет.",
     sources: "Источники", version: "Версия", saved: "Сохранена", sent: "Отправлена",
     mark: "Отметить как отправленную", copyVersion: "Создать копию для правок",
-    evidence: "Примеры из опыта", hello: "Здравствуйте!",
-    interest: role => `Откликаюсь на вакансию "${role}".`,
+    evidence: "Примеры из опыта",
+    letterHelp: "Выберите один кейс для короткого отклика. Лучше всего подойдёт пример с конкретным результатом.",
     draft: "Черновик", resumeDraft: "Продолжить черновик", deleteDraft: "Удалить черновик",
     deleteDraftQuestion: "Удалить черновик?", deleteDraftHelp: "Текст черновика и предложение ИИ будут удалены.",
     deleteVersion: "Удалить версию", deleteVersionQuestion: "Удалить сохранённую версию?",
@@ -25,6 +28,7 @@ const copy = {
     storageError: "Не удалось сохранить состояние на диск. Оно доступно до закрытия приложения.",
   },
   en: {
+    pdf: "Save as PDF", pdfSaved: "Résumé saved as PDF.",
     improve: "Improve with AI", review: "Review AI edit", waiting: "Preparing an edit…",
     edit: "Edit", read: "Read", documents: "Documents", back: "Back to vacancies", backProfile: "Back to profile",
     general: "General résumé", generalAction: "Compose general résumé", tailoredAction: "Tailor résumé",
@@ -36,7 +40,7 @@ const copy = {
     history: "Saved versions", empty: "No saved versions yet.",
     sources: "Source cases", version: "Version", saved: "Saved", sent: "Sent",
     mark: "Mark as sent", copyVersion: "Edit a copy", evidence: "Selected experience",
-    hello: "Hello,", interest: role => `I'm applying for the ${role} position.`,
+    letterHelp: "Choose one case for a short message. An example with a specific outcome works best.",
     draft: "Draft", resumeDraft: "Resume draft", deleteDraft: "Delete draft",
     deleteDraftQuestion: "Delete this draft?", deleteDraftHelp: "The draft text and AI suggestion will be deleted.",
     deleteVersion: "Delete version", deleteVersionQuestion: "Delete this saved version?",
@@ -57,9 +61,7 @@ function matchingSkill(job) {
     const key = normalize(name);
     if (!key) return 0;
     if (!scores.has(key)) {
-      const literal = key.replace(/[.*+?${}()|[\]\\]/g, "\\$&");
-      const mentioned = new RegExp(`(?:^|[^\\p{L}\\p{N}_+#])${literal}(?![\\p{L}\\p{N}_+#])`, "u");
-      scores.set(key, required.has(key) ? 2 : Number(mentioned.test(context)));
+      scores.set(key, required.has(key) ? 2 : Number(mentionsSkill(context, key)));
     }
     return scores.get(key);
   };
@@ -73,20 +75,34 @@ export function suggestedCases(job, stories) {
   })).sort((a, b) => b.score - a.score);
 }
 
-export function composeDocument(kind, job, profile, cases, lang) {
-  const t = copy[lang] ?? copy.ru;
-  const role = job ? [job.title, job.company].filter(Boolean).join(" · ") : profile.role;
-  const name = [profile.name, profile.details?.familyName].filter(Boolean).join(" ");
-  const facts = cases.map(item => [item.title, item.action, item.result].filter(Boolean).join("\n"));
+function selectedStories(kind, ranked) {
+  if (kind !== "letter" || !ranked.length) return ranked.map(row => row.story);
+  // Among equally relevant examples, prefer one with a concrete outcome.
+  const best = ranked.find(row => row.score === ranked[0].score && row.story.result?.trim()) ?? ranked[0];
+  return [best.story];
+}
+
+function relevantSkills(job, candidates) {
   const skillNames = new Map();
   const match = job ? matchingSkill(job) : () => true;
-  for (const name of [...(profile.skills ?? []), ...cases.flatMap(story => story.skills ?? [])]) {
+  for (const name of candidates) {
     if (match(name) && !skillNames.has(normalize(name))) skillNames.set(normalize(name), name);
   }
-  const skills = skillNames.size ? `${t.skills}: ${[...skillNames.values()].join(", ")}` : "";
+  return [...skillNames.values()];
+}
+
+export function composeDocument(kind, job, profile, cases, lang) {
+  const name = [profile.name, profile.details?.familyName].filter(Boolean).join(" ");
   if (kind === "letter" && job) {
-    return [t.hello, t.interest(role), profile.summary, skills, ...facts, name].filter(Boolean).join("\n\n");
+    const [story] = selectedStories(kind, suggestedCases(job, cases));
+    const skills = relevantSkills(job, [...(story?.skills ?? []), ...(profile.skills ?? [])]);
+    return applicationMessage(job, name, story, skills, lang);
   }
+  const t = copy[lang] ?? copy.ru;
+  const role = job ? [job.title, job.company].filter(Boolean).join(" · ") : profile.role;
+  const facts = cases.map(item => [item.title, item.action, item.result].filter(Boolean).join("\n"));
+  const skillNames = relevantSkills(job, [...(profile.skills ?? []), ...cases.flatMap(story => story.skills ?? [])]);
+  const skills = skillNames.length ? `${t.skills}: ${skillNames.join(", ")}` : "";
   return [name, role, profile.location, profile.workFormat, profile.summary, skills,
     facts.length && t.evidence, ...facts].filter(Boolean).join("\n\n");
 }
@@ -210,8 +226,9 @@ export async function renderDocuments(vacancyId, ctx) {
   }
 
   function start(kind) {
-    const ranked = suggestedCases(job, ctx.library.cases);
-    state.editor = {step: "cases", kind, caseIds: ranked.filter(row => row.score > 0).map(row => row.story.id)};
+    const matched = suggestedCases(job, ctx.library.cases).filter(row => row.score > 0);
+    const caseIds = selectedStories(kind, matched).map(story => story.id);
+    state.editor = {step: "cases", kind, caseIds};
     showEditor(true);
   }
 
@@ -235,8 +252,11 @@ export async function renderDocuments(vacancyId, ctx) {
     const {kind} = record;
     const form = el("form", null, "card workspace-form");
     const ranked = suggestedCases(job, ctx.library.cases);
-    const existing = new Set(ranked.map(({story}) => story.id));
-    const chosen = new Set(record.caseIds.filter(id => existing.has(id)));
+    const letter = kind === "letter";
+    const previous = new Set(record.caseIds);
+    const retained = ranked.filter(({story}) => previous.has(story.id));
+    // Older in-progress letters may still have several cases checked.
+    const chosen = new Set(selectedStories(kind, retained).map(story => story.id));
     const compose = button(t.compose, () => {
       const selected = ranked.filter(row => chosen.has(row.story.id)).map(row => row.story);
       const body = composeDocument(kind, job, profile, selected, ctx.lang);
@@ -254,9 +274,11 @@ export async function renderDocuments(vacancyId, ctx) {
       group.append(el("legend", title), tags);
       for (const {story} of items) {
         const pick = el("input");
-        pick.type = "checkbox";
+        pick.type = letter ? "radio" : "checkbox";
+        if (letter) pick.name = "letter-case";
         pick.checked = chosen.has(story.id);
         pick.onchange = () => {
+          if (letter) chosen.clear();
           if (pick.checked) chosen.add(story.id);
           else chosen.delete(story.id);
           record.caseIds = [...chosen];
@@ -270,6 +292,7 @@ export async function renderDocuments(vacancyId, ctx) {
       form.append(group);
     }
     form.append(el("h2", general ? t.general : kind === "resume" ? t.tailoredAction : t.letterAction));
+    if (letter) form.append(el("p", t.letterHelp, "company"));
     caseGroup(ranked.filter(row => row.score > 0), t.suggested);
     caseGroup(ranked.filter(row => row.score === 0), ranked.some(row => row.score > 0) ? t.remaining : t.cases);
     const actions = el("div", null, "actions");
@@ -277,6 +300,23 @@ export async function renderDocuments(vacancyId, ctx) {
     form.append(actions);
     editor.replaceChildren(form);
     if (focus) form.querySelector("input, button")?.focus();
+  }
+
+  function pdfButton(getBody, sources, error) {
+    const download = button(t.pdf, async () => {
+      if (download.disabled || !ctx.isCurrent()) return;
+      const blocks = resumePdfBlocks(getBody(), sources);
+      if (!blocks.length) return;
+      download.disabled = true;
+      error.textContent = "";
+      try {
+        const saved = await ctx.invoke("export_resume_pdf", {blocks, language: ctx.lang});
+        if (saved && ctx.isCurrent()) ctx.notice(t.pdfSaved);
+      } catch (cause) {
+        if (ctx.isCurrent()) error.textContent = providerError(cause, ctx.lang);
+      } finally { download.disabled = !getBody().trim(); }
+    });
+    return download;
   }
 
   function editText(record, focus, editCopy) {
@@ -304,7 +344,15 @@ export async function renderDocuments(vacancyId, ctx) {
     const actions = el("div", null, "actions");
     const remove = button(t.deleteDraft, () => confirm(remove, t.deleteDraftQuestion, t.deleteDraftHelp, t.deleteDraft,
       () => discardEditor), "document-delete");
-    actions.append(save, button(t.history, () => showHistory(true)), remove);
+    actions.append(save);
+    if (kind === "resume") {
+      const download = pdfButton(() => text.value, sources, error);
+      const sync = () => { download.disabled = !text.value.trim(); };
+      text.addEventListener("input", sync, {signal});
+      sync();
+      actions.append(download);
+    }
+    actions.append(button(t.history, () => showHistory(true)), remove);
     const title = `${t.draft} · ${t[kind]}`;
     const options = {title, lang: ctx.lang, kind, sources};
     const header = el("div", null, "document-edit-header");
@@ -421,6 +469,7 @@ export async function renderDocuments(vacancyId, ctx) {
     const error = el("p", null, "workspace-error");
     error.setAttribute("role", "alert");
     const actions = el("div", null, "actions");
+    if (selected.kind === "resume") readerHeading.append(pdfButton(() => selected.body, selected.sources, error));
     actions.append(readingButton(() => selected.body, options), button(t.copyText, async () => {
       error.textContent = "";
       try {

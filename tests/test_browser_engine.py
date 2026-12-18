@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -66,6 +66,69 @@ MEMBER_NAV = '<nav id="global-nav"><a href="/jobs/">Jobs</a></nav>'
 
 
 class EngineTests(unittest.TestCase):
+    def test_launch_diagnostics_only_return_codes_and_loader_names(self):
+        for message, code in (
+                ("BrowserType.launch: Chromium sandboxing failed!", "sandbox"),
+                ("No usable sandbox! Ubuntu AppArmor", "sandbox"),
+                ("Failed to move to new namespace: Operation not permitted", "sandbox"),
+                ("Executable doesn't exist at /home/example", "missing_executable"),
+                ("Chromium distribution 'chrome' is not found at /opt", "missing_executable"),
+                ("Timeout 15000ms exceeded.", "timeout"),
+                ("setsockopt: Operation not permitted (1) signal=SIGTRAP", "permission"),
+                ("process did exit: signal=SIGTRAP", "crash"),
+                ("error while loading shared libraries: /home/example/libbad.so: secret", "missing_library"),
+                ("error while loading shared libraries: lib" + "x" * 200 + ".so: secret", "missing_library"),
+                ("--user-data-dir=/tmp/sandbox", "unknown")):
+            with self.subTest(message=message):
+                error = RuntimeError(message + " https://user:token@example.org/?secret=1")
+                self.assertEqual(engine.launch_diagnostic(error), {"code": code})
+        error = RuntimeError("chrome: error while loading shared libraries: libX11.so.6: cannot open file")
+        self.assertEqual(engine.launch_diagnostic(error), {"code": "missing_library", "library": "libX11.so.6"})
+
+    def test_probe_errors_never_expose_private_data_or_change_normal_replies(self):
+        for error, code, result in ((ImportError("secret"), "dependency", "dependency"),
+                                    (PermissionError("secret"), "permission", "dependency"),
+                                    (ValueError("secret"), "unknown", "layout")):
+            with patch.object(engine, "run", side_effect=error):
+                self.assertEqual(engine.handle_request(b'{"action":"probe","provider":"hh"}'),
+                                 dict(engine.reply(result), diagnostic={"code": code}))
+                self.assertEqual(engine.handle_request(b'{"action":"sync","provider":"hh"}'), engine.reply(result))
+        self.assertEqual(engine.handle_request(b'{'), engine.reply("layout"))
+
+    def test_only_explicit_linux_chrome_may_skip_managed_executable(self):
+        api = MagicMock(Error=RuntimeError)
+        chromium = api.sync_playwright.return_value.__enter__.return_value.chromium
+        probe = dict(action="probe", provider="hh")
+        with (patch.dict(sys.modules, {"playwright.sync_api": api}),
+              tempfile.TemporaryDirectory() as temp):
+            chromium.executable_path = str(Path(temp) / "missing")
+            for platform, channel in (("linux", "chrome-beta"), ("linux", "/tmp/chrome"), ("darwin", "chrome")):
+                with (patch.object(sys, "platform", platform),
+                      patch.dict(os.environ, CAREERASSIST_BROWSER_CHANNEL=channel)):
+                    self.assertEqual(engine.run(probe),
+                                     dict(engine.reply("dependency"), diagnostic={"code": "missing_executable"}))
+            chromium.launch.assert_not_called()
+            with (patch.object(sys, "platform", "linux"),
+                  patch.dict(os.environ, CAREERASSIST_BROWSER_CHANNEL="chrome")):
+                self.assertEqual(engine.run(probe), engine.reply("ok"))
+                chromium.launch.assert_called_once_with(
+                    channel="chrome", headless=True, chromium_sandbox=True, timeout=15000)
+                launch = chromium.launch_persistent_context
+                launch.side_effect = RuntimeError("Chromium sandboxing failed! /home/secret")
+                connect = dict(action="connect", provider="hh", profile=temp)
+                self.assertEqual(engine.run(connect), dict(engine.reply("dependency"), diagnostic={"code": "sandbox"}))
+                self.assertEqual(launch.call_args.kwargs["channel"], "chrome")
+                self.assertIs(launch.call_args.kwargs["chromium_sandbox"], True)
+                self.assertEqual(launch.call_args.args, (Path(temp),))
+                launch.side_effect = RuntimeError("SingletonLock /home/secret")
+                self.assertEqual(engine.run(connect), engine.reply("busy"))
+            with patch.dict(os.environ, CAREERASSIST_BROWSER_CHANNEL=""):
+                chromium.executable_path = str(ENGINE)
+                chromium.launch.side_effect = RuntimeError("Chromium sandboxing failed! /home/secret")
+                self.assertEqual(json.loads(engine.encode(engine.run(probe))),
+                                 dict(engine.reply("dependency"), diagnostic={"code": "sandbox"}))
+                self.assertEqual(chromium.launch.call_args.kwargs["channel"], "chromium")
+
     def test_action_pause_respects_deadline_and_rechecks_page(self):
         page = Mock(url=hh.LIST)
         with (patch.object(hh, "monotonic", return_value=100),
@@ -214,7 +277,7 @@ class EngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as profile, patch.object(
                 BrowserType, "launch_persistent_context", side_effect=Error("Unavailable")) as launch:
             result = engine.run(dict(provider="linkedin", action="scheduled", profile=profile, url=SEARCH, limit=1))
-            self.assertEqual(result, engine.reply("dependency"))
+            self.assertEqual(result, dict(engine.reply("dependency"), diagnostic={"code": "unknown"}))
             launch.assert_called_once()
             self.assertIs(launch.call_args.kwargs["headless"], True)
 

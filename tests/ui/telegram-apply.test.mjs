@@ -18,7 +18,7 @@ test("Telegram and employer websites enable and pause independently, retaining u
   assert.equal(flow.find(n => n.textContent?.includes("contact@example.org")), undefined);
   await flow.button("Enable automatic submissions").onclick();
   assert.deepEqual(actions, [["telegram_apply_save", {rule: {
-    enabled: true, channelId: 17, resumeId: 3, dailyLimit: 7, letterProvider: "codex",
+    enabled: true, channelIds: [17], resumeId: 3, dailyLimit: 7, letterProvider: "codex",
     filters: {minMatch: 0, keySkills: [], exclude: []},
   }}]]);
   assert.equal(pause("external"), undefined);
@@ -77,12 +77,15 @@ test("connecting a directory channel unlocks review but never enables submission
   });
   const flow = open("telegram");
   assert.ok(flow.button("Next").disabled);
-  const channel = flow.find(n => n.type === "radio");
+  const channel = flow.find(n => n.type === "checkbox");
   channel.checked = true;
   channel.onchange();
   assert.ok(flow.button("Next").disabled);
-  flow.button("SQL").onclick();
-  await flow.button("Connect channel").onclick();
+  const skills = flow.find(n => n.attributes.role === "combobox" && n.parent.textContent === "Required skills");
+  skills.value = "SQL";
+  skills.oninput();
+  skills.onkeydown({key: "Enter", preventDefault() {}});
+  await flow.button("Connect channels · 1").onclick();
   assert.equal(flow.button("Next").disabled, false);
   await flow.next();
   await flow.next();
@@ -91,7 +94,32 @@ test("connecting a directory channel unlocks review but never enables submission
   assert.deepEqual(actions.map(([command]) => command), ["add_telegram_sources"]);
   await flow.button("Enable automatic submissions").onclick();
   assert.equal(actions[1][0], "telegram_apply_save");
-  assert.equal(actions[1][1].rule.channelId, 105);
+  assert.deepEqual(actions[1][1].rule.channelIds, [105]);
   assert.equal(actions[1][1].rule.letterProvider, "codex");
   assert.deepEqual(actions[1][1].rule.filters.keySkills, ["SQL"]);
+});
+
+test("a single reviewed rule includes every selected schedule and one shared limit", async t => {
+  const sources = [17, 18, 19].map(id => ({id, provider: "telegram", name: "Jobs " + id,
+    mode: id === 19 ? "paused" : "active", query: "https://t.me/jobs_" + id}));
+  const {open, actions} = await setupAutoApply(t, {sources});
+  const flow = open("telegram");
+  flow.button("Connected").onclick();
+  flow.button("Select results").onclick();
+  assert.ok(flow.find(n => n.textContent === "Channels selected · 2"));
+  flow.button("Skip to selected channels").onclick();
+  assert.equal(document.activeElement.textContent, "Channels selected · 2");
+  await flow.next();
+  assert.ok(flow.find(n => n.textContent === "Shared daily limit"));
+  await flow.next();
+  const review = flow.find(n => n.className === "auto-apply-review-channels");
+  assert.match(review.textContent, /@jobs_17\nJobs 18 · @jobs_18/);
+  assert.equal(review.tabIndex, 0);
+  assert.deepEqual(actions, []);
+  await flow.button("Enable automatic submissions").onclick();
+  assert.deepEqual(actions[0][1].rule.channelIds, [17, 18]);
+  const reopened = open("telegram");
+  assert.ok(reopened.find(n => n.value === "jobs_18").checked);
+  reopened.button("Clear selection").onclick();
+  assert.ok(reopened.button("Next").disabled);
 });

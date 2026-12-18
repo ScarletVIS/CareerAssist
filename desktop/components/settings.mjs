@@ -3,6 +3,7 @@ import {tokenUsageCard} from "./ai-token-usage.mjs";
 import {renderGmailSettings} from "./gmail.mjs";
 import {button, element, field} from "./application-fields.mjs";
 import {renderBrowserSetup} from "./browser-settings.mjs";
+import {diagnosticLogsCard} from "./diagnostic-logs.mjs";
 import {renderLinkedInSettings} from "./linkedin-account.mjs";
 import {renderHhSettings} from "./hh-sync.mjs";
 import {catalogExchange, catalogStatus} from "./catalog-exchange.mjs";
@@ -375,7 +376,7 @@ function performanceSettings({lang, invoke, isCurrent}) {
   return card;
 }
 
-function settingsTabs(content, lang, initial, createPerformance, refreshUsage) {
+function settingsTabs(content, lang, initial, {createPerformance, refreshUsage, refreshLogs}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const bar = element("div", null, "section-navigation settings-tabs");
   bar.setAttribute("role", "tablist");
@@ -386,6 +387,7 @@ function settingsTabs(content, lang, initial, createPerformance, refreshUsage) {
     ["connections", tr("Подключения", "Connections")],
     ["ai", tr("ИИ и расшифровка", "AI and transcription")],
     ["performance", tr("Производительность", "Performance")],
+    ["logs", tr("Логи", "Logs")],
   ].map(([id, caption], index) => {
     const tab = button(caption, () => select(index));
     const panel = element("div", null, "settings-panel settings-" + id);
@@ -407,7 +409,7 @@ function settingsTabs(content, lang, initial, createPerformance, refreshUsage) {
     content.append(panel);
     return {id, tab, panel};
   });
-  function select(index) {
+  function select(index, errorMessage) {
     // Keep the forms mounted so changing tabs never resets an edit or restarts a sign-in.
     tabs.forEach(({tab, panel}, i) => {
       tab.setAttribute("aria-selected", String(i === index));
@@ -417,9 +419,16 @@ function settingsTabs(content, lang, initial, createPerformance, refreshUsage) {
     const {id, panel} = tabs[index];
     if (id === "performance" && !panel.children.length) panel.append(createPerformance());
     if (id === "ai") void refreshUsage();
+    if (id === "logs") void refreshLogs(errorMessage);
+  }
+  function openLogs(errorMessage) {
+    const index = tabs.findIndex(({id}) => id === "logs");
+    select(index, errorMessage);
+    tabs[index].tab.focus();
+    tabs[index].tab.scrollIntoView({block: "start"});
   }
   select(tabs.findIndex(({id}) => id === initial));
-  return Object.fromEntries(tabs.map(({id, panel}) => [id, panel]));
+  return {openLogs, ...Object.fromEntries(tabs.map(({id, panel}) => [id, panel]))};
 }
 
 function jobAssistSettings({lang, invoke, isCurrent, openJobAssist}) {
@@ -495,8 +504,13 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const initial = focusGmail || focusHh || focusLinkedIn || focusJobAssist ? "connections"
     : focusAi || focusTranscription ? "ai" : "general";
   const usage = tokenUsageCard({lang, invoke, isCurrent});
-  const {general, connections, ai} = settingsTabs(content, lang, initial,
-    () => performanceSettings({lang, invoke, isCurrent}), usage.refresh);
+  const diagnostics = diagnosticLogsCard({lang, invoke, isCurrent});
+  const {general, connections, ai, logs, openLogs} = settingsTabs(content, lang, initial, {
+    createPerformance: () => performanceSettings({lang, invoke, isCurrent}),
+    refreshUsage: usage.refresh,
+    refreshLogs: diagnostics.refresh,
+  });
+  logs.append(diagnostics.card);
 
   const themeOptions = Object.entries(themes).map(([id, name]) => [id, t(name)]);
   const languages = [["ru", "Русский", "ru"], ["en", "English", "en"]];
@@ -594,7 +608,7 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   ai.append(section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
     transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}),
     usage.card);
-  renderBrowserSetup({content: setup, lang, invoke, isCurrent});
+  renderBrowserSetup({content: setup, lang, invoke, isCurrent, openLogs});
   void renderHhSettings({content: hh, lang, invoke, isCurrent, registerHhRefresh, onHhChange, openTracker});
   void renderLinkedInSettings({content: linkedIn, lang, invoke, isCurrent, openLinkedInSearch, openLinkedInIntake});
   if ((focusHh || focusLinkedIn || focusJobAssist) && isCurrent()) {

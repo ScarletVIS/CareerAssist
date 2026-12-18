@@ -1,6 +1,7 @@
 use crate::{
     Db,
     boards::{self, Listing},
+    diagnostics::background,
     headhunter, job_boards,
     linkedin_searches::now,
     scheduled_sources::Cancellation,
@@ -137,6 +138,7 @@ pub(crate) async fn run(
         Err(error) => (Vec::new(), Some(error), None),
     };
     let checked = now() + schedule_jitter();
+    let mut rejected_batch = None;
     let result = with_db(app.state(), |conn| {
         if stop.is_some_and(Cancellation::requested) {
             return Ok(None);
@@ -145,21 +147,32 @@ pub(crate) async fn run(
             // The rejected batch has rolled back. Record the failure without fetching again on the next poll.
             Err(error) if !rows.is_empty() => {
                 claim.catalog_cursor = previous_cursor;
-                searches::finish(conn, &claim, checked, &[], Some(&error.to_string()))
+                rejected_batch = Some(error.to_string());
+                searches::finish(conn, &claim, checked, &[], rejected_batch.as_deref())
             }
             result => result,
         }?;
         Ok(saved.map(|search| (search, found)))
     })?;
-    if result.is_some()
-        && claim.provider == Provider::Hh
-        && error.as_deref() == Some(headhunter::CAPTCHA)
-    {
-        crate::site_alerts::captcha(
-            app,
-            crate::browser_engine::Provider::Hh,
-            crate::site_alerts::Action::Search,
-        );
+    if result.is_some() {
+        if let Some(reason) = rejected_batch {
+            background(app, "storage", "save_scheduled_post", &reason);
+        }
+        if let Some(reason) = error {
+            let stage = if claim.provider == Provider::Hh {
+                "hh"
+            } else {
+                "search"
+            };
+            background(app, stage, "scan_vacancy_search", &reason);
+            if claim.provider == Provider::Hh && reason == headhunter::CAPTCHA {
+                crate::site_alerts::captcha(
+                    app,
+                    crate::browser_engine::Provider::Hh,
+                    crate::site_alerts::Action::Search,
+                );
+            }
+        }
     }
     Ok(result)
 }

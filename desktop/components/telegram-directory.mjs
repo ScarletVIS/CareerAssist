@@ -49,6 +49,47 @@ function minor(label, onClick) {
   return action;
 }
 
+export function telegramCategorySelect(lang) {
+  const tr = translate(lang);
+  const category = element("select");
+  category.setAttribute("aria-label", tr("Категория", "Category"));
+  category.append(Object.assign(element("option", tr("Все категории", "All categories")), {value: ""}));
+  for (const [key, names] of Object.entries(telegramCategories)) {
+    category.append(Object.assign(element("option", names[lang]), {value: key}));
+  }
+  return category;
+}
+
+export function telegramDirectoryRow({channel, name, detail, disabled, checked, preview = true},
+  {invoke, isCurrent, lang, previewError}) {
+  const row = element("div", null, "directory-row directory-channel");
+  const label = element("label");
+  const check = Object.assign(element("input"), {type: "checkbox", value: channel, disabled, checked});
+  const info = element("span");
+  info.append(element("strong", name), element("small", detail));
+  label.append(check, info);
+  row.append(label);
+  if (preview) {
+    const link = element("a");
+    link.href = `https://t.me/s/${channel}`;
+    link.onclick = async event => {
+      event.preventDefault();
+      if (!isCurrent()) return;
+      previewError.textContent = "";
+      try {
+        await invoke("open_telegram_directory_channel", {channel});
+      } catch (cause) {
+        if (isCurrent()) previewError.textContent = providerError(cause, lang);
+      }
+    };
+    const badge = providerIcon("telegram");
+    link.setAttribute("aria-label", `${badge.title} @${channel}`);
+    link.append(badge, element("span", "@" + channel));
+    row.append(link);
+  }
+  return {row, check};
+}
+
 export function createTelegramDirectory({lang, invoke, settings, aiPreferences, isCurrent, back,
   openProfile, openSettings, onAdded, mode, selectProvider, setBusy, showTelegram}) {
   const tr = translate(lang);
@@ -56,12 +97,7 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
   const selected = new Set();
   const bulk = element("form", null, "workspace-form directory-form");
   const custom = element("form", null, "workspace-form directory-form");
-  const category = element("select");
-  category.setAttribute("aria-label", tr("Категория", "Category"));
-  category.append(Object.assign(element("option", tr("Все категории", "All categories")), {value: ""}));
-  for (const [key, names] of Object.entries(telegramCategories)) {
-    category.append(Object.assign(element("option", names[lang]), {value: key}));
-  }
+  const category = telegramCategorySelect(lang);
   let current, loading, failure, profile, connected, available, batch;
   let saving = false, selectedOnly = false;
 
@@ -181,11 +217,12 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
 
     const checks = [];
     const result = items.map((item, index) => {
-      const {name, channel, category: group} = item;
-      const row = element("div", null, "directory-row directory-channel");
-      const label = element("label");
-      const check = Object.assign(element("input"), {type: "checkbox", disabled: isConnected(item),
-        checked: selected.has(channel)});
+      const {channel, name} = item;
+      const disabled = isConnected(item);
+      const detail = telegramCategories[item.category][lang] +
+        (disabled ? tr(" · Уже подключён", " · Already connected") : "");
+      const {row, check} = telegramDirectoryRow({channel, name, detail, disabled, checked: selected.has(channel)},
+        {invoke, isCurrent, lang, previewError});
       checks.push(check);
       check.onchange = () => {
         if (check.checked) selected.add(channel);
@@ -203,26 +240,6 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
           check.focus({preventScroll: true});
         }
       };
-      const info = element("span");
-      info.append(element("strong", name), element("small", telegramCategories[group][lang] +
-        (check.disabled ? tr(" · Уже подключён", " · Already connected") : "")));
-      label.append(check, info);
-      const link = element("a");
-      link.href = `https://t.me/s/${channel}`;
-      link.onclick = async event => {
-        event.preventDefault();
-        if (!isCurrent()) return;
-        previewError.textContent = "";
-        try {
-          await invoke("open_telegram_directory_channel", {channel});
-        } catch (cause) {
-          if (isCurrent()) previewError.textContent = providerError(cause, lang);
-        }
-      };
-      const badge = providerIcon("telegram");
-      link.setAttribute("aria-label", `${badge.title} @${channel}`);
-      link.append(badge, element("span", "@" + channel));
-      row.append(label, link);
       return row;
     });
     if (telegramTab && !term && !category.value && !selectedOnly) result.unshift(own);

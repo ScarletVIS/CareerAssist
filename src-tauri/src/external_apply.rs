@@ -6,6 +6,7 @@ pub(crate) use resume::resume_docx;
 
 use crate::{
     Db, apply_letter,
+    diagnostics::background,
     external_form::{self, Applicant, Outcome},
     store::external_apply as store,
     with_db,
@@ -73,6 +74,9 @@ pub(crate) async fn external_apply_tick(
     let (url, description) = match target {
         Ok(url) => url,
         Err(problem) => {
+            if let destination::Problem::Retry(reason) = &problem {
+                background(&app, "hh", "external_apply_lookup", reason);
+            }
             with_db(app.state(), |conn| match problem {
                 destination::Problem::HhOnly => store::hh_only(conn, &work, destination::HH_ONLY),
                 destination::Problem::Skip(why) => store::skip(conn, &work, &why),
@@ -100,6 +104,13 @@ pub(crate) async fn external_apply_tick(
     let form = match external_form::inspect(&url).await {
         Ok(form) => form,
         Err(problem) => {
+            match &problem {
+                external_form::InspectError::Skip(reason) if !reason.starts_with("HTTP ") => (),
+                external_form::InspectError::Skip(reason)
+                | external_form::InspectError::Retry(reason) => {
+                    background(&app, "applications", "external_apply_inspect", reason);
+                }
+            }
             with_db(app.state(), |conn| match problem {
                 external_form::InspectError::Skip(why) => store::skip(conn, &work, &why),
                 external_form::InspectError::Retry(why) => store::defer(conn, &work, &why),
@@ -149,6 +160,7 @@ pub(crate) async fn external_apply_tick(
                     return Ok(0);
                 }
                 Err(apply_letter::Failure::Skip(reason)) => {
+                    background(&app, "ai", "external_apply_letter", reason);
                     with_db(app.state(), |conn| store::skip(conn, &work, reason))?;
                     return Ok(0);
                 }
@@ -171,6 +183,9 @@ pub(crate) async fn external_apply_tick(
         return Ok(0);
     }
     let outcome = form.submit(&applicant).await;
+    if let Outcome::Skipped(reason) | Outcome::Uncertain(reason) = &outcome {
+        background(&app, "applications", "external_apply_submit", reason);
+    }
     with_db(app.state(), |conn| store::finish(conn, &work, &outcome))?;
     Ok(usize::from(matches!(outcome, Outcome::Sent)))
 }

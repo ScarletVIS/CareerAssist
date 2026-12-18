@@ -11,6 +11,7 @@ pub(crate) mod documents;
 pub(crate) mod experience;
 pub(crate) mod experience_chat;
 pub(crate) mod experience_context;
+mod experience_names;
 pub(crate) mod external_apply;
 pub(crate) mod fit;
 pub(crate) mod import;
@@ -43,7 +44,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 39;
+const SCHEMA_VERSION: i64 = 40;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -134,6 +135,9 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 39 {
         tx.execute_batch(include_str!("schema-v39.sql"))?;
+    }
+    if version < 40 {
+        tx.execute_batch(include_str!("schema-v40.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -234,7 +238,27 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v40_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER queue_telegram_apply;
+         DROP TRIGGER invalidate_telegram_apply;
+         DROP TRIGGER remove_telegram_apply_channel;
+         ALTER TABLE telegram_apply_rule ADD COLUMN channel_id INTEGER REFERENCES telegram_channel(id) ON DELETE SET NULL;
+         UPDATE telegram_apply_rule SET channel_id=(SELECT min(channel_id) FROM telegram_apply_channel);
+         DROP TABLE telegram_apply_channel;",
+    )
+    .unwrap();
+    // Restore the original triggers for pre-v40 fixtures.
+    let sql = include_str!("schema-v24.sql");
+    conn.execute_batch(
+        &sql[sql.find("CREATE TRIGGER").unwrap()..sql.find("PRAGMA user_version").unwrap()],
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v39_columns(conn: &Connection) {
+    drop_v40_tables(conn);
     conn.execute_batch(
         "DROP TRIGGER pause_linkedin_on_disconnect;
          DROP TRIGGER pause_linkedin_on_change;

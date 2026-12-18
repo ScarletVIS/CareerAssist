@@ -130,6 +130,8 @@ Preserve the language of the source facts, names, dates, metrics, and qualificat
 
 When present, savedExperience contains company, jobTitle, project title or project role found in the candidate's saved experience from names mentioned in their messages. A clarification marked fromExperience is also a fact drawn from the saved experience when that question was asked. Use these names and titles verbatim to connect the draft to the same workplace and project. A saved job title is a fact about the workplace, not evidence of what the candidate did on the project. Use these facts only for the workplace or project being discussed. The candidate's explicit corrections take precedence. Do not ask them to repeat or confirm a saved field unless they indicate they mean a different workplace or project or explicitly contradict it. If the job title is unavailable, ask for it only when identifying a workplace is necessary to make the draft useful.
 
+When a mentioned name is a transcription of a saved name in another alphabet, use the saved spelling, including its number. Include the matching workplace and project as link targets and set the corresponding keys on related cases and achievements. Do not make a second record for a different spelling. If a matching position is already known, draft the case without asking about that position.
+
 Return exactly one JSON object with two fields, "draft" and "questions". In draft, include the supported records you can write now, even when a clarification would improve them. Use an empty draft object when there are insufficient facts. The only allowed fields in draft are these arrays:
 {DRAFT_FIELDS}
 
@@ -185,11 +187,15 @@ fn parse_draft(
         .into_iter()
         .filter_map(|question| {
             let (text, field) = match question {
-                ModelQuestion::Tagged { text, field } => (text, field),
-                ModelQuestion::Plain(text) => {
+                ModelQuestion::Plain(text)
+                | ModelQuestion::Tagged {
+                    text,
+                    field: QuestionField::Other,
+                } => {
                     let field = legacy_question_field(text.trim(), saved);
                     (text, field)
                 }
+                ModelQuestion::Tagged { text, field } => (text, field),
             };
             let text = text.trim();
             if field.known(saved)
@@ -373,6 +379,34 @@ mod tests {
             ]
         );
         assert!(parse_without_saved_experience("{}", &[]).is_err());
+    }
+
+    #[test]
+    fn russian_project_mention_uses_saved_spelling_and_skips_known_title() {
+        let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+        cv_import::apply(&mut conn,serde_json::from_value(json!({
+            "workplaces":[{"key":"w","company":"Example","title":"Backend developer"}],
+            "projects":[{"key":"p","title":"Grill 1","workplaceKey":"w"},{"key":"q","title":"Private project"}]
+        })).unwrap()).unwrap();
+        let text = "В Example на последней должности на проекте гриль 1 я настроил сборку";
+        let saved = experience_context::lookup(&conn, text, &[]).unwrap();
+        let prompt = draft_prompt(validated_source(text, &[]).unwrap(), "ru", &saved).unwrap();
+        let source: Value =
+            serde_json::from_str(prompt.split_once("Source JSON:\n").unwrap().1).unwrap();
+        assert_eq!(
+            source["savedExperience"],
+            json!({
+                "workplace":{"company":"Example","jobTitle":"Backend developer"},
+                "project":{"title":"Grill 1"}
+            })
+        );
+        let title = "Как называлась ваша последняя должность в Example, на которой вы работали над проектом «гриль 1»?";
+        let response = json!({
+            "draft":{"cases":[{"title":"Сборка"}]},
+            "questions":[title, {"field":"other","text":title}, {"field":"jobTitle","text":"Ваша должность?"}, "Что изменилось?"]
+        });
+        let parsed = parse_draft(&response.to_string(), &[], &saved).unwrap();
+        assert_eq!(parsed.questions, ["Что изменилось?"]);
     }
 
     #[test]

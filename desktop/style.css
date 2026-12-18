@@ -512,17 +512,6 @@ dialog article { margin:1rem 0; padding:.6rem 0; border-top:1px solid var(--line
 .import-review-dialog .intake-choice{display:flex;align-items:center;gap:.45rem}
 .import-review-dialog footer{justify-content:flex-end;margin-top:1rem}
 
-.cv-import-existing {
-  color: var(--accent);
-  font-size: .8rem;
-  font-weight: 500;
-}
-
-.cv-import-record:has(.cv-import-existing) > .intake-choice {
-  flex-wrap: wrap;
-  row-gap: .25rem;
-}
-
 details > summary {
   display: flex;
   align-items: center;

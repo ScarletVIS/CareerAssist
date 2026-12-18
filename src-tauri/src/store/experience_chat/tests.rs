@@ -139,6 +139,132 @@ fn leaves_an_ambiguous_or_corrected_position_for_the_user() {
 }
 
 #[test]
+fn saved_chat_links_transcribed_project_and_fills_missing_case_links() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    cv_import::apply(
+        &mut db,
+        serde_json::from_value(json!({
+            "workplaces":[
+                {"key":"old","company":"Example","title":"Backend developer","endMonth":"2022-12"},
+                {"key":"w","company":"Example","title":"Backend developer","startMonth":"2023-01","ongoing":true}
+            ],
+            "projects":[
+                {"key":"p","title":"Grill 1","workplaceKey":"w"},
+                {"key":"q","title":"Grill 1","workplaceKey":"old"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (employer, project):(i64,i64) = db.query_row(
+        "SELECT w.id,p.id FROM experience_entry w JOIN experience_entry p ON p.workplace_id=w.id WHERE w.ongoing=1",
+        [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+    let review = |db: &mut Connection, draft: Value| {
+        let mut chat =
+            conversation("В Example на последней должности на проекте гриль 1 я настроил сборку");
+        chat.clarifications.clear();
+        chat.draft = Some(serde_json::from_value(draft).unwrap());
+        let saved = save(db, None, None, chat).unwrap();
+        serde_json::to_value(matches(db, saved.id, saved.revision).unwrap()).unwrap()
+    };
+    let found = review(
+        &mut db,
+        json!({
+            "workplaces":[{"key":"w","company":"example","title":"Backend developer"}],
+            "projects":[{"key":"p","title":"гриль 1","workplaceKey":"w"}],
+            "cases":[{"title":"Build","projectKey":"p"}]
+        }),
+    );
+    assert_eq!(found["workplaces"]["w"], employer);
+    assert_eq!(found["projects"]["p"], project);
+    for kind in ["cases", "achievements"] {
+        let missing = review(&mut db, json!({kind:[{"title":"Build"}]}));
+        let selected = missing["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == project)
+            .unwrap();
+        assert_eq!(
+            missing["suggestedLinks"][kind]["0"]["projectKey"],
+            selected["key"]
+        );
+    }
+    let mut earlier = conversation("В Example в 2022 году на проекте гриль 1 я настроил сборку");
+    earlier.clarifications.clear();
+    earlier.draft = Some(
+        serde_json::from_value(json!({
+            "projects":[{"key":"p","title":"гриль 1"}],
+            "cases":[{"title":"Build"}]
+        }))
+        .unwrap(),
+    );
+    let saved = save(&mut db, None, None, earlier).unwrap();
+    let prior = serde_json::to_value(matches(&mut db, saved.id, saved.revision).unwrap()).unwrap();
+    let older = prior["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "project" && c["id"] != project)
+        .unwrap();
+    assert_eq!(prior["projects"]["p"], older["id"]);
+    assert_eq!(
+        prior["suggestedLinks"]["cases"]["0"]["projectKey"],
+        older["key"]
+    );
+    let mixed = review(
+        &mut db,
+        json!({"cases":[{"title":"Build"}],"achievements":[{"title":"Unrelated certificate"}]}),
+    );
+    assert!(mixed.get("suggestedLinks").is_none());
+    let other = review(
+        &mut db,
+        json!({
+            "projects":[{"key":"p","title":"Grill 10"}],
+            "cases":[{"title":"Another project","projectKey":"p"}]
+        }),
+    );
+    assert_eq!(other["projects"], json!({}));
+    assert!(other.get("suggestedLinks").is_none());
+}
+
+#[test]
+fn a_project_without_a_draft_owner_cannot_fall_back_to_another_company() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    cv_import::apply(
+        &mut db,
+        serde_json::from_value(json!({
+            "workplaces":[
+                {"key":"w","company":"Example","title":"Engineer"},
+                {"key":"w2","company":"Example","title":"Lead"},
+                {"key":"other","company":"Other","title":"Engineer"}
+            ],
+            "projects":[{"key":"p","title":"Grill 1","workplaceKey":"other"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    for name in ["Example", "Unknown"] {
+        let mut chat = conversation(&format!("В {name} на проекте гриль 1 я настроил сборку"));
+        chat.clarifications.clear();
+        chat.draft = Some(
+            serde_json::from_value(json!({
+                "projects":[{"key":"p","title":"гриль 1"}],
+                "cases":[{"title":"Build","projectKey":"p"}]
+            }))
+            .unwrap(),
+        );
+        let saved = save(&mut db, None, None, chat).unwrap();
+        assert!(
+            matches(&mut db, saved.id, saved.revision)
+                .unwrap()
+                .projects
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn removing_a_new_workplace_does_not_attach_the_case_to_another_employer() {
     let mut db = store::open(Path::new(":memory:")).unwrap();
     let existing = json!({

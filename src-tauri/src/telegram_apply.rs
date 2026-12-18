@@ -3,7 +3,10 @@
 mod recipient;
 pub(crate) use recipient::annotate_links;
 
-use crate::{Db, apply_letter, store::telegram_apply as store, telegram_sender, with_db};
+use crate::{
+    Db, apply_letter, diagnostics::background, store::telegram_apply as store, telegram_sender,
+    with_db,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -111,6 +114,7 @@ pub(crate) async fn telegram_apply_tick(
         Ok(generated) => generated,
         Err(apply_letter::Failure::WaitForSettings) => return Ok(0),
         Err(apply_letter::Failure::Skip(reason)) => {
+            background(&app, "ai", "telegram_apply_letter", reason);
             with_db(app.state(), |conn| store::skip(conn, &work, reason))?;
             return Ok(0);
         }
@@ -133,6 +137,12 @@ pub(crate) async fn telegram_apply_tick(
     }
     let result =
         telegram_sender::send(&app, &work.account_id, &username, &caption, &work.resume).await;
+    use telegram_sender::Delivery;
+    if let Delivery::Skipped(reason) | Delivery::Pause(reason) | Delivery::Uncertain(reason) =
+        &result
+    {
+        background(&app, "telegram", "telegram_apply_send", reason);
+    }
     with_db(app.state(), |conn| store::finish(conn, &work, &result))?;
     Ok(usize::from(matches!(
         result,

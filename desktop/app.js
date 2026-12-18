@@ -1,4 +1,5 @@
-import {text, localizePage, localizeError} from "./i18n.mjs";
+import {applicationCommands} from "./components/application-errors.mjs";
+import {text, localizePage} from "./i18n.mjs";
 import {renderIntake, renderLinkedInInbox} from "./components/intake.mjs";
 import {renderScheduledSources, scheduledQueryLabel} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
@@ -33,13 +34,7 @@ import {searchProfile, telegramSearchOffer} from "./components/telegram-director
 import {renderOnboarding} from "./components/onboarding.mjs";
 import {createOnboardingProgress} from "./components/onboarding-progress.mjs";
 const byId = id => document.getElementById(id);
-async function invoke(command, args) {
-  try {
-    return await window.__TAURI__.core.invoke(command, args);
-  } catch (cause) {
-    throw localizeError(lang, cause);
-  }
-}
+const {invoke, reportRenderError} = applicationCommands(window, () => lang);
 let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
 const [settings] = await Promise.all([
   openSettings(localStorage, document.documentElement, invoke),
@@ -315,7 +310,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     context.backLabel = backLabelFor(vacancyOrigin);
   }
   const sectionNavigation = renderSectionNavigation(next, inVacancy ? id : null);
-  const showError = error => { if (isCurrent()) message("error", String(error)); };
+  const showError = error => {
+    reportRenderError(error);
+    if (isCurrent()) message("error", String(error));
+  };
   const notifyCollection = collectionNotifier();
   const openDirectory = mode => navigate("source-directory", null, {directoryMode: mode});
   const searchOffer = (profile, canLeave = () => true) => telegramSearchOffer({...context,

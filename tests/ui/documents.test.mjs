@@ -56,10 +56,51 @@ test("application message names requirements only when backed by selected record
   const profile = {name:"Sam", skills:["rust", "German"]};
   const cases = [{title:"Reporting", result:"One hour saved", skills:["SQL","Rust"]}];
   const result = composeDocument("letter",job,profile,cases,"en");
-  assert.match(result,/Engineer · Example/);
-  assert.match(result,/Skills: rust, SQL/);
+  assert.match(result,/Engineer position at Example/);
+  assert.match(result,/I have experience with SQL and Rust\./);
   assert.match(result,/One hour saved/);
-  assert.doesNotMatch(result,/Kubernetes|German/);
+  assert.doesNotMatch(result,/Skills:|Kubernetes|German/);
+});
+
+test("a letter uses one relevant example with an outcome, even for a long profile and many cases", () => {
+  const job = {title: "Разработчик", company: "Пример", skills: ["PHP", "SQL", "Redis"]};
+  const candidate = {name: "Вера", details: {familyName: "Петрова"}, summary: "Мой опыт. ".repeat(500)};
+  const cases = [
+    {title: "Сайт", skills: ["PHP"], result: "Выпустила сайт."},
+    {title: "Платежи", skills: ["PHP", "SQL"], action: "Добавила подписки."},
+    {title: "Поиск", skills: ["SQL", "Redis"], action: "Оптимизировала запросы. " + "Подробности. ".repeat(200),
+      result: "Время ответа сократилось с 1,5 до 0,4 с. " + "Детали. ".repeat(200)},
+  ];
+  const result = composeDocument("letter", job, candidate, cases, "ru");
+  assert.ok(result.length <= 600);
+  assert.match(result, /вакансию «Разработчик» в компании «Пример»/);
+  assert.match(result, /Оптимизировала запросы\. Время ответа сократилось с 1,5 до 0,4 с\./);
+  assert.match(result, /обсужу задачи вашей команды\.\n\nВера Петрова$/);
+  assert.doesNotMatch(result, /Выпустила|Добавила|Мой опыт|Подробности|Детали|Навыки:|Поиск/);
+});
+
+test("the first fact preserves .NET and distinguishes Go from Google and C from C#", () => {
+  const job = {title: "Инженер", skills: ["Go", "C"]};
+  const cases = [{action: "Поддерживал C# и .NET. Улучшил SQL.", result: "Настроил Google Cloud.", skills: ["Go", "C"]}];
+  const text = composeDocument("letter", job, {}, cases, "ru");
+  assert.match(text, /опыт работы с Go и C\. Поддерживал C# и \.NET\. Настроил Google Cloud\./);
+  assert.doesNotMatch(text, /Улучшил SQL/);
+});
+
+test("long fields cannot truncate facts or exceed the letter budget", () => {
+  const oversized = "Never split this ".repeat(150);
+  for (const lang of ["ru", "en"]) {
+    const job = {title: oversized, company: oversized};
+    const candidate = {name: oversized, summary: oversized};
+    const cases = [{title: "API", action: oversized, result: "Latency dropped by 42.5%."}];
+    const body = composeDocument("letter", job, candidate, cases, lang);
+    assert.ok(body.length <= 600);
+    assert.match(body, /Latency dropped by 42\.5%\./);
+    assert.doesNotMatch(body, /Never split|undefined|…/);
+    const fallback = composeDocument("letter", job, candidate, [{title: "API", result: oversized}], lang);
+    assert.match(fallback, /API/);
+    assert.doesNotMatch(fallback, /Never split/);
+  }
 });
 
 function memoryStorage() {
@@ -79,9 +120,12 @@ class Element extends EventTarget {
   classList = {add() {}, toggle() {}};
   constructor(tagName) { super(); this.tagName = tagName; }
   append(...nodes) { this.children.push(...nodes); }
+  prepend(...nodes) { this.children.unshift(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute() {}
+  removeAttribute() {}
   focus() {}
+  querySelector() { return null; }
   *visible() {
     if (this.hidden) return;
     yield this;
@@ -91,6 +135,37 @@ class Element extends EventTarget {
     return [...this.visible()].find(node => node.tagName === "button" && node.textContent === label);
   }
 }
+
+test("the letter picker preselects a single match and saves only the user's replacement as a source", async t => {
+  const previous = globalThis.document;
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  const workspace = createDocumentWorkspace(memoryStorage());
+  const content = new Element("main");
+  const cases = selected.map((story, index) => ({...story, id: index + 1, skills: ["SQL"]}));
+  const ctx = {
+    lang: "en", content, toolbar: new Element("header"), workspace, isCurrent: () => true, createKind: "letter",
+    library: {vacancies: [{...job, id: 9, skills: ["SQL"]}], cases},
+    invoke: command => command === "get_profile" ? profile : [],
+  };
+  await renderDocuments(9, ctx);
+  const choices = () => [...content.visible()].filter(node => node.tagName === "input");
+  assert.deepEqual(choices().map(input => [input.type, input.checked]), [["radio", true], ["radio", false]]);
+  workspace.open(9).editor.caseIds = [1, 2]; // selection saved before the picker became single-choice
+  await renderDocuments(9, ctx);
+  assert.deepEqual(choices().map(input => input.checked), [true, false]);
+  const second = choices()[1];
+  second.checked = true;
+  second.onchange();
+  content.button("Compose text").onclick();
+  const draft = workspace.open(9).editor;
+  assert.deepEqual(draft.sources, [{id: 2, title: "Rollbacks"}]);
+  assert.match(draft.body, /Restored service/);
+  assert.doesNotMatch(draft.body, /Saved one hour/);
+});
 
 for (const [lang, edit, improve, read, review, apply] of [
   ["ru", "Править", "Улучшить с помощью ИИ", "Читать", "Посмотреть правку ИИ", "Применить к черновику"],
@@ -203,4 +278,85 @@ test("deleting a vacancy or replacing the collection detaches drafts from late r
   second.persist();
   assert.equal(createDocumentWorkspace(storage).open(19).editor, null);
   assert.equal(storage.getItem("careerassist.theme"), "system");
+});
+
+test("PDF export follows the edited résumé, handles cancellation and never saves a version", async t => {
+  const previous = globalThis.document;
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { if (previous) globalThis.document = previous; else delete globalThis.document; });
+  const workspace = createDocumentWorkspace(memoryStorage());
+  const content = new Element("main");
+  const body = "Старая версия";
+  const record = {step: "text", kind: "resume", body, sources: [{id: 4, title: "Скрытый кейс"}],
+    rewrite: createRewriteState(body)};
+  workspace.open(null).editor = record;
+  const calls = [], notices = [];
+  await renderDocuments(null, {
+    lang: "ru", content, toolbar: new Element("header"), workspace, isCurrent: () => true,
+    library: {vacancies: [], cases: []}, notice: message => notices.push(message),
+    invoke(command, args) {
+      if (command === "get_profile") return profile;
+      if (command === "list_documents") return [];
+      calls.push([command, args]);
+      if (calls.length === 2) throw Error("Ошибка записи. / Write failed.");
+      return calls.length === 3;
+    },
+  });
+  content.button("Править").onclick();
+  const field = [...content.visible()].find(node => node.tagName === "textarea");
+  const download = content.button("Сохранить в PDF");
+  assert.equal(download.type, "button");
+  field.value = "  ";
+  field.dispatchEvent(new Event("input"));
+  assert.ok(download.disabled);
+  field.value = "Анна\n\nРазработчик\n\nНавыки: SQL";
+  field.dispatchEvent(new Event("input"));
+  await download.onclick();
+  assert.deepEqual(calls, [["export_resume_pdf", {language: "ru", blocks: [
+    {style: "title", text: "Анна"}, {style: "subtitle", text: "Разработчик"},
+    {style: "section", text: "Навыки:"}, {style: "body", text: "SQL"},
+  ]}]]);
+  assert.deepEqual(notices, []);
+  await download.onclick();
+  assert.ok([...content.visible()].some(node => node.textContent === "Ошибка записи."));
+  assert.equal(workspace.open(null).editor.body, field.value);
+  await download.onclick();
+  assert.deepEqual(notices, ["Резюме сохранено в PDF."]);
+  assert.equal(calls.length, 3);
+});
+
+test("saved PDF uses the selected résumé, and letters request a short AI rewrite instead", async t => {
+  const previous = globalThis.document;
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { if (previous) globalThis.document = previous; else delete globalThis.document; });
+  const workspace = createDocumentWorkspace(memoryStorage());
+  const content = new Element("main");
+  const calls = [];
+  const letter = {id: 20, kind: "letter", body: "Hello, Sam!", sources: []};
+  const resume = {id: 21, kind: "resume", body: "Sam\n\nSearch\nSaved one hour.",
+    sources: [{id: 2, title: "Search"}], sentAt: 100};
+  const ctx = {
+    lang: "en", content, toolbar: new Element("header"), workspace, isCurrent: () => true,
+    library: {vacancies: [{...job, id: 7}], cases: []}, aiPreferences: {provider: "codex"},
+    invoke(command, args) {
+      if (command === "get_profile") return profile;
+      if (command === "list_documents") return [letter, resume];
+      if (command === "vacancy_sources") return [];
+      calls.push([command, args]);
+      return command === "ai_rewrite" ? "Short message." : false;
+    },
+  };
+  await renderDocuments(7, {...ctx, openVersionId: 21});
+  await content.button("Save as PDF").onclick();
+  assert.deepEqual(calls[0], ["export_resume_pdf", {language: "en", blocks: [
+    {style: "title", text: "Sam"}, {style: "project", text: "Search"}, {style: "body", text: "Saved one hour."},
+  ]}]);
+  await renderDocuments(7, {...ctx, openVersionId: 20});
+  assert.equal(content.button("Save as PDF"), undefined);
+  content.button("Edit a copy").onclick();
+  assert.equal(content.button("Save as PDF"), undefined);
+  await content.button("Suggest an edit with AI").onclick();
+  assert.deepEqual(calls[1], ["ai_rewrite", {provider: "codex", language: "en", model: null,
+    apiKey: null, text: letter.body, kind: "letter"}]);
+  assert.equal(workspace.open(7).editor.body, letter.body);
 });

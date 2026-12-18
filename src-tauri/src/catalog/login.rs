@@ -16,6 +16,7 @@ use tokio::{
 
 const LOGIN: &str = "https://homeassistjob.com/login";
 pub(crate) const SITE: &str = "https://api.homeassistjob.com/api/v2";
+pub(crate) const CANCELLED: &str = "Вход в jobAssist отменён. / Sign-in to jobAssist cancelled.";
 const FAILED: &str = "Не удалось войти через сайт jobAssist. Попробуйте ещё раз. / Could not sign in via jobAssist. Please try again.";
 const TIMEOUT: &str =
     "Время ожидания истекло. Начните вход заново. / Sign-in timed out. Start again.";
@@ -219,7 +220,7 @@ impl Pending {
     fn begin(&self, attempt: u64) -> Result<watch::Receiver<()>, String> {
         let mut slot = self.0.lock().map_err(|_| FAILED)?;
         if attempt <= slot.latest {
-            return Err(FAILED.into());
+            return Err(CANCELLED.into());
         }
         let (stop, cancelled) = watch::channel(());
         *slot = Attempt {
@@ -236,7 +237,7 @@ impl Pending {
     ) -> Result<T, String> {
         let slot = self.0.lock().map_err(|_| FAILED)?;
         if slot.latest != attempt || slot.active.is_none() {
-            return Err(FAILED.into());
+            return Err(CANCELLED.into());
         }
         save()
     }
@@ -271,7 +272,7 @@ pub(crate) async fn catalog_open_login(
         let collection = session::revision(&app)?;
         let (code, verifier) = tokio::select! {
             biased;
-            _ = cancelled.changed() => return Err(FAILED.into()),
+            _ = cancelled.changed() => return Err(CANCELLED.into()),
             result = browser_ticket(lang == "en") => result?,
         };
         let session = redeem(SITE, &code, &verifier).await?;
@@ -351,7 +352,7 @@ mod tests {
     async fn only_cancelling_the_current_attempt_stops_its_listener() {
         let pending = Pending::default();
         pending.finish(1);
-        assert!(pending.begin(1).is_err());
+        assert_eq!(pending.begin(1).unwrap_err(), CANCELLED);
         let mut cancelled = pending.begin(2).unwrap();
         pending.finish(1);
         assert!(
@@ -360,7 +361,7 @@ mod tests {
                 .is_err()
         );
         pending.commit(2, || Ok(())).unwrap();
-        assert!(pending.begin(1).is_err());
+        assert_eq!(pending.begin(1).unwrap_err(), CANCELLED);
         pending.finish(2);
         assert!(
             pending

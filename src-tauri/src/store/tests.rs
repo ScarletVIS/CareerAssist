@@ -1106,3 +1106,56 @@ fn v39_keeps_existing_linkedin_schedules_public_and_rolls_back_migration_failure
         );
     }
 }
+
+#[test]
+fn v40_preserves_telegram_consent_and_queue_and_rolls_back_failed_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v39.sqlite");
+    let mut db = open(&path).unwrap();
+    let job_id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, job_id).unwrap();
+    drop_v40_tables(&db);
+    db.execute_batch(
+        r#"PRAGMA user_version=39;
+           INSERT INTO telegram_channel(id,channel,interval_minutes,filter,enabled)
+               VALUES(42,'fixture_jobs',60,'',1),(43,'other_jobs',60,'',1);
+           INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Example');
+           UPDATE telegram_apply_rule SET enabled=1,channel_id=42,resume_id=1,daily_limit=7,
+               letter_provider='ollama',account_id='123',filters='{"keySkills":["Rust"]}';
+           INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description)
+               VALUES(42,'https://t.me/fixture_jobs/1',1,'Test','Rust developer');
+           CREATE TRIGGER remove_telegram_apply_channel AFTER DELETE ON telegram_channel
+               BEGIN SELECT 1; END;"#,
+    )
+    .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        39
+    );
+    assert_eq!(
+        db.query_row("SELECT channel_id FROM telegram_apply_rule", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(report(&mut db, job_id).unwrap(), before);
+    db.execute_batch("DROP TRIGGER remove_telegram_apply_channel")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, job_id).unwrap(), before);
+        let rule = telegram_apply::load(&db).unwrap();
+        assert!(rule.enabled);
+        assert_eq!(rule.channel_ids, [42]);
+        assert_eq!(rule.daily_limit, 7);
+        assert_eq!(rule.filters.key_skills, ["Rust"]);
+        let queued = telegram_apply::next(&mut db).unwrap().unwrap();
+        assert_eq!(queued.account_id, "123");
+        assert_eq!(queued.post_url, "https://t.me/fixture_jobs/1");
+        assert_eq!(queued.letter_provider, Some(crate::ai::Provider::Ollama));
+    }
+}

@@ -88,7 +88,8 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     if (!continueChat.disabled && !continueChat.hidden) return requestReply();
   });
   const backToChat = button(null, () => {
-    review.hidden = true;
+    if (reviewEdited) review.hidden = true;
+    else clearReview();
     error.textContent = "";
     sync();
     input.focus();
@@ -199,7 +200,8 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       || chat?.messages.at(-1)?.role !== "savedExperience" || Boolean(chat.questions.length);
     continueChat.disabled = busy || Boolean(answer) || ((!provider || model.loading) && !hasPendingReply());
     showDraft.disabled = skipQuestion.disabled = busy;
-    save.hidden = backToChat.hidden = !reviewing;
+    backToChat.hidden = !reviewing;
+    save.hidden = !reviewing || proposal.empty;
     save.disabled = busy || !proposal?.hasSelection();
     backToChat.disabled = review.inert = busy;
     saved.hidden = !chat?.saved;
@@ -362,6 +364,10 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       await run("review", async () => {
         reviewMatches = await invoke("experience_chat_matches", {id, revision});
         proposal = buildImportReview(review, chat.draft, tr, sync, true, reviewMatches);
+        if (proposal.empty) review.append(node("p", tr(
+          "Все предложенные записи уже есть в опыте. Вернитесь в чат и опишите, что вы сделали.",
+          "All suggested records are already in your experience. Return to the chat and describe what you did.",
+        )));
       });
       if (!proposal) return;
     }
@@ -484,10 +490,13 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       error.textContent = tr("Заполните обязательные поля выбранных карточек.", "Fill in the required fields of the selected records.");
       return;
     }
-    const tab = recordTypes.find(key => selected[key].some(item => !Object.hasOwn(reviewMatches?.[key] ?? {}, item.key)))
-      ?? recordTypes.find(key => selected[key].length);
+    const tab = recordTypes.find(key => selected[key].length);
+    const used = new Set([...selected.projects, ...selected.achievements, ...selected.cases]
+      .flatMap(item => [item.workplaceKey, item.projectKey]));
+    const {workplaces, projects, choices} = reviewMatches;
+    const matches = {workplaces, projects, choices:choices.filter(item => used.has(item.key))};
     await run("save", async () => {
-      const result = await invoke("experience_chat_apply", {id, revision, draft:selected, tab, matches:reviewMatches});
+      const result = await invoke("experience_chat_apply", {id, revision, draft:selected, tab, matches});
       setChat(id, result.chat, result.revision);
       setChatList(result.chats);
       await afterSave?.();
@@ -512,7 +521,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
   };
   form.onsubmit = sendMessage;
 
-  function activate(language) {
+  async function activate(language) {
     const languageChanged = lang !== language;
     lang = language;
     if (languageChanged && !operation) renderConversation();
@@ -547,11 +556,19 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     settings.textContent = tr("Открыть настройки", "Open settings");
     sync();
     if (review.hidden) scrollToLatest();
-    const historyReady = Promise.all([loadHistory(), modelsReady]);
+    const previous = proposal;
+    const pending = [loadHistory(), modelsReady];
     if (!operation && !error.textContent && confirmReset.hidden && canResolveSavedQuestion()) {
-      return Promise.all([historyReady, run("resolve", resolveSavedQuestion)]);
+      pending.push(run("resolve", resolveSavedQuestion));
     }
-    return historyReady;
+    await Promise.all(pending);
+    // Experience may have changed on another screen. Let an immediate switch
+    // to a new chat take precedence, and never replace user edits.
+    if (previous && proposal === previous && !review.hidden && !reviewEdited
+      && !operation && !error.textContent && confirmReset.hidden) {
+      clearReview();
+      await openReview();
+    }
   }
 
   function startWith(draftText) {

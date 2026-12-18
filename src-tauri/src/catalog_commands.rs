@@ -75,7 +75,16 @@ pub(crate) async fn catalog_logout(
 ) -> Result<bool, String> {
     let token = session::Store::open(&app)?.remove(&session_id)?;
     let Some(token) = token else { return Ok(true) };
-    Ok(token.revoke().await.is_ok())
+    let revoked = token.revoke().await.is_ok();
+    if !revoked {
+        crate::diagnostics::background(
+            &app,
+            "catalog",
+            "catalog_logout",
+            "Не удалось подтвердить выход на сайте jobAssist. / Could not confirm sign-out on jobAssist.",
+        );
+    }
+    Ok(revoked)
 }
 
 #[tauri::command]

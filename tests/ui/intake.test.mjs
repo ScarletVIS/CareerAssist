@@ -71,10 +71,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences, view, initialProvider) {
+function setup(respond, aiPreferences, view, initialProvider, lang = "en") {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang: "en", aiPreferences, view, initialProvider, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang, aiPreferences, view, initialProvider, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -84,7 +84,7 @@ function setup(respond, aiPreferences, view, initialProvider) {
   const field = (title, root) => find(el => el.tag === "label" && el.textContent === title, root).children[0];
   const click = title => find(el => el.tag === "button" && el.textContent === title).onclick();
   function provider(value) {
-    const select = field("Source");
+    const select = field(lang === "en" ? "Source" : "Источник");
     select.value = value;
     select.onchange();
   }
@@ -94,6 +94,94 @@ function setup(respond, aiPreferences, view, initialProvider) {
     submit: () => find(el => el.tag === "form").onsubmit({preventDefault() {}}),
     refreshes: () => refreshes, leave: () => {active = false;}};
 }
+
+test("manual paste announces automatic AI analysis while locked and restores the preview on error and retry", async t => {
+  installDom(t);
+  let finish, fail;
+  const ui = setup(command => {
+    assert.equal(command, "ai_analyze_vacancy");
+    return new Promise((resolve, reject) => { finish = resolve; fail = reject; });
+  }, {provider:"codex"}, "manual", "paste", "ru");
+  const action = ui.find(el => el.textContent === "Разобрать текст");
+  const waiting = ui.find(el => el.textContent === "После анализа ИИ можно будет изменить и сохранить данные.", action.parentElement);
+  assert.equal(waiting.hidden, true);
+  ui.field("Текст вакансий или CSV JobSpy").value = "Инженер\nРазработка API";
+  const pending = ui.submit();
+  await Promise.resolve();
+  assert.equal(ui.calls.length, 1);
+  const progress = ui.find(el => el.role === "status" && el.textContent === "ИИ анализирует вакансию…");
+  const [card] = ui.cards();
+  for (let el = progress; el; el = el.parentElement) assert.ok(!el.inert);
+  assert.equal(progress.parentElement["data-analyzing"], "");
+  assert.equal(card["aria-busy"], "true");
+  assert.equal(card.parentElement.inert, true);
+  assert.equal(action.closest("form").inert, true);
+  assert.equal(waiting.hidden, false);
+  assert.equal(ui.find(el => el.textContent === "Остановить после текущей").hidden, true);
+  await ui.click("Сохранить выбранные");
+  assert.equal(ui.calls.length, 1);
+  fail(new Error("Модель недоступна"));
+  await pending;
+  assert.match(progress.textContent, /анализ прерван/);
+  assert.equal(waiting.hidden, true);
+  assert.equal(card["aria-busy"], undefined);
+  assert.equal(progress.parentElement["data-analyzing"], undefined);
+  assert.equal(action.closest("form").inert, false);
+  assert.equal(card.parentElement.inert, false);
+  ui.find(el => el.textContent === "Модель недоступна", card);
+  const retry = ui.click("Анализировать выбранные");
+  assert.equal(waiting.hidden, false);
+  assert.equal(progress.textContent, "ИИ анализирует вакансию…");
+  assert.equal(ui.find(el => el.className === "intake-ai-state", card).textContent, "");
+  finish({analysis:"Разработка API."});
+  await retry;
+  assert.equal(waiting.hidden, true);
+  assert.equal(progress.textContent, "Проанализировано · 1/1");
+  assert.equal(card["aria-busy"], undefined);
+  assert.equal(card.parentElement.inert, false);
+  assert.equal(ui.field("Анализ ИИ").value, "Разработка API.");
+});
+
+test("manual AI batch tracks the current vacancy, stops after it and resumes only unfinished work", async t => {
+  installDom(t);
+  let finish;
+  const ui = setup(() => new Promise(resolve => { finish = resolve; }), {provider:"codex"}, "manual");
+  ui.find(el => el.textContent === "Analyze vacancies with AI").parentElement.children[0].checked = false;
+  ui.field("Vacancy text or JobSpy CSV").value = "First\n---\nSecond\n---\nThird";
+  await ui.submit();
+  assert.deepEqual(ui.calls, []);
+  const [first, second, third] = ui.cards();
+  const pending = ui.click("Analyze selected");
+  const progress = ui.find(el => el.role === "status" && el.textContent === "AI is analyzing vacancy 1 of 3 · First");
+  const stop = ui.find(el => el.textContent === "Stop after this vacancy");
+  assert.equal(stop.hidden, false);
+  for (let el = stop; el; el = el.parentElement) assert.ok(!el.inert);
+  assert.equal(first["aria-busy"], "true");
+  assert.equal(second["aria-busy"], undefined);
+  finish({analysis:"First result"});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(progress.textContent, "AI is analyzing vacancy 2 of 3 · Second");
+  assert.equal(first["aria-busy"], undefined);
+  assert.equal(second["aria-busy"], "true");
+  stop.onclick();
+  assert.equal(stop.disabled, true);
+  assert.match(progress.textContent, /stopping after this vacancy/);
+  finish({analysis:"Second result"});
+  await pending;
+  assert.equal(ui.calls.length, 2);
+  assert.equal(stop.hidden, true);
+  assert.equal(progress.textContent, "Analyzed · 2/3 · stopped");
+  assert.equal(second["aria-busy"], undefined);
+  const resume = ui.click("Analyze selected");
+  assert.equal(progress.textContent, "AI is analyzing the vacancy…");
+  assert.equal(third["aria-busy"], "true");
+  assert.equal(ui.calls.at(-1)[1].posting.title, "Third");
+  finish({analysis:"Third result"});
+  await resume;
+  assert.equal(progress.textContent, "Analyzed · 1/1");
+  assert.equal(ui.find(el => el.textContent === "You can edit and save the details after AI analysis.").hidden, true);
+  assert.equal(third["aria-busy"], undefined);
+});
 
 test("AI enriches pasted vacancies before confirmation and keeps the source stable", async t => {
   installDom(t);
@@ -143,6 +231,59 @@ test("manual intake rejects a results page and imports a single posting with the
   await ui.submit();
   assert.deepEqual(ui.calls, [["board_vacancies", {provider: "greenhouse", input: url, filter: "", limit: 1}]]);
   assert.equal(ui.cards().length, 1);
+});
+
+test("a company website link loads a single editable preview and retains its source on save", async t => {
+  installDom(t);
+  const url = "https://example.tilda.ws/backendtechlead";
+  const job = {title: "Backend Tech Lead", company: "", description: "Build APIs.", skills: [], url};
+  const ui = setup(command => command === "company_vacancy" ? job : {id: 42, existing: false}, undefined, "manual");
+  assert.equal(ui.field("Source").children[1].textContent, "Company website");
+  ui.provider("company");
+  const link = ui.field("Link to a single vacancy");
+  for (const invalid of ["", "http://example.org/job", "https://me:pwd@example.org/job",
+    "https://localhost/job", "https://127.0.0.1/job", "https://example.org:8443/job"]) {
+    link.value = invalid;
+    await ui.submit();
+    assert.match(ui.status(), /public HTTPS/);
+    assert.equal(link.value, invalid);
+  }
+  assert.deepEqual(ui.calls, []);
+  link.value = "  " + url + " ";
+  await ui.submit();
+  assert.deepEqual(ui.calls, [["company_vacancy", {input: url}]]);
+  assert.equal(ui.cards().length, 1);
+  assert.equal(ui.field("Source link").value, url);
+  ui.field("Company").value = "Sample";
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.at(-1), ["save_intake", {item: {...job, company: "Sample"}, original: job}]);
+});
+
+test("company page errors offer a local paste with the original link in Russian", async t => {
+  installDom(t);
+  const url = "https://jobs.example.org/roles/42?lang=ru";
+  const ui = setup(command => {
+    if (command === "company_vacancy") throw new Error("Страница недоступна. / Page unavailable.");
+    return {id: 42, existing: false};
+  }, undefined, "manual", undefined, "ru");
+  assert.equal(ui.field("Источник").children[1].textContent, "Сайт компании");
+  ui.provider("company");
+  const link = ui.field("Ссылка на одну вакансию");
+  link.value = url;
+  await ui.submit();
+  assert.equal(ui.status(), "Страница недоступна.");
+  assert.equal(link.value, url);
+  assert.equal(ui.find(el => el.tag === "summary" && el.textContent === "Вставить текст вакансии").parentElement.open, true);
+  const description = "Инженер\nКомпания: Пример\n---\nПоддержка API.";
+  ui.field("Текст вакансии").value = description;
+  await ui.click("Разобрать вставленный текст");
+  assert.equal(ui.cards().length, 1);
+  assert.equal(ui.field("Исходная ссылка").value, url);
+  await ui.click("Сохранить выбранные");
+  assert.deepEqual(ui.calls, [
+    ["company_vacancy", {input: url}],
+    ["save_intake", {item: {title: "Инженер", company: "Пример", description, url, skills: []}}],
+  ]);
 });
 
 test("manual Talanto import accepts a job UUID and keeps the canonical link after review", async t => {

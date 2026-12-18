@@ -58,6 +58,8 @@ Open **Vacancies → + → Paste text or a link**. Paste one or more job posting
 
 To load an individual posting, select its source and paste its HTTPS URL. This works for hh.ru, LinkedIn, GeekJob, getmatch, Talanto, Greenhouse, Lever, Ashby, and public Telegram posts.
 
+For a posting on an employer’s site, select **Company website**, paste the direct HTTPS link and click **Load vacancy**. Check the fields in the preview. If the page requires sign-in or loads its description with JavaScript, open **Paste vacancy text**, paste the title and description, then click **Preview pasted vacancy**. The vacancy keeps its original link.
+
 For a **LinkedIn** search, enter keywords or paste a search URL containing `keywords`. Set a limit of 1–100 and click **Load vacancies**. Select the jobs you want to review. Use **Load selected descriptions** to fill missing descriptions or **Load description** on an individual card. Requests are at least one minute apart. You can stop after the current job, review the results, and resume with the remaining cards.
 
 If LinkedIn limits requests, select LinkedIn and open **Paste a LinkedIn posting**. Paste the vacancy link and the copied posting text. If the card is already in the preview, you can paste the description there.
@@ -116,6 +118,16 @@ Use **Company** to narrow your collection alongside other filters. You can searc
 
 Open a vacancy to see **Publication history**. A recognized repost adds evidence to the timeline while keeping the original position, edits and application status. “First seen” marks when CareerAssist discovered a link with no publication date. Scanning the same link again adds no entry unless the source supplies a new publication day. History covers known observations only. Reposts alone cannot establish whether a vacancy is genuine.
 
+### Application logs
+
+Open **Settings → Logs**. Choose a **Section** or enter part of a message, operation name or error code in **Search logs**. Expand an entry to view and copy its details. Select **Refresh** to see new errors.
+
+CareerAssist keeps the last 100 errors on this device, including failures in background searches, AI, connections and updates. If a message may contain personal data, the log shows a safe description. Once confirmed, **Clear logs** deletes entries from every section, even when a filter is active.
+
+For browser setup failures, go to **Settings → Connections → Job sites** and select **View in logs** next to the setup result.
+
+If Linux blocks the Chromium sandbox, setup also checks for an existing Google Chrome installation. If Chrome starts successfully, CareerAssist uses it with sandboxing enabled and separate profiles for each job site. Your personal Chrome profile stays untouched.
+
 ### Sign in to LinkedIn and browse jobs
 
 1. Open **Settings → Connections → Job sites → LinkedIn**. If CareerAssist does not have Chromium yet, select **Install browser**. Confirm the download. CareerAssist sets up Python, installs Playwright and Chromium, and checks that the browser starts. LinkedIn and hh.ru share the installation.
@@ -146,7 +158,9 @@ Partial checks continue on subsequent runs. Successful reconnection replaces the
 
 ### Prepare your documents
 
-Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Review the suggested cases, keep at least one, and select **Compose text**. Drafts are assembled locally from your own material. After you send an application, mark the version you sent.
+Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Choose one or more cases for a résumé. For a short application message, choose one example with a concrete outcome and select **Compose text**. The app drafts up to 600 characters locally using your own facts. You can edit the message before sending it. After you send an application, mark the version you sent.
+
+- **Save a PDF.** Open a draft or saved version of your general or tailored résumé. Check that the text includes your preferred contact details, then select **Save as PDF** and choose a file. The PDF contains only the selected résumé. You can search and copy its text.
 
 - **Reading by section.** Hover over a mark to the left of a document to preview a section or click to jump to it. Use A− and A+ to adjust the font size. In a draft, select **Edit** to change the original text and **Read** to return to the formatted view.
 
@@ -161,7 +175,7 @@ In **Applications**, set a status, a next action, and a due date. The app keeps 
 
 After you enable submissions, CareerAssist can send your résumé without asking about each vacancy. Check the source, saved résumé, contact details and daily limit before you turn this on. You can pause submissions in **Applications → Automatic applications**.
 
-In the first step, choose a minimum skill match, required skills and exclusions. All required skills must match. A single excluded phrase skips the job. When a posting has no skills list, the percentage covers only skills from your collection and required skills recognized in the text. A minimum above 0% skips postings with no recognized skills.
+In the first step, choose a minimum skill match, required skills and exclusions. Start typing a skill and use the arrow keys to choose a suggestion. Press Enter to add a tag and keep typing. To add your own text, press Escape to dismiss suggestions, then Enter. All required skills must match. A single excluded phrase skips the job. When a posting has no skills list, the percentage covers only skills from your collection and required skills recognized in the text. A minimum above 0% skips postings with no recognized skills.
 
 In the second step, check your AI provider. It will write a separate letter for each matching job using your profile headline, About me text, desired roles and skills, along with the job requirements. Requests may incur charges. The app sends the letter automatically. If generation fails, the app skips the application and logs the reason.
 
@@ -170,7 +184,7 @@ If the form accepts a résumé but has no cover letter field, CareerAssist sends
 **After updating**, review and re-enable existing rules to allow background generation. If you change providers, confirm the new provider in your automatic application settings.
 
 - **Employer websites.** In **Applications → Automatic applications**, choose **Employer websites**, an active hh.ru search and a saved general résumé, then set the daily limit. The form uses your profile name and primary email, falling back to the first email if none is marked primary. While the app is running, it checks employer forms linked from new postings and logs each outcome. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
-- **Telegram applications.** In **Applications → Automatic applications**, choose **Telegram** and connect your personal account. Select an active schedule or find a channel by category, name or handle. For a new channel, set the interval and choose **Connect channel** to start scheduled search with AI analysis off. Select a saved general résumé and a daily limit, then review and enable submissions. You can pause each channel independently and filter the shared activity log by channel. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
+- **Telegram applications.** In **Applications → Automatic applications**, choose **Telegram** and connect your personal account. Check individual channels or filter the directory and choose **Select results**. Set the interval for new channels and choose **Connect channels** to start scheduled search with AI analysis off. Existing schedules keep their settings. All selected Telegram channels share the job filters, résumé and daily limit. Review the list before enabling submissions. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
 
 For Telegram, save the account setup script from the app. Run `python3 telegram-account.py setup` on Linux or macOS, or `py -3 telegram-account.py setup` on Windows, from the download folder. Use Python 3.9 or later and your own [Telegram API ID and hash](https://my.telegram.org/apps). Follow the sign-in prompts in the terminal, then check the connection in CareerAssist. To sign out, run the same command with `logout` in place of `setup`.
 

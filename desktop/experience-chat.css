@@ -169,10 +169,6 @@ body:has(.experience-chat-page) {
   margin-top: .45rem;
 }
 
-.experience-chat-review .cv-import-record label:has(> select:disabled) {
-  display: none;
-}
-
 .experience-chat-bottom {
   grid-row: 4;
   display: grid;

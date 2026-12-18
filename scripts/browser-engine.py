@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 # The desktop starts Python in isolated mode (-I) with the bundled adapters.
@@ -15,6 +16,36 @@ MAX_RESPONSE = 8 * 1024 * 1024
 
 def reply(result, items=None, partial=False):
     return {"result": result, "items": items or [], "partial": partial}
+
+
+def launch_diagnostic(error):
+    # Playwright errors may include the full command line and local paths.
+    # Only return fixed codes and a bounded shared library name from the loader.
+    if isinstance(error, ImportError):
+        return {"code": "dependency"}
+    message = str(error)
+    text = message.lower()
+    if any(marker in text for marker in (
+            "chromium sandboxing failed", "no usable sandbox", "failed to move to new namespace",
+            "suid sandbox helper binary", "running as root without --no-sandbox")):
+        return {"code": "sandbox"}
+    if "error while loading shared libraries:" in text:
+        library = re.search(
+            r"error while loading shared libraries: (lib[A-Za-z0-9_.+-]{1,72}\.so(?:\.[0-9]{1,4}){0,3}):",
+            message)
+        if library:
+            return {"code": "missing_library", "library": library[1]}
+        return {"code": "missing_library"}
+    if "executable doesn't exist" in text or "chromium distribution 'chrome' is not found" in text:
+        return {"code": "missing_executable"}
+    if isinstance(error, TimeoutError) or "timed out" in text or ("timeout " in text and "exceeded" in text):
+        return {"code": "timeout"}
+    if isinstance(error, PermissionError) or any(marker in text for marker in (
+            "permission denied", "operation not permitted", "eacces", "eperm", "access is denied")):
+        return {"code": "permission"}
+    if "signal=sig" in text or "has been closed" in text or "process did exit" in text:
+        return {"code": "crash"}
+    return {"code": "unknown"}
 
 
 def encode(result):
@@ -72,19 +103,22 @@ def run(request, on_captcha=None):
         return reply("layout")
     from playwright.sync_api import Error, sync_playwright
 
+    # Rust selects the same tested distribution for all isolated browser profiles.
+    use_chrome = sys.platform == "linux" and os.environ.get("CAREERASSIST_BROWSER_CHANNEL") == "chrome"
+    channel = "chrome" if use_chrome else "chromium"
     with sync_playwright() as runtime:
-        if not Path(runtime.chromium.executable_path).is_file():
-            return reply("dependency")
+        if not use_chrome and not Path(runtime.chromium.executable_path).is_file():
+            return dict(reply("dependency"), diagnostic={"code": "missing_executable"})
         if action == "probe":
             try:
                 browser = runtime.chromium.launch(
-                    channel="chromium", headless=True, chromium_sandbox=True, timeout=15000)
+                    channel=channel, headless=True, chromium_sandbox=True, timeout=15000)
                 try:
                     browser.new_context(offline=True).new_page()
                 finally:
                     browser.close()
-            except Error:
-                return reply("dependency")
+            except Error as error:
+                return dict(reply("dependency"), diagnostic=launch_diagnostic(error))
             return reply("ok")
 
         profile = Path(request["profile"])
@@ -99,14 +133,14 @@ def run(request, on_captcha=None):
         try:
             # Use the same browser build for interactive login and background reads.
             context = runtime.chromium.launch_persistent_context(
-                profile, channel="chromium", headless=not interactive,
+                profile, channel=channel, headless=not interactive,
                 chromium_sandbox=True, accept_downloads=False, timeout=15000,
                 locale="ru-RU", viewport={"width": 1280, "height": 900},
             )
         except Error as error:
             if any(s in str(error) for s in ("ProcessSingleton", "profile in use", "SingletonLock")):
                 return reply("busy")
-            return reply("dependency")
+            return dict(reply("dependency"), diagnostic=launch_diagnostic(error))
 
         try:
             context.set_default_timeout(2500)
@@ -151,12 +185,18 @@ def run(request, on_captcha=None):
                 pass
 
 
-if __name__ == "__main__":
+def handle_request(data):
+    request = None
     try:
-        result = run(json.loads(sys.stdin.buffer.read(16384)), notify_captcha)
-    except (ImportError, OSError):
-        result = reply("dependency")
-    except Exception:
+        request = json.loads(data)
+        return run(request, notify_captcha)
+    except Exception as error:
         # Exceptions from the browser can contain URLs and private page content.
-        result = reply("layout")
-    sys.stdout.buffer.write(encode(result))
+        result = reply("dependency" if isinstance(error, (ImportError, OSError)) else "layout")
+        if isinstance(request, dict) and request.get("action") == "probe":
+            result["diagnostic"] = launch_diagnostic(error)
+        return result
+
+
+if __name__ == "__main__":
+    sys.stdout.buffer.write(encode(handle_request(sys.stdin.buffer.read(16384))))

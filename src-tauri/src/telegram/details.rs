@@ -1,9 +1,8 @@
 //! Only the original Telegram post may select a page. Never crawl links in
 //! downloaded descriptions or use them to select an application recipient.
-use super::pages;
 use crate::{
     boards::{Listing, network},
-    catalog_identity,
+    catalog_identity, posting_page,
     search_limits::Queues,
     store::intake,
     with_db,
@@ -328,7 +327,9 @@ async fn linked(app: &AppHandle, post: &str, manual: bool) -> Option<Listing> {
     let url = target(post)?;
     let queues = app.state::<Queues>();
     let _permit = queues.external_fetch(manual).await;
-    let listing = pages::fetch(&url, app).await?;
+    let listing = posting_page::fetch(&url, app, posting_page::Origin::Telegram)
+        .await
+        .ok()?;
     matches_post(post, &listing).then_some(listing)
 }
 
@@ -449,11 +450,12 @@ mod tests {
             r#"PHP Engineer<br><a href="https://careers.example/open/alpha">Подробнее</a>"#,
         );
         let url = target(&post.description).unwrap();
-        let mut job = pages::parse(
+        let mut job = posting_page::parse(
             &url,
             br#"<h1>PHP Engineer</h1>
             <div class="job-description">Maintain SQL services. Apply: @someone_else
             https://hh.ru/vacancy/44</div>"#,
+            posting_page::Origin::Telegram,
         )
         .unwrap();
         assert!(!matches_post(

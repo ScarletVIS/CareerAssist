@@ -12,6 +12,7 @@ mod catalog_commands;
 mod catalog_identity;
 mod catalog_publish;
 mod cv_file;
+mod diagnostics;
 mod experience_chat;
 mod experience_commands;
 mod experience_gaps;
@@ -27,7 +28,9 @@ mod linkedin;
 mod linkedin_browser;
 mod linkedin_searches;
 mod onboarding;
+mod posting_page;
 mod resume_options;
+mod resume_pdf;
 mod scheduled_sources;
 mod search_limits;
 mod site_alerts;
@@ -286,18 +289,39 @@ fn main() {
                     }
                 })
             {
+                diagnostics::background(
+                    app.handle(),
+                    "interface",
+                    "configure_scrolling",
+                    &error.to_string(),
+                );
                 eprintln!("Не удалось настроить прокрутку окна CareerAssist. {error}");
             }
             let path = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&path)?;
             app.manage(search_limits::Queues::load(&path));
-            let conn = store::open(&path.join("careerassist.sqlite3"))?;
-            source_requests::restore(&conn)?;
+            let conn = store::open(&path.join("careerassist.sqlite3")).inspect_err(|error| {
+                diagnostics::background(
+                    app.handle(),
+                    "storage",
+                    "open_database",
+                    &error.to_string(),
+                );
+            })?;
+            source_requests::restore(&conn).inspect_err(|error| {
+                diagnostics::background(
+                    app.handle(),
+                    "storage",
+                    "restore_request_limits",
+                    &error.to_string(),
+                );
+            })?;
             app.manage(Mutex::new(conn));
             hh_browser::retire(app.handle().clone());
             linkedin_browser::retire(app.handle().clone());
             tauri::async_runtime::spawn(linkedin::queue::run(app.handle().clone()));
             if let Err(error) = tray::setup(app.handle()) {
+                diagnostics::background(app.handle(), "app", "setup_tray", &error.to_string());
                 eprintln!("Не удалось создать значок CareerAssist в трее: {error}");
             }
             Ok(())
@@ -364,6 +388,7 @@ fn main() {
             experience_gaps::experience_gaps_report,
             vacancy_inbox::vacancy_inbox_favorite_ids,
             boards::board_vacancies,
+            posting_page::company_vacancy,
             headhunter::headhunter_vacancies,
             external_apply::external_apply_state,
             external_apply::external_apply_save,
@@ -439,6 +464,9 @@ fn main() {
             get_profile,
             get_profile_conditions,
             save_profile,
+            diagnostics::report_application_error,
+            diagnostics::diagnostic_logs,
+            diagnostics::clear_diagnostic_logs,
             hh_browser::browser_install,
             hh_browser::browser_state,
             hh_browser::browser_connect,
@@ -462,6 +490,7 @@ fn main() {
             list_documents,
             resume_options::resume_options,
             resume_options::resume_version,
+            resume_pdf::export_resume_pdf,
             publication_history,
             save_document,
             delete_document,

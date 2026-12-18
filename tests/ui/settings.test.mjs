@@ -15,6 +15,8 @@ class Element extends EventTarget {
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes[key] = value; }
   focus() { this.focused = true; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   scrollIntoView(options) { this.scrolled = options; }
   querySelector(tagName) { return [...this.walk()].find(node => node.tagName === tagName); }
   *walk() {
@@ -148,6 +150,7 @@ test("Settings tabs keep edits and switch with arrow keys, Home and End", async 
     if (command === "interview_whisper_get") return {supported: true};
     if (command === "ai_token_usage") return usageWeek();
     if (command === "search_limits") return {fetch:3, analysis:1, telegramDelayMs:1000};
+    if (command === "diagnostic_logs") return [];
     assert.equal(command, "load_ai_preferences");
   };
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
@@ -156,7 +159,7 @@ test("Settings tabs keep edits and switch with arrow keys, Home and End", async 
   await view.ready;
   const all = [...view.content.walk()];
   const tabs = all.filter(node => node.attributes.role === "tab");
-  assert.deepEqual(tabs.map(node => node.textContent), ["General", "Connections", "AI and transcription", "Performance"]);
+  assert.deepEqual(tabs.map(node => node.textContent), ["General", "Connections", "AI and transcription", "Performance", "Logs"]);
   const checkActive = selected => tabs.forEach((tab, index) => {
     assert.equal(tab.attributes["aria-selected"], String(index === selected));
     assert.equal(tab.tabIndex, index === selected ? 0 : -1);
@@ -170,6 +173,9 @@ test("Settings tabs keep edits and switch with arrow keys, Home and End", async 
   assert.deepEqual(calls, ["backup", "updates"]);
   const key = (i, key) => tabs[i].onkeydown({key, preventDefault() {}});
   key(0, "ArrowLeft");
+  checkActive(4);
+  assert.ok(tabs[4].focused);
+  key(4, "ArrowLeft");
   checkActive(3);
   assert.ok(tabs[3].focused);
   key(3, "ArrowLeft");
@@ -181,13 +187,15 @@ test("Settings tabs keep edits and switch with arrow keys, Home and End", async 
   key(2, "ArrowRight");
   checkActive(3);
   key(3, "ArrowRight");
+  checkActive(4);
+  key(4, "ArrowRight");
   checkActive(0);
   tabs[1].onclick();
   checkActive(1);
   key(1, "End");
-  checkActive(3);
+  checkActive(4);
   assert.equal([...view.content.walk()].find(node => node.id === input.id).value, "/tmp/unsaved-model");
-  key(3, "Home");
+  key(4, "Home");
   checkActive(0);
   const direct = screen(invoke, settings, {focusAi: true});
   await direct.ready;
@@ -909,4 +917,221 @@ test("vacancy layout defaults to the list and reopens in the last selected view"
   assert.equal(reopened.vacancyLayout, "cards");
   reopened.setVacancyLayout("list");
   assert.equal((await openSettings(storage, {dataset:{}}, invoke)).vacancyLayout, "list");
+});
+
+test("browser installation links to the matching local log, including when Chrome takes over", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let browser;
+  const probe = {timestamp: 1736400000000, stage: "probe", message: "Ошибка проверки. / Launch check failed.",
+    details: "sandbox: Operation not permitted\n<chrome>"};
+  const worker = {...probe, timestamp: probe.timestamp + 500, stage: "worker",
+    message: "Браузер завершил работу. / Browser exited.", details: "SIGTERM"};
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    calls.push(command);
+    if (command === "browser_install") {
+      if (!browser) throw Error(probe.message);
+      if (browser === "busy") throw Error("Занято. / Busy.");
+      return browser;
+    }
+    assert.equal(command, "diagnostic_logs");
+    return [{...probe, stage: "ai", details: "ai_test_connection"}, worker, probe];
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {lang: "ru"});
+  await ready;
+  const id = value => [...content.walk()].find(node => node.id === value);
+  const find = (root, label) => [...root.walk()].find(node => node.textContent === label);
+  const setup = [...content.walk()].find(node => node.className === "browser-setup");
+  const link = find(setup, "Посмотреть в логах");
+  const logs = id("settings-panel-logs");
+  const install = async () => {
+    id("settings-tab-connections").onclick();
+    find(setup, "Установить браузер").onclick();
+    await find(setup, "Установить").onclick();
+  };
+  assert.ok(link.hidden);
+  assert.match(id("browser-install-description").textContent, /Google Chrome.*отдельным профилем/);
+  await install();
+  assert.deepEqual(calls, ["browser_install"]);
+  assert.ok(find(setup, "Ошибка проверки."));
+  assert.equal(link.hidden, false);
+  link.onclick();
+  await Promise.resolve();
+  assert.equal(logs.hidden, false);
+  assert.ok(id("settings-tab-logs").focused);
+  const rows = () => [...logs.walk()].filter(node => node.tagName === "details");
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, true]);
+  assert.ok(find(rows()[2], "Проверка запуска браузера"));
+  assert.equal(rows()[2].querySelector("pre").textContent, probe.details);
+  assert.equal(rows()[2].querySelector("time").dateTime, new Date(probe.timestamp).toISOString());
+
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let clipboard;
+  Object.defineProperty(globalThis, "navigator", {configurable: true,
+    value: {clipboard: {writeText: async value => { clipboard = value; }}}});
+  t.after(() => previous ? Object.defineProperty(globalThis, "navigator", previous) : delete globalThis.navigator);
+  await find(rows()[2], "Скопировать подробности").onclick();
+  assert.equal(clipboard, [new Date(probe.timestamp).toISOString(), "Проверка запуска браузера",
+    "Ошибка проверки.", probe.details].join("\n"));
+  assert.ok(find(rows()[2], "Скопировано"));
+
+  browser = "busy";
+  await install();
+  link.onclick();
+  await Promise.resolve();
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, false]);
+  const section = logs.querySelector("select");
+  const search = logs.querySelector("input");
+  section.value = "ai";
+  section.onchange();
+  search.value = "AI_test";
+  search.oninput();
+  assert.ok(find(logs, "Показано 1 из 3"));
+  assert.ok(find(rows()[0], "ИИ"));
+  browser = "chrome";
+  await install();
+  assert.equal(link.hidden, false);
+  assert.ok([...setup.walk()].some(node => node.attributes.role === "status" && /Google Chrome/.test(node.textContent)));
+  link.onclick();
+  await Promise.resolve();
+  assert.equal(section.value, "");
+  assert.equal(search.value, "");
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, true]);
+  browser = "chrome_ready";
+  await install();
+  assert.ok(link.hidden);
+  assert.ok(find(setup, "Google Chrome готов к работе в отдельном профиле."));
+  browser = "chromium";
+  await install();
+  assert.ok(link.hidden);
+  assert.ok(find(setup, "Браузер установлен."));
+});
+
+test("logs refresh on entry, ignore stale reads and keep entries on cancelled or failed deletion", async t => {
+  const screen = settingsScreen(t);
+  let finish, reads = 0, clears = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "clear_diagnostic_logs") {
+      if (++clears === 1) throw Error("Нет доступа. / Access denied.");
+      return;
+    }
+    assert.equal(command, "diagnostic_logs");
+    if (++reads === 1) return new Promise(resolve => { finish = resolve; });
+    if (reads === 3) throw Error("Сбой чтения. / Read failed.");
+    return [{timestamp: 1736400000000, stage: "chromium", message: "Сбой установки. / Install failed.", details: "EIO"}];
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings);
+  await ready;
+  const id = value => [...content.walk()].find(node => node.id === value);
+  const logs = id("settings-panel-logs");
+  const find = label => [...logs.walk()].find(node => node.textContent === label);
+  assert.equal(reads, 0);
+  id("settings-tab-logs").onclick();
+  assert.equal(find("Refresh").disabled, true);
+  id("settings-tab-general").onclick();
+  id("settings-tab-logs").onclick();
+  await Promise.resolve();
+  finish([]);
+  await new Promise(setImmediate);
+  assert.ok(find("Install failed."));
+  assert.ok(find("Chromium installation"));
+  await find("Refresh").onclick();
+  assert.ok(find("Read failed."));
+  assert.ok(find("EIO"));
+  find("Clear logs").onclick();
+  find("Cancel").onclick();
+  assert.equal(clears, 0);
+  find("Clear logs").onclick();
+  await find("Delete entries").onclick();
+  assert.ok(find("Access denied."));
+  assert.ok(find("EIO"));
+  find("Clear logs").onclick();
+  await find("Delete entries").onclick();
+  assert.equal(clears, 2);
+  assert.ok(find("No log entries yet."));
+  assert.equal(find("EIO"), undefined);
+  assert.equal(find("Clear logs").disabled, true);
+});
+
+test("an unreadable log can be cleared after confirmation", async t => {
+  const screen = settingsScreen(t);
+  let cleared = false;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "clear_diagnostic_logs") { cleared = true; return; }
+    assert.equal(command, "diagnostic_logs");
+    throw Error("Не удалось открыть журнал. / Could not open the log.");
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings);
+  await ready;
+  const find = label => [...content.walk()].find(node => node.textContent === label);
+  find("Logs").onclick();
+  await Promise.resolve();
+  assert.ok(find("Could not open the log."));
+  assert.equal(find("Clear logs").disabled, false);
+  find("Clear logs").onclick();
+  assert.equal(cleared, false);
+  await find("Delete entries").onclick();
+  assert.equal(cleared, true);
+  assert.ok(find("No log entries yet."));
+});
+
+test("application logs filter by section and search localized messages and technical details offline", async t => {
+  const screen = settingsScreen(t);
+  const stages = ["python", "playwright", "chromium", "probe", "worker", "ai", "search", "telegram",
+    "linkedin", "hh", "gmail", "catalog", "applications", "vacancies", "profile", "documents", "interview",
+    "import", "backup", "updates", "settings", "storage", "interface", "app"];
+  let reads = 0;
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    assert.equal(command, "diagnostic_logs");
+    reads++;
+    return stages.map((stage, i) => ({stage, timestamp: 1736400000000 - i,
+      message: stage === "vacancies" ? "Введите название вакансии." : "Ошибка подключения. / Connection failed.",
+      details: "command=" + stage}));
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings);
+  await ready;
+  const id = value => [...content.walk()].find(node => node.id === value);
+  const panel = id("settings-panel-logs");
+  const find = label => [...panel.walk()].find(node => node.textContent === label);
+  const rows = () => [...panel.walk()].filter(node => node.tagName === "details");
+  id("settings-tab-logs").onclick();
+  await Promise.resolve();
+  assert.ok(find("Application errors"));
+  assert.ok(find("Enter a vacancy title."));
+  assert.equal(find("Введите название вакансии."), undefined);
+  assert.equal(rows().length, stages.length);
+  const section = panel.querySelector("select");
+  const search = panel.querySelector("input");
+  assert.deepEqual(section.children.map(option => option.value).sort(), ["", "browser", ...stages.slice(5)].sort());
+  section.value = "browser";
+  section.onchange();
+  assert.equal(rows().length, 5);
+  assert.ok(find("Python setup"));
+  assert.ok(find("Browser operation"));
+  search.value = "  command=PROBE ";
+  search.oninput();
+  assert.equal(rows().length, 1);
+  assert.ok(find("Browser launch check"));
+  section.value = "backup";
+  section.onchange();
+  assert.equal(rows().length, 0);
+  assert.ok(find("No matches. Try another section or search term."));
+  assert.equal(reads, 1);
+  search.value = "CONNECTION FAILED";
+  search.oninput();
+  await find("Refresh").onclick();
+  assert.equal(section.value, "backup");
+  assert.equal(rows().length, 1);
+  assert.equal(rows()[0].querySelector("strong").textContent, "Backups");
+  assert.ok(find("command=backup"));
+  assert.ok(find("Showing 1 of 24"));
+  assert.equal(reads, 2);
 });

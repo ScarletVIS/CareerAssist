@@ -2,6 +2,7 @@
 use super::{LoadError, apply_details, client, load, load_posting};
 use crate::{
     browser_engine::Provider,
+    diagnostics::background,
     linkedin_browser,
     linkedin_searches::{Runs, now},
     site_alerts::{self, Action},
@@ -16,6 +17,27 @@ use tauri::{AppHandle, Manager};
 use tokio::time::timeout;
 
 const IDLE: Duration = Duration::from_secs(30);
+
+// A partial result can be a normal batch boundary or a failed page request.
+pub(crate) fn search_error(result: &super::SearchResult) -> Option<&str> {
+    result
+        .message
+        .as_deref()
+        .filter(|message| *message != super::CONTINUE)
+}
+
+fn detail_error(error: &LoadError) -> Option<&'static str> {
+    match error {
+        LoadError::Access => Some(super::ACCESS),
+        LoadError::Captcha(_) => Some(super::CAPTCHA),
+        LoadError::RateLimited(_) => {
+            Some("LinkedIn ответил HTTP 429. / LinkedIn returned HTTP 429.")
+        }
+        LoadError::Network => Some(super::NETWORK),
+        // Cancelled sources and removed postings need no intervention.
+        LoadError::Cancelled | LoadError::Missing | LoadError::Gone => None,
+    }
+}
 
 pub(crate) async fn run(app: AppHandle) {
     let runs = app.state::<Runs>();
@@ -32,7 +54,7 @@ pub(crate) async fn run(app: AppHandle) {
         match result {
             Ok(true) => continue,
             Ok(false) => {}
-            Err(error) => eprintln!("LinkedIn description queue: {error}"),
+            Err(error) => background(&app, "linkedin", "linkedin_description_queue", &error),
         }
         // Also recheck after a restart, resuming a source, or cooldown expiry,
         // independently of the configured search interval and AI provider.
@@ -54,6 +76,12 @@ async fn step(app: &AppHandle) -> Result<bool, String> {
             .as_ref()
             .is_err_and(|error| error == linkedin_browser::BUSY)
         {
+            if let Some(reason) = match &result {
+                Ok(result) => search_error(result),
+                Err(reason) => Some(reason.as_str()),
+            } {
+                background(app, "linkedin", "linkedin_description_queue", reason);
+            }
             return with_db(app.state(), |conn| {
                 finish_account(conn, detail, result, now())
             });
@@ -85,6 +113,7 @@ async fn step(app: &AppHandle) -> Result<bool, String> {
         with_db(handle.state(), |conn| {
             searches::detail_active(conn, &current, now())
         })
+        .inspect_err(|error| background(&handle, "storage", "linkedin_description_queue", error))
         .unwrap_or(false)
     };
     let response = load_posting(&url, false, &mut move |url| {
@@ -101,6 +130,11 @@ async fn step(app: &AppHandle) -> Result<bool, String> {
         app.state::<Runs>().pause_details(now());
     }
     let captcha = matches!(response, Err(LoadError::Captcha(_)));
+    if let Err(error) = &response
+        && let Some(reason) = detail_error(error)
+    {
+        background(app, "linkedin", "linkedin_description_queue", reason);
+    }
     let saved = with_db(app.state(), |conn| finish(conn, detail, response, now()))?;
     if saved && captcha {
         site_alerts::captcha(app, Provider::Linkedin, Action::Description);
@@ -180,6 +214,36 @@ mod tests {
         path::Path,
     };
     use tokio::time::Instant;
+
+    #[test]
+    fn diagnostics_ignore_normal_pagination_and_interrupted_detail_work() {
+        let mut result = super::super::SearchResult {
+            rows: Vec::new(),
+            observed: Vec::new(),
+            message: Some(super::super::CONTINUE.into()),
+            complete: false,
+            retry_at: None,
+        };
+        assert_eq!(search_error(&result), None);
+        result.message = Some(super::super::PARTIAL.into());
+        assert_eq!(search_error(&result), Some(super::super::PARTIAL));
+        for ignored in [LoadError::Cancelled, LoadError::Gone, LoadError::Missing] {
+            assert_eq!(detail_error(&ignored), None);
+        }
+        assert_eq!(
+            detail_error(&LoadError::Captcha(None)),
+            Some(super::super::CAPTCHA)
+        );
+        assert!(
+            detail_error(&LoadError::RateLimited(123))
+                .unwrap()
+                .contains("HTTP 429")
+        );
+        assert_eq!(
+            detail_error(&LoadError::Network),
+            Some(super::super::NETWORK)
+        );
+    }
 
     fn seed(db: &mut Connection, count: usize) -> i64 {
         searches::save(db, None, "Rust", 30, 20, true, 0).unwrap();

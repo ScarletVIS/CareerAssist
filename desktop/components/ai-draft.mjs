@@ -390,7 +390,9 @@ export function createAiDraft(draft, ctx, state) {
     state.pending = true;
     showMessage(t.waiting);
     try {
-      const reply = await invoke("ai_rewrite", {model: null, apiKey: null, ...options, text: source, language: lang});
+      const args = {model: null, apiKey: null, ...options, text: source, language: lang};
+      if (ctx.kind === "letter") args.kind = "letter";
+      const reply = await invoke("ai_rewrite", args);
       if (state.original !== source) return;
       if (!reply?.trim()) throw new Error(t.emptyReply);
       state.proposal = reply;

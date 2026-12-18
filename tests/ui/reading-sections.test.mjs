@@ -42,7 +42,9 @@ for (const lang of ["ru", "en"]) {
     assertContent(text, result);
     assert.equal(result[0].body, lang === "ru" ? "Здравствуйте!" : "Hello,");
     assert.equal(result.at(-1).body, profile.name);
-    assert.equal(result.at(-2).title, "Billing");
+    assert.match(result.at(-3).body, /Built indexing\. Saved one hour\./);
+    assert.doesNotMatch(text, /Billing|Added retries|Tuned queries/);
+    assert.ok(result.every(section => !section.heading));
     assert.ok(!result.at(-1).heading);
   });
 }

@@ -114,25 +114,26 @@ test("filters and provider reach confirmation without sending a prompt or copyin
   });
   const flow = open("external");
   flow.find(item => item.max === "100").value = "70";
-  flow.button("Rust").onclick();
-  const skills = flow.find(item => item.placeholder === "PHP, Laravel");
-  assert.equal(skills.value, "Rust");
-  skills.value += ", SQL, rust";
+  const skills = flow.find(item => item.attributes.role === "combobox");
+  skills.value = "ru";
   skills.oninput();
-  assert.equal(flow.button("SQL").attributes["aria-pressed"], "true");
+  flow.find(item => item.attributes.role === "option" && item.textContent === "Rust").onclick();
+  assert.equal(skills.value, "");
+  skills.value = "SQL, rust";
+  skills.oninput();
   flow.find(item => item.placeholder === "Internship, on-site").value = "Internship, junior";
   await flow.next();
   assert.equal(flow.button("Generate with AI"), undefined);
   assert.ok(flow.find(item => item.textContent?.includes("Requests run locally")));
   await flow.next();
-  for (const text of ["70%", "rust, SQL", "Internship, junior", "AI cover letter"]) {
+  for (const text of ["70%", "Rust, SQL", "Internship, junior", "AI cover letter"]) {
     assert.ok(flow.find(item => item.textContent === text));
   }
   assert.ok(flow.find(item => item.tag === "dd" && item.textContent.includes("Ollama")));
   assert.deepEqual(actions, []);
   await flow.button("Enable automatic submissions").onclick();
   const {rule} = actions[0][1];
-  assert.deepEqual(rule.filters, {minMatch: 70, keySkills: ["rust", "SQL"], exclude: ["Internship", "junior"]});
+  assert.deepEqual(rule.filters, {minMatch: 70, keySkills: ["Rust", "SQL"], exclude: ["Internship", "junior"]});
   assert.equal(rule.letterProvider, "ollama");
   for (const key of ["email", "name", "letter", "model", "apiKey"]) assert.ok(!(key in rule));
 });

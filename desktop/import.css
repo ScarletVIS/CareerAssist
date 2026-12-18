@@ -86,6 +86,51 @@
 .publication-panel > p[role=status]:empty { display: none; }
 .import-status:not(:empty) { margin-block: .8rem; color: var(--sub); }
 
+.intake-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1rem;
+  min-width: 0;
+  scroll-margin-block: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+.intake-progress:has(> p:empty):has(> button[hidden]) { display: none; }
+.intake-progress > p { flex: 1 1 15rem; margin: 0; min-width: 0; }
+.intake-progress[data-analyzing] {
+  position: sticky;
+  top: .5rem;
+  z-index: 1;
+  padding: .7rem .9rem;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-control);
+  background: var(--pale);
+  color: var(--accent);
+  font-weight: 600;
+}
+.intake-progress[data-analyzing] > p {
+  display: flex;
+  gap: .6rem;
+  align-items: center;
+}
+.intake-analysis-wait { color: var(--sub); font-size: .9rem; }
+.intake-form[inert] button,
+.intake-review [inert] button { opacity: .55; }
+.intake-progress[data-analyzing] > p::before {
+  content: "";
+  flex: none;
+  width: .9em;
+  height: .9em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .intake-progress[data-analyzing] > p::before { animation: intake-spin .9s linear infinite; }
+  @keyframes intake-spin { to { transform: rotate(1turn); } }
+}
+.intake-card[aria-busy=true] { border-color: var(--accent); }
+
 .intake-card fieldset,
 .workspace-form .workspace-fields > label,
 .import-decisions button { min-width: 0; }

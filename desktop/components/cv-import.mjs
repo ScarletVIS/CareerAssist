@@ -1,5 +1,5 @@
 import {providerError, providerNames} from "./ai-draft.mjs";
-import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+import {setSelectOptions, setSelectDisabled, setSelectValue} from "./paged-select.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -149,15 +149,11 @@ function field(parent, key, value, tr, links = [], compact = false) {
   return {name, input, read};
 }
 
-function record(parent, item, keys, title, required, tr, {links = {}, expanded = false, projectSelected, existing} = {}) {
+function record(parent, item, keys, title, required, tr, {links = {}, expanded = false, projectOwner, syncLinks} = {}) {
   const container = node("article", null, "cv-import-record");
   const {control, checkbox} = choice(title);
   container.append(control);
   parent.append(container);
-  if (existing) {
-    control.append(node("small", tr("Уже есть в опыте", "Already in experience"), "cv-import-existing"));
-    return {checkbox, read: () => checkbox.checked ? {...item} : null};
-  }
   const details = node("details");
   details.open = expanded;
   details.append(node("summary", tr("Просмотреть и исправить", "Review and edit"), "detail-disclosure"));
@@ -165,11 +161,18 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
   for (const binding of inputs) binding.input.required = required.includes(binding.name);
   const project = inputs.find(({name}) => name === "projectKey")?.input;
   const workplace = inputs.find(({name}) => name === "workplaceKey")?.input;
-  const syncLink = project && workplace ? () => setSelectDisabled(workplace, projectSelected(project.value)) : undefined;
+  let directWorkplace = workplace?.value;
+  const syncLink = project && workplace ? () => {
+    if (!workplace.disabled) directWorkplace = workplace.value;
+    const owner = projectOwner(project.value);
+    setSelectDisabled(workplace, owner !== undefined);
+    setSelectValue(workplace, owner ?? directWorkplace);
+  } : undefined;
   if (syncLink) project.onchange = syncLink;
+  else if (workplace) workplace.onchange = syncLinks;
   container.append(details);
   return {
-    checkbox, syncLink, read() {
+    checkbox, workplace, syncLink, read() {
       if (!checkbox.checked) return null;
       const itemValues = {};
       for (const {name, input, read} of inputs) {
@@ -188,14 +191,61 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
   };
 }
 
+function chatRecords(draft, matches, saved) {
+  const savedKey = (kind, key) => key && saved.get(matches[kind]?.[key])?.key;
+  const records = {};
+  for (const [kind] of sections) {
+    // Suggestions use the original indices, before matched cards are removed.
+    records[kind] = (draft[kind] ?? []).flatMap((item, index) => {
+      if (savedKey(kind, item.key)) return [];
+      const suggested = matches.suggestedLinks?.[kind]?.[index];
+      const workplace = item.workplaceKey || suggested?.workplaceKey;
+      const project = item.projectKey || suggested?.projectKey;
+      return [{
+        ...item,
+        workplaceKey:savedKey("workplaces", workplace) ?? workplace,
+        projectKey:savedKey("projects", project) ?? project,
+      }];
+    });
+  }
+  return records;
+}
+
 export function buildImportReview(parent, draft, tr, onSelectionChange, expandSingle = false, matches = null) {
   const profile = draft.profile ?? {};
   const settings = Object.keys(profile).some(key => Array.isArray(profile[key]) ? profile[key].length : profile[key] != null && profile[key] !== "");
-  const links = {workplaceKey:draft.workplaces ?? [], projectKey:draft.projects ?? []};
-  const isExisting = (kind, key) => Object.hasOwn(matches?.[kind] ?? {}, key);
+  const choices = matches?.choices ?? [];
+  const saved = new Map(choices.map(item => [item.id, item]));
+  const savedWorkplaces = new Set();
+  const cards = matches ? chatRecords(draft, matches, saved) : draft;
+  const links = {
+    workplaceKey:[...(cards.workplaces ?? [])],
+    projectKey:[...(cards.projects ?? [])],
+  };
+  const projectOwners = new Map();
+  for (const item of choices) {
+    if (item.kind === "workplace") {
+      links.workplaceKey.push(item);
+      savedWorkplaces.add(item.key);
+    }
+    if (item.kind === "project") {
+      const owner = saved.get(item.workplaceId);
+      links.projectKey.push({...item, company:owner?.company});
+      projectOwners.set(item.key, owner?.key ?? "");
+    }
+  }
   const checks = [];
   const linkedRecords = [];
+  const workplaces = new Map();
   const projects = new Map();
+  const workplaceSelected = key => savedWorkplaces.has(key) || workplaces.get(key)?.checked;
+  function projectOwner(key) {
+    if (projectOwners.has(key)) return projectOwners.get(key);
+    const project = projects.get(key);
+    if (!project?.checkbox.checked) return undefined;
+    const owner = project.workplace.value;
+    return workplaceSelected(owner) ? owner : "";
+  }
   const syncLinks = () => { for (const syncLink of linkedRecords) syncLink(); };
   const bind = reader => {
     checks.push(reader.checkbox);
@@ -231,18 +281,18 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
     }
   }
   const entries = [];
-  const expand = expandSingle && sections.reduce((count, [key]) => count + (draft[key]?.length ?? 0), 0) === 1;
+  const expand = expandSingle && sections.reduce((count, [key]) => count + (cards[key]?.length ?? 0), 0) === 1;
   for (const [key, ru, en, keys] of sections) {
-    const items = draft[key] ?? [];
+    const items = cards[key] ?? [];
     if (!items.length) continue;
     const section = group(parent, tr(ru, en));
     const required = key === "workplaces" ? ["title", "company"] : ["title"];
     const records = items.map(item => {
       const entry = bind(record(section, item, keys, recordName(item), required, tr, {
-        links, expanded:expand, projectSelected: key => Boolean(projects.get(key)?.checked),
-        existing: isExisting(key, item.key),
+        links, expanded:expand, projectOwner, syncLinks,
       }));
-      if (key === "projects") projects.set(item.key, entry.checkbox);
+      if (key === "workplaces") workplaces.set(item.key, entry.checkbox);
+      if (key === "projects") projects.set(item.key, entry);
       return entry;
     });
     entries.push([key, records]);
@@ -250,6 +300,7 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
   syncLinks();
 
   return {
+    empty:checks.length === 0,
     hasSelection: () => checks.some(check => check.checked),
     read() {
       const result = {profile:{}, workplaces:[], projects:[], achievements:[], cases:[]};
@@ -266,23 +317,12 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
           target[key] = values.filter(Boolean);
         }
       }
-      const workplaces = new Set(result.workplaces.map(({key}) => String(key)));
-      const projectOwners = new Set();
       for (const item of result.projects) {
-        if (workplaces.has(item.workplaceKey)) continue;
-        // A saved project keeps its existing owner even if that workplace was not selected directly.
-        if (isExisting("projects", item.key) && isExisting("workplaces", item.workplaceKey)) {
-          projectOwners.add(item.workplaceKey);
-        } else {
-          delete item.workplaceKey;
-        }
-      }
-      for (const workplace of links.workplaceKey) {
-        if (projectOwners.has(workplace.key)) result.workplaces.push({...workplace});
+        if (!workplaceSelected(item.workplaceKey)) delete item.workplaceKey;
       }
       for (const item of [...result.achievements, ...result.cases]) {
-        if (!projects.get(item.projectKey)?.checked) delete item.projectKey;
-        if (item.projectKey || !workplaces.has(item.workplaceKey)) delete item.workplaceKey;
+        if (projectOwner(item.projectKey) === undefined) delete item.projectKey;
+        if (item.projectKey || !workplaceSelected(item.workplaceKey)) delete item.workplaceKey;
       }
       return result;
     },

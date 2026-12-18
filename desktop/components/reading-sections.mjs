@@ -1,4 +1,4 @@
-// Presentation only. The editor, clipboard and exports keep the original string.
+// Presentation only. The editor and clipboard keep the original string.
 const headings = new Set([
   "о себе", "профиль", "навыки", "ключевые навыки", "опыт", "опыт работы", "примеры из опыта",
   "проекты", "образование", "языки", "контакты", "о компании", "о команде", "о проекте",
@@ -22,6 +22,23 @@ function heading(line) {
 
 function shortLine(line) {
   return line.length <= 80 && !/[.!?…]$/.test(line) && !/^[-•*]\s/.test(line);
+}
+
+// Use the same headings as the reader. Generated navigation labels and source
+// titles absent from the text must never appear in the exported résumé.
+export function resumePdfBlocks(text, sources) {
+  const parts = readingSections(text, {kind: "resume", sources});
+  const result = [];
+  for (const part of parts) {
+    if (part.heading) result.push({style: part.level === 2 ? "project" : "section", text: part.title});
+    const lines = part.body.split("\n").map(line => line.trim()).filter(Boolean);
+    if (!result.length && lines.length && shortLine(lines[0])) {
+      result.push({style: "title", text: lines.shift()});
+      if (lines.length && shortLine(lines[0])) result.push({style: "subtitle", text: lines.shift()});
+    }
+    for (const line of lines) result.push({style: "body", text: line});
+  }
+  return result;
 }
 
 // Split on blank lines and on explicit headings even when copied without

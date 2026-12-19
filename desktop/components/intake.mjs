@@ -1,4 +1,5 @@
 import {linkedInPostingPath, linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
+import {appendHimalayasLink} from "./himalayas-view.mjs";
 import {linkedInImportStatus, loadLinkedInJobs} from "./linkedin-account.mjs";
 import {providerNames} from "./ai-draft.mjs";
 import {parseVacancies} from "./vacancy-parser.mjs";
@@ -18,6 +19,7 @@ const providers = {
   geekjob: ["GeekJob", "GeekJob"],
   getmatch: ["getmatch", "getmatch"],
   talanto: ["Talanto", "Talanto"],
+  himalayas: ["Himalayas", "Himalayas"],
   greenhouse: ["Greenhouse", "Greenhouse"],
   lever: ["Lever", "Lever"],
   ashby: ["Ashby", "Ashby"],
@@ -143,6 +145,7 @@ function review(rows, panel, {tr, lang, invoke, isCurrent, refresh, setBusy, opt
       company.oninput = terms.oninput = updateCaption;
     }
     if (linkedIn) card.append(linkedInViewer({invoke, lang, input: () => linkedInPostingUrl(url.value)}));
+    appendHimalayasLink(card, {url: item.url, lang, invoke});
     const requirements = node("div", null, "intake-requirements");
     detail.append(terms, requirements);
     const baseline = {...item.metadata};
@@ -636,7 +639,7 @@ function readFeeds() {
 
 const feedUrls = {
   wwr: "https://weworkremotely.com/remote-jobs.rss",
-  himalayas: "https://himalayas.app/jobs/rss",
+  "himalayas-rss": "https://himalayas.app/jobs/rss",
 };
 
 function feedAddresses(input, tr) {
@@ -907,7 +910,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       load = () => parseVacancies(input.value);
       return;
     }
-    if (id === "company" || (manual && id !== "linkedin")) {
+    if (id === "company" || (manual && id !== "linkedin" && id !== "himalayas")) {
       const input = field(config, tr("Ссылка на одну вакансию", "Link to a single vacancy"));
       input.type = "url";
       input.required = true;
@@ -955,6 +958,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
       geekjob: [catalogExamples.geekjob,tr("Ключевые слова или ссылка GeekJob","Keywords or GeekJob URL")],
       getmatch: [catalogExamples.getmatch,tr("Ключевые слова или ссылка getmatch","Keywords or getmatch URL")],
       talanto: [catalogExamples.talanto,tr("Ключевые слова или ссылка Talanto","Keywords or Talanto URL")],
+      himalayas: [catalogExamples.himalayas,tr("Ключевые слова или ссылка Himalayas","Keywords or Himalayas URL")],
       greenhouse: [companyBoardExamples.greenhouse,tr("Страница компании или вакансии Greenhouse","Greenhouse board or job URL")],
       lever: [companyBoardExamples.lever,tr("Страница компании или вакансии Lever","Lever board or posting URL")],
       ashby: [companyBoardExamples.ashby,tr("Страница компании или вакансии Ashby","Ashby board or posting URL")],
@@ -1025,7 +1029,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
         "Paste a search or posting URL. Leave the field empty to see the latest vacancies.")));
       action.textContent=tr("Найти вакансии","Search for jobs");
       load = () => run("job_board_vacancies",{provider:id,input:input.value,limit:Number(limit.value)});
-      showSchedules(id, readSearch);
+      if (!manual) showSchedules(id, readSearch);
       return;
     }
     if (id === "hh") {

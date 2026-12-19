@@ -1,4 +1,6 @@
 import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+import {documentEdit} from "./document-edit.mjs";
+import {restoreInterest} from "./application-interest.mjs";
 import {readingButton} from "./document-reading.mjs";
 
 export const providerNames = {ollama: "Ollama", codex: "OpenAI", claudeCode: "Anthropic", claude: "Anthropic"};
@@ -36,6 +38,17 @@ const labels = {
     send: {codex: "Отправить в OpenAI", claude: "Отправить в Anthropic", claudeCode: "Отправить в Anthropic", ollama: "Передать локальной модели"},
     response: "Предложенная правка", apply: "Применить к черновику", dismiss: "Удалить предложение", waiting: "Готовится правка…",
     ready: "Предложение готово. Проверьте факты перед применением.",
+    unchanged: "ИИ вернул текст без изменений. Применять правку не нужно.",
+    partial: "Часть правок готова. В следующих фрагментах сохранён исходный текст.",
+    rejected: "Не удалось подготовить правку. Черновик остался без изменений.",
+    reasons: {
+      structure: "Не удалось сопоставить ответ с разделами резюме.",
+      number: "Числа в ответе не совпадают с исходным текстом.",
+      notes: "В ответ попали рабочие заметки.",
+      attachment: "ИИ упомянул неподтверждённое вложение.",
+      technology: "ИИ перенёс технологию из другого кейса.",
+      context: "В ответе потерялись важные детали или изменилась связь между ними.",
+    },
     changed: "Черновик изменился. Можно запросить новую правку.", applied: "Правка перенесена в черновик.",
     setup: "Подключите провайдера в разделе «Настройки» → «ИИ и расшифровка».",
     empty: "Введите текст документа.", needModel: "Введите имя модели.", needKey: "Введите ключ Anthropic API.",
@@ -68,6 +81,17 @@ const labels = {
     send: {codex: "Send to OpenAI", claude: "Send to Anthropic", claudeCode: "Send to Anthropic", ollama: "Send to local model"},
     response: "Suggested edit", apply: "Apply to draft", dismiss: "Discard suggestion", waiting: "Preparing an edit…",
     ready: "Suggestion ready. Check the facts before applying it.",
+    unchanged: "The AI returned the original text. There are no changes to apply.",
+    partial: "Some edits are ready. These sections kept their original wording.",
+    rejected: "No edits could be applied. Your draft is unchanged.",
+    reasons: {
+      structure: "The response could not be matched to the résumé sections.",
+      number: "Numbers in the response differ from the draft.",
+      notes: "The response included internal work notes.",
+      attachment: "The AI mentioned an unconfirmed attachment.",
+      technology: "The AI moved a technology from another case.",
+      context: "The response lost important details or changed how they relate.",
+    },
     changed: "The draft has changed. You can request a new suggestion.", applied: "Edit applied to draft.",
     setup: "Connect a provider under Settings → AI and transcription.",
     empty: "Enter document text.", needModel: "Enter a model name.", needKey: "Enter your Anthropic API key.",
@@ -314,8 +338,25 @@ export function createProviderFields(lang, showCodexModel = false) {
     codexModel, fields};
 }
 
-export function createRewriteState(body, proposal = "") {
-  return {original: proposal ? body : undefined, proposal, pending: false, message: "", events: new EventTarget()};
+export function createRewriteState(body, proposal = "", issues = []) {
+  return {original: proposal ? body : undefined, proposal, issues, pending: false, message: "", error: false, events: new EventTarget()};
+}
+
+function reviewMessage(state, t) {
+  if (state.message) return state.message;
+  if (!state.issues.length) return state.proposal ? t.ready : "";
+  const summary = state.proposal ? t.partial : t.rejected;
+  const groups = new Map();
+  for (const {title, reason} of state.issues) {
+    if (!groups.has(reason)) groups.set(reason, []);
+    if (title) groups.get(reason).push(title);
+  }
+  const lines = [summary];
+  for (const [reason, titles] of groups) {
+    const detail = Object.hasOwn(t.reasons, reason) ? t.reasons[reason] : t.reasons.structure;
+    lines.push(titles.length ? `• ${titles.join(", ")} — ${detail}` : detail);
+  }
+  return lines.join("\n");
 }
 
 export function createAiDraft(draft, ctx, state) {
@@ -328,6 +369,7 @@ export function createAiDraft(draft, ctx, state) {
   const status = el("p");
   status.setAttribute("role", "status");
   status.tabIndex = -1;
+  status.setAttribute("aria-atomic", "true");
   actions.append(request, status);
   const result = el("section");
   result.className = "document-ai-proposal";
@@ -350,7 +392,9 @@ export function createAiDraft(draft, ctx, state) {
   function render() {
     if (!isCurrent()) return;
     request.disabled = apply.disabled = dismiss.disabled = state.pending;
-    const message = state.message || (state.proposal ? t.ready : "");
+    request.textContent = state.pending ? t.waiting : t.title;
+    const message = reviewMessage(state, t);
+    status.setAttribute("data-state", state.error ? "error" : state.issues.length ? "warning" : "info");
     if (status.textContent !== message) status.textContent = message;
     if (proposal.textContent !== state.proposal) proposal.textContent = state.proposal;
     result.hidden = !state.proposal;
@@ -363,7 +407,9 @@ export function createAiDraft(draft, ctx, state) {
   function clear(message = "") {
     state.original = undefined;
     state.proposal = "";
+    state.issues = [];
     state.message = message;
+    state.error = false;
   }
   function showMessage(message, focusDraft = false) {
     state.message = message;
@@ -381,6 +427,7 @@ export function createAiDraft(draft, ctx, state) {
   }, {signal});
   async function requestEdit() {
     if (state.pending || !isCurrent()) return;
+    clear();
     if (!draft.value.trim()) { showMessage(t.empty, true); return; }
     if (Array.from(draft.value).length > 32_000) { showMessage(t.tooLong, true); return; }
     const options = configuredProviderOptions(aiPreferences);
@@ -390,18 +437,34 @@ export function createAiDraft(draft, ctx, state) {
     state.pending = true;
     showMessage(t.waiting);
     try {
-      const args = {model: null, apiKey: null, ...options, text: source, language: lang};
+      const edit = documentEdit(source, ctx.kind, ctx.sources);
+      const args = {model: null, apiKey: null, ...options, text: edit.text, language: lang};
       if (ctx.kind === "letter") args.kind = "letter";
       const reply = await invoke("ai_rewrite", args);
       if (state.original !== source) return;
       if (!reply?.trim()) throw new Error(t.emptyReply);
-      state.proposal = reply;
-      state.message = "";
+      const review = edit.review(reply);
+      const letter = ctx.kind === "letter" && ctx.job;
+      const revised = letter ? restoreInterest(source, review.text, ctx.job, lang) : review.text;
+      const changed = letter ? revised.trim().replace(/\s+/gu, " ") !== source.trim().replace(/\s+/gu, " ") : review.changed;
+      state.proposal = changed ? revised : "";
+      state.issues = review.issues;
+      state.message = changed || review.issues.length ? "" : t.unchanged;
     } catch (cause) {
-      if (state.original === source) state.message = providerError(cause, lang);
+      if (state.original === source) {
+        state.error = true;
+        state.message = providerError(cause, lang);
+      }
     } finally {
       state.pending = false;
       publish();
+      // The editor can move when the preview opens. Avoid moving the caret
+      // or scrolling away from another control the user has navigated to.
+      const doc = draft.ownerDocument;
+      if (isCurrent() && state.original === source && doc &&
+          [request, status, doc.body].includes(doc.activeElement)) {
+        status.scrollIntoView({block: "nearest"});
+      }
     }
   }
   request.onclick = requestEdit;

@@ -18,6 +18,7 @@ use tokio::{
 pub(crate) static HH: Source = Source::new("hh.ru", Provider::Hh);
 pub(crate) static GEEKJOB: Source = Source::new("GeekJob", Provider::Geekjob);
 pub(crate) static GETMATCH: Source = Source::new("getmatch", Provider::Getmatch);
+pub(crate) static HIMALAYAS: Source = Source::new("Himalayas", Provider::Himalayas);
 pub(crate) static TALANTO: Source = Source::new("Talanto", Provider::Talanto);
 pub(crate) static GREENHOUSE: Source = Source::new("Greenhouse", Provider::Greenhouse);
 pub(crate) static LEVER: Source = Source::new("Lever", Provider::Lever);
@@ -74,6 +75,7 @@ pub(crate) fn restore(conn: &Connection) -> crate::store::Result<()> {
         &HH,
         &GEEKJOB,
         &GETMATCH,
+        &HIMALAYAS,
         &TALANTO,
         &GREENHOUSE,
         &LEVER,

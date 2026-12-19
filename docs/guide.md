@@ -56,7 +56,9 @@ Under **Vacancies**, use **Show** to switch between active, archived and all vac
 
 Open **Vacancies → + → Paste text or a link**. Paste one or more job postings, separated by a line containing `---`. The first line supplies the title, and `Company:`, `Skills:`, and `URL:` fill their corresponding fields. You can also paste or open JobSpy CSV with the columns `title,company,description,job_url,skills`. Paste up to 100 vacancies and 1 MiB at a time.
 
-To load an individual posting, select its source and paste its HTTPS URL. This works for hh.ru, LinkedIn, GeekJob, getmatch, Talanto, Greenhouse, Lever, Ashby, and public Telegram posts.
+To load an individual posting, select its source and paste its HTTPS URL. This works for hh.ru, LinkedIn, GeekJob, getmatch, Talanto, Himalayas, Greenhouse, Lever, Ashby, and public Telegram posts.
+
+To search **Himalayas**, enter keywords or paste a URL such as `https://himalayas.app/jobs?q=rust&country=CA`. Leave the field empty or use the [jobs page](https://himalayas.app/jobs) to see recent posts. Set a limit of 1 to 100, click **Search for jobs** and review the results. Click **Open on Himalayas** to view the original posting in your browser.
 
 For a posting on an employer’s site, select **Company website**, paste the direct HTTPS link and click **Load vacancy**. Check the fields in the preview. If the page requires sign-in or loads its description with JavaScript, open **Paste vacancy text**, paste the title and description, then click **Preview pasted vacancy**. The vacancy keeps its original link.
 
@@ -71,6 +73,8 @@ For a one-time import, open **Scheduled search → Channel directory → Feeds**
 ### Scheduled searches
 
 Open **Scheduled search → Channel directory**. Find a source by name or choose **Sites**. Set your criteria on the right and click **Enable scheduled search**. For hh.ru, GeekJob, getmatch, and Talanto, enter keywords or a public search URL. Leave the Talanto query blank to get recent public jobs. Locked postings are skipped. To add a channel by URL, choose **Telegram → Custom channel** and enter its public URL and an optional text filter. Intervals range from 30 minutes to 7 days for job boards and from 5 minutes to 7 days for Telegram. The local database stores source settings and collected postings.
+
+For recurring searches, choose **Sites → Himalayas** and enter the same query as for a manual search. Individual posting URLs are available for one-time imports only. In line with [Himalayas’ terms](https://himalayas.app/api), CareerAssist excludes these postings from publication on jobAssist.
 
 In **Scheduled search → Channel directory → Telegram**, browse categories or search by channel name or @handle. Select individual channels or all results. You can [review example posts](telegram-directory.md) without joining channels.
 
@@ -97,7 +101,7 @@ In **Settings → Performance**, choose the number of concurrent downloads (1–
 
 When you add ten or more new Telegram channels together, CareerAssist spreads their first checks over the selected interval. For 300 channels on an hourly schedule, due times are 12 seconds apart. The scheduler checks for due work every 30 seconds. Failed Telegram downloads retry after five minutes or later if Telegram has limited requests.
 
-CareerAssist checks active sources while the app is open. Talanto, Greenhouse, Lever, and Ashby postings appear in **Vacancies → Collection** with their descriptions even when AI is disconnected. **Pause** removes waiting checks, lets active work finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
+CareerAssist checks active sources while the app is open. Talanto, Himalayas, Greenhouse, Lever, and Ashby postings appear in **Vacancies → Collection** with their descriptions even when AI is disconnected. **Pause** removes waiting checks, lets active work finish and skips future checks. **Stop** cancels the current check and disables the schedule. **Run now** runs a one-off check even if the source is paused, subject to the source's request limits.
 
 When a Telegram post links directly to a vacancy, CareerAssist tries to read the public listing on Talanto or the employer’s site. During preview and before automatic analysis it appends matching details and the page URL to the post. The site receives a request from your device. If the page is private, redirects elsewhere, or the post links to several jobs, CareerAssist keeps the post text. Scheduled Talanto searches recognize the same job by its ID. For an older card with a job link, choose **Run analysis again** and optionally select **Append job details** before saving.
 
@@ -158,7 +162,9 @@ Partial checks continue on subsequent runs. Successful reconnection replaces the
 
 ### Prepare your documents
 
-Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Choose one or more cases for a résumé. For a short application message, choose one example with a concrete outcome and select **Compose text**. The app drafts up to 600 characters locally using your own facts. You can edit the message before sending it. After you send an application, mark the version you sent.
+Open **Documents** on the vacancy and select **Tailor résumé** or **Write application message**. Choose one or more cases for a résumé. For an application message, CareerAssist checks up to three cases from **Experience**, prioritizing examples that address different job requirements. Matching skills appear next to each case. You can keep a single example or change the selection manually. Review the cases and select **Compose text**. The app drafts up to 600 characters locally using your own facts. Before the examples it suggests a sentence about the work that interests you. If it cannot identify specific tasks, it refers to the advertised technologies or role. Check that the wording reflects your interests. You can edit the message before sending it. After you send an application, mark the version you sent.
+
+- **What the résumé includes.** The header lists the role and your profile contacts, primary first. If you linked a project to a case in Experience, its name appears below the case title unless the title already matches the project name. The target employer appears in the application message. For each selected case, CareerAssist uses the problem, implementation steps and outcome from Experience. When a case lists monitoring tools and a performance gain without explaining the change, the app may omit the figures and show a hint beside the case. Add the specific change that explains the gain. You can select brief cases with missing details manually. CareerAssist skips recognizable work logs and pending tasks. Check the wording and contacts before sending. Compose a new draft to update an older document. Saved versions stay unchanged.
 
 - **Save a PDF.** Open a draft or saved version of your general or tailored résumé. Check that the text includes your preferred contact details, then select **Save as PDF** and choose a file. The PDF contains only the selected résumé. You can search and copy its text.
 
@@ -177,7 +183,7 @@ After you enable submissions, CareerAssist can send your résumé without asking
 
 In the first step, choose a minimum skill match, required skills and exclusions. Start typing a skill and use the arrow keys to choose a suggestion. Press Enter to add a tag and keep typing. To add your own text, press Escape to dismiss suggestions, then Enter. All required skills must match. A single excluded phrase skips the job. When a posting has no skills list, the percentage covers only skills from your collection and required skills recognized in the text. A minimum above 0% skips postings with no recognized skills.
 
-In the second step, check your AI provider. It will write a separate letter for each matching job using your profile headline, About me text, desired roles and skills, along with the job requirements. Requests may incur charges. The app sends the letter automatically. If generation fails, the app skips the application and logs the reason.
+In the second step, check your AI provider. It will write a separate letter for each matching job using your profile headline, About me text, desired roles and skills, along with the job requirements. The **Match cases from Experience** checkbox lets the provider receive up to three relevant cases, including their titles, actions, results and matching skills. For previously configured automatic applications, select it and save the changes separately for each channel. If no cases match, AI uses the profile and job posting alone. Requests may incur charges. The app sends the letter automatically. If generation fails, the app skips the application and logs the reason.
 
 If the form accepts a résumé but has no cover letter field, CareerAssist sends only your résumé and contact details. It skips forms that cannot accept a résumé and Telegram posts explicitly asking for no résumé without calling AI.
 
@@ -215,7 +221,7 @@ In **AI chat**, select **General chat** and choose a model above the message box
 
 Select **Profile and experience** to ask for a LinkedIn post or interview examples based on your work. Each message then includes your current profile, contacts, salary preferences, workplaces, projects, achievements and cases. Starting or reopening a chat clears the checkbox. Earlier replies can still contain personal details. Start a new chat to exclude them.
 
-Open a general résumé draft or a draft for a vacancy. Choose **Improve with AI** in reading mode or **Suggest an edit with AI** in the editor. Both buttons send the current draft and a short editing instruction to your configured provider. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. Collection backups omit provider credentials.
+Open a general résumé draft or a draft for a vacancy. Choose **Improve with AI** in reading mode or **Suggest an edit with AI** in the editor. Both buttons send the editable text and a short instruction to your configured provider. For résumés with the standard Selected experience section, the model receives case descriptions. The header, Contact block, case titles and project captions stay local. Contact details typed into a case description or letter may appear in the request. If the AI changes a figure or drops important details from a case, the editor can keep the original case and show other edits. The message below the button identifies skipped cases and explains why. If there are no changes, the editor says so. Review the suggestion, select **Apply to draft** if you want to use it, and save a version. Collection backups omit provider credentials.
 
 To ask about a role, open the **Chat** tab on the vacancy and choose a provider. You can preview the description before sending. Each request includes the title, company, skills, up to 12,000 characters of the job description, your question, and up to 32 recent messages within a 48,000-character history limit. The chat is stored locally per vacancy. **Clear history** removes it from the current database after confirmation.
 

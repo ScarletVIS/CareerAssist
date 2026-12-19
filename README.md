@@ -52,7 +52,7 @@ Choose **Getting started → Open a sample report**. In this example, a data ana
 | [![Vacancy cards with salary ranges, matching skills, application status and profile fit scores](docs/screenshots/jobs-en.png)](docs/screenshots/jobs-en.png) | [![Application tracker with tasks grouped by due date and the next action for a selected job](docs/screenshots/tracker-en.png)](docs/screenshots/tracker-en.png) |
 | Filter by company, skill, work arrangement or fit. Open a job to see its publication history. | Pick an application to revisit your documents, record a reply or prepare for an interview. |
 
-- **[Scheduled searches](docs/guide.md#scheduled-searches)** collect jobs while the app is running. Sources include LinkedIn, hh.ru, GeekJob, getmatch, Talanto, Greenhouse, Lever, Ashby and public Telegram channels.
+- **[Scheduled searches](docs/guide.md#scheduled-searches)** collect jobs while the app is running. Sources include LinkedIn, hh.ru, GeekJob, getmatch, Talanto, Himalayas, Greenhouse, Lever, Ashby and public Telegram channels.
 - **[Interview notes](docs/guide.md#interviews)** stay with the job. On Linux you can record a call with the participants’ consent and transcribe it locally with Whisper.
 - **[Gmail](docs/guide.md#track-replies-and-deadlines)** can match incoming email headers to applications. **[Automatic applications](docs/guide.md#automatic-applications)** can send a résumé through supported employer forms or Telegram once you enable them and set a daily limit.
 

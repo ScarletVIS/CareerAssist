@@ -282,7 +282,7 @@ fn telegram_ai_preparation_checks_filters_and_rechecks_before_sending() {
     receive(&mut db, 701, "Rust developer");
     let work = next(&mut db).unwrap().unwrap();
     assert_eq!(
-        prepare_letter(&mut db, &work, TARGET).unwrap().role,
+        prepare_letter(&mut db, &work, TARGET).unwrap().profile.role,
         "Engineer"
     );
     assert!(next(&mut db).unwrap().is_some());
@@ -377,4 +377,35 @@ fn invalid_sets_roll_back_and_removing_a_channel_only_discards_its_queue() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn telegram_case_consent_uses_only_visible_requirements_and_detects_edits() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = settings(&db);
+    rule.filters.include_cases = true;
+    save(&mut db, &rule, ACCOUNT).unwrap();
+    for skill in ["Rust", "Kafka"] {
+        store::save_story(
+            &mut db,
+            store::Story {
+                id: None,
+                title: skill.into(),
+                action: format!("Used {skill}"),
+                result: "OK".into(),
+                skills: vec![skill.into()],
+            },
+        )
+        .unwrap();
+    }
+    receive(&mut db, 900, "Rust role ⟨https://example.org/Kafka⟩ @Kafka");
+    let work = next(&mut db).unwrap().unwrap();
+    let candidate = prepare_letter(&mut db, &work, TARGET).unwrap();
+    db.execute("UPDATE story SET result='Updated' WHERE title='Kafka'", [])
+        .unwrap();
+    assert!(candidate.is_current(&mut db, &work.draft()).unwrap());
+    db.execute("UPDATE story SET result='Updated' WHERE title='Rust'", [])
+        .unwrap();
+    assert!(!candidate.is_current(&mut db, &work.draft()).unwrap());
+    assert_eq!(next(&mut db).unwrap().unwrap().post_url, work.post_url);
 }

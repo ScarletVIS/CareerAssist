@@ -116,7 +116,6 @@
   font: 800 calc(var(--size) * .65)/1 Arial, sans-serif;
 }
 .directory-logo-wwr { background: #58323a; color: #ffbdc2; }
-.directory-logo-himalayas { background: #3f3d66; color: #d0c4ff; }
 .directory-logo-custom { background: #533a26; color: #ffb97e; }
 .directory-logo-own { background: var(--vacancy-telegram-fill); color: var(--vacancy-telegram-ink); }
 .directory-logo-greenhouse, .directory-logo .vacancy-source-mark[data-source-icon=talanto] { background: #1a4736; color: #83e5a6; }

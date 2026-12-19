@@ -16,6 +16,7 @@ pub(crate) enum Provider {
     Geekjob,
     Getmatch,
     Talanto,
+    Himalayas,
     Greenhouse,
     Lever,
     Ashby,
@@ -28,6 +29,7 @@ impl Provider {
             Self::Geekjob => "geekjob",
             Self::Getmatch => "getmatch",
             Self::Talanto => "talanto",
+            Self::Himalayas => "himalayas",
             Self::Greenhouse => "greenhouse",
             Self::Lever => "lever",
             Self::Ashby => "ashby",
@@ -45,6 +47,7 @@ impl Provider {
             Self::Geekjob => matches!(host, Some("geekjob.ru" | "www.geekjob.ru")),
             Self::Getmatch => matches!(host, Some("getmatch.ru" | "www.getmatch.ru")),
             Self::Talanto => host == Some("talanto.work"),
+            Self::Himalayas => crate::job_boards::is_himalayas_card(url),
         };
         expected_host
             && url.scheme() == "https"
@@ -61,6 +64,7 @@ impl rusqlite::types::FromSql for Provider {
             "geekjob" => Ok(Self::Geekjob),
             "getmatch" => Ok(Self::Getmatch),
             "talanto" => Ok(Self::Talanto),
+            "himalayas" => Ok(Self::Himalayas),
             "greenhouse" => Ok(Self::Greenhouse),
             "lever" => Ok(Self::Lever),
             "ashby" => Ok(Self::Ashby),
@@ -286,7 +290,7 @@ pub(crate) fn claim(conn: &Connection, id: i64, now: i64, manual: bool) -> Resul
         .optional()?;
     if let Some(claim) = &mut saved {
         let history_limit = match claim.provider {
-            Provider::Geekjob | Provider::Talanto => Some(KNOWN_LIMIT as i64),
+            Provider::Geekjob | Provider::Talanto | Provider::Himalayas => Some(KNOWN_LIMIT as i64),
             Provider::Greenhouse | Provider::Lever | Provider::Ashby => Some(-1),
             _ => None,
         };

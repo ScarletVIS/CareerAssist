@@ -12,7 +12,7 @@ function providerLabel(key) {
   return providerNames[key];
 }
 
-export function applicationLetter(ctx, details, telegram) {
+export function applicationLetter(ctx, details, telegram, includeCases) {
   const {tr, profile, aiPreferences} = ctx;
   const provider = configuredProviderOptions(aiPreferences)?.provider;
   const ready = hasProfessionalDetails(profile);
@@ -41,6 +41,14 @@ export function applicationLetter(ctx, details, telegram) {
   const disclosure = tr(
     `${name} получит заголовок профиля, текст «Коротко о себе», желаемые должности и навыки, а также название вакансии, компанию, описание и требования.`,
     `${name} will receive your headline, About me text, desired roles and skills, plus the job title, company, description and requirements.`);
+  const cases = element("input");
+  cases.type = "checkbox";
+  cases.checked = includeCases;
+  const choice = element("label", null, "intake-choice");
+  choice.append(cases, element("span", tr("Подбирать кейсы из опыта", "Match cases from Experience")));
+  const shared = tr(
+    `${name} получит до трёх подходящих кейсов. В каждый входят название, действие, результат и совпавшие навыки. Если совпадений нет, ИИ использует только профиль и вакансию.`,
+    `${name} will receive up to three matching cases with their titles, actions, results and matching skills. If none match, AI will use only the profile and job posting.`);
   const usage = provider === "ollama"
     ? tr("Запросы выполняются локально на вашем компьютере.", "Requests run locally on your computer.")
     : tr("Каждый запрос расходует лимит провайдера и может быть платным.", "Each request counts toward your provider’s usage limit and may incur charges.");
@@ -48,9 +56,14 @@ export function applicationLetter(ctx, details, telegram) {
   const notice = element("p", null, "workspace-error");
   notice.setAttribute("role", "status");
   const terms = [disclosure, usage, failure].join(" ");
-  section.append(element("p", terms, "application-summary-note"), notice);
+  const explanation = element("p", shared, "application-summary-note");
+  cases.onchange = () => { explanation.hidden = !cases.checked; };
+  cases.onchange();
+  section.append(choice, explanation,
+    element("p", terms, "application-summary-note"), notice);
   return {
     provider, ready,
+    get includeCases() { return cases.checked; },
     update(previous) {
       notice.textContent = previous && previous !== provider
         ? tr(`Провайдер изменился с ${providerLabel(previous)} на ${name}. Подтвердите новый выбор на следующем шаге.`,
@@ -59,6 +72,8 @@ export function applicationLetter(ctx, details, telegram) {
     review(add) {
       add(title, description);
       add(tr("Данные для ИИ", "Data shared with AI"), terms);
+      add(tr("Кейсы из опыта", "Experience cases"), cases.checked ? shared
+        : tr("Кейсы не передаются.", "No cases will be shared."));
     },
   };
 }

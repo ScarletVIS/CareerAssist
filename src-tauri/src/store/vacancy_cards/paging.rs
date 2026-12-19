@@ -263,6 +263,7 @@ fn source_key(domain: &str, kind: &str) -> String {
         ("geekjob.ru", "geekjob"),
         ("getmatch.ru", "getmatch"),
         ("talanto.work", "talanto"),
+        ("himalayas.app", "himalayas"),
         ("boards.greenhouse.io", "greenhouse"),
         ("job-boards.greenhouse.io", "greenhouse"),
         ("jobs.lever.co", "lever"),

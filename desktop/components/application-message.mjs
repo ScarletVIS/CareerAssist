@@ -1,3 +1,6 @@
+import {vacancyInterest} from "./application-interest.mjs";
+import {fact} from "./document-facts.mjs";
+
 const limit = 600;
 
 export function mentionsSkill(text, skill) {
@@ -10,47 +13,76 @@ function shortField(value, maximum) {
   return text.length <= maximum ? text : "";
 }
 
-// Take a whole sentence or list item. An overlong fact is safer to omit
-// than to cut off a qualification, unit or part of a number.
-function firstFact(value, lang) {
-  const line = (value ?? "").trim().split(/[\r\n]/, 1)[0].replace(/^(?:[-•*]|\d+[.)])\s+/, "");
-  if (!line) return "";
-  const sentences = new Intl.Segmenter(lang, {granularity: "sentence"}).segment(line);
-  let text = "";
-  for (const {segment} of sentences) {
-    text += segment;
-    // ICU can split just before the N in .NET. Require a word boundary.
-    if (/\s$/u.test(segment)) break;
-  }
-  text = text.trim();
-  if (!text || /[:,;]$/.test(text)) return "";
-  return /[.!?…]$/.test(text) ? text : text + ".";
+function sentence(value, lang) {
+  const text = fact(value, lang);
+  return text && !/[.!?…]$/.test(text) ? text + "." : text;
 }
 
-export function applicationMessage(job, name, story, skills, lang) {
+function examples(story, lang, single) {
+  const action = sentence(story.action, lang);
+  const result = sentence(story.result, lang);
+  const title = shortField(story.title, 100);
+  const options = [];
+  if (action && result && action !== result) options.push({text: action + " " + result, outcome: true, pair: true});
+  if (result) options.push({text: result, outcome: true});
+  if (action && action !== result) options.push({text: action});
+  if (title) {
+    const text = lang === "en" ? `One example of my work is “${title}”.` : `Один из примеров моей работы — «${title}».`;
+    options.push({text: single ? text : title, titleOnly: true});
+  }
+  return options.filter(option => option.text.length <= limit);
+}
+
+// At most four alternatives per case and three cases. Reserve a complete
+// example for every source before spending space on additional detail.
+function evidence(stories, lang, fits) {
+  const single = stories.length === 1;
+  let drafts = [{lines: [], titles: 0, outcomes: 0, pairs: 0}];
+  for (const story of stories) {
+    const options = examples(story, lang, single);
+    drafts = drafts.flatMap(draft => options.map(option => ({
+      lines: [...draft.lines, option.text],
+      titles: draft.titles + Number(!!option.titleOnly),
+      outcomes: draft.outcomes + Number(!!option.outcome),
+      pairs: draft.pairs + Number(!!option.pair),
+    })));
+  }
+  drafts.sort((a, b) => a.titles - b.titles || b.outcomes - a.outcomes || b.pairs - a.pairs);
+  return drafts.find(fits);
+}
+
+export function applicationMessage(job, name, stories, skills, lang) {
+  if (!stories.length || stories.length > 3) return "";
   const en = lang === "en";
   const title = shortField(job.title, 100);
   const company = shortField(job.company, 55);
   const greeting = en ? "Hello," : "Здравствуйте!";
-  const opening = en
-    ? `I'm applying for ${title ? `the ${title} position` : "the open position"}${company ? ` at ${company}` : ""}.`
-    : `Откликаюсь на ${title ? `вакансию «${title}»` : "вашу вакансию"}${company ? ` в компании «${company}»` : ""}.`;
+  const interest = vacancyInterest(job, lang, skills);
+  let opening;
+  if (en) {
+    const role = title ? `the ${title} position` : "the open position";
+    opening = `${interest ? "I'm applying for" : "I'm interested in"} ${role}${company ? ` at ${company}` : ""}.`;
+  } else {
+    const role = interest ? "Откликаюсь на вакансию" : "Меня заинтересовала вакансия";
+    opening = `${role}${title ? ` ${title}` : ""}${company ? ` в ${company}` : ""}.`;
+  }
   const closing = en ? "I'd be happy to discuss how I could contribute to your team."
     : "С удовольствием обсужу задачи вашей команды.";
   const signature = shortField(name, 60);
-  const message = proof => [greeting, opening, proof, closing, signature].filter(Boolean).join("\n\n");
+  const message = proof => [greeting, opening, interest, proof, closing, signature].filter(Boolean).join("\n\n");
 
-  const result = firstFact(story?.result, lang);
-  const action = firstFact(story?.action, lang);
-  let proof = result.length <= 240 ? result : "";
-  if (action !== proof && action.length <= 200) {
-    const both = [action, proof].filter(Boolean).join(" ");
-    if (message(both).length <= limit) proof = both;
-  }
-  const project = shortField(story?.title, 100);
-  if (!proof && project) proof = en ? `One example of my work is “${project}”.`
-    : `Один из примеров моей работы — «${project}».`;
+  const render = ({lines, outcomes}) => {
+    if (lines.length === 1) return message(lines[0]);
+    const heading = outcomes === lines.length
+      ? (en ? "Selected achievements" : "Мои достижения")
+      : (en ? "Examples of my work" : "Из моего опыта");
+    return message(heading + "\n• " + lines.join("\n• "));
+  };
+  const draft = evidence(stories, lang, option => render(option).length <= limit);
+  if (!draft) return "";
+  if (stories.length > 1) return render(draft);
 
+  let [proof] = draft.lines;
   const matches = skills.map(skill => shortField(skill, 35)).filter(Boolean).slice(0, 2);
   if (matches.length && !matches.some(skill => mentionsSkill(proof, skill))) {
     const experience = en ? `I have experience with ${matches.join(" and ")}.`

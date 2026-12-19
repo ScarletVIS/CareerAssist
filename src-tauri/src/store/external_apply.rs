@@ -346,11 +346,12 @@ pub(crate) fn prepare_letter(
     conn: &mut Connection,
     work: &Work,
     destination: &str,
-) -> Result<super::workspace::Profile> {
+    vacancy: &intake::Draft,
+) -> Result<crate::apply_letter::Candidate> {
     if !check(conn, work, destination, false)? {
         return Err("Application no longer eligible".into());
     }
-    super::workspace::get_profile(conn)
+    crate::apply_letter::Candidate::read(conn, vacancy, work.rule.filters.include_cases)
 }
 
 fn check(conn: &mut Connection, work: &Work, destination: &str, reserve: bool) -> Result<bool> {

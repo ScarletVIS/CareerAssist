@@ -1,4 +1,6 @@
 import {linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
+import {appendHimalayasLink} from "./himalayas-view.mjs";
+import {directoryIcon} from "./directory-icon.mjs";
 import {publicationHistory} from "./publication-history.mjs";
 import {readingButton} from "./document-reading.mjs";
 import {text} from "../i18n.mjs";
@@ -13,6 +15,7 @@ const sources = [
   {key:"geekjob", label:"GeekJob", icon:"geekjob", domains:["geekjob.ru"]},
   {key:"getmatch", label:"getmatch", icon:"getmatch", domains:["getmatch.ru"]},
   {key:"talanto", label:"Talanto", icon:"talanto", domains:["talanto.work"]},
+  {key:"himalayas", label:"Himalayas", icon:"himalayas", domains:["himalayas.app"]},
   {key:"greenhouse", label:"Greenhouse", icon:"web", domains:["boards.greenhouse.io", "job-boards.greenhouse.io"]},
   {key:"lever", label:"Lever", icon:"web", domains:["jobs.lever.co", "jobs.eu.lever.co"]},
   {key:"ashby", label:"Ashby", icon:"web", domains:["jobs.ashbyhq.com"]},
@@ -110,6 +113,7 @@ export function providerIcon(provider) {
 function badgeFor({label, icon}, iconOnly) {
   const badge = node("span", null, "vacancy-source-badge");
   const mark = node("span", sourceMarks[icon], "vacancy-source-mark");
+  if (icon === "himalayas") mark.append(directoryIcon(icon));
   mark.setAttribute("aria-hidden", "true");
   mark.setAttribute("data-source-icon", icon);
   badge.title = label;
@@ -402,6 +406,7 @@ export function vacancyDetail(item, sources, lang, analysisPanel, invoke) {
       if (source.url || source.site) original.append(node("small", source.url || source.site));
       const posting = linkedInPostingUrl(source.url);
       if (posting && invoke) original.append(linkedInViewer({invoke, lang, input: posting}));
+      appendHimalayasLink(original, {url: source.url, lang, invoke});
       narrative.append(original);
     }
   }

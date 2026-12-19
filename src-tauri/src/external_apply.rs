@@ -124,7 +124,7 @@ pub(crate) async fn external_apply_tick(
         resume: work.resume.clone(),
         letter: String::new(),
     };
-    let mut used_profile = None;
+    let mut generated = None;
     match form.letter_target(&applicant) {
         Err(reason) => {
             with_db(app.state(), |conn| store::skip(conn, &work, &reason))?;
@@ -145,15 +145,15 @@ pub(crate) async fn external_apply_tick(
                 target,
                 || {
                     with_db(app.state(), |conn| {
-                        store::prepare_letter(conn, &work, form.posting_url())
+                        store::prepare_letter(conn, &work, form.posting_url(), &vacancy)
                     })
                 },
             )
             .await;
             match result {
-                Ok((letter, profile)) => {
+                Ok((letter, candidate)) => {
                     applicant.letter = letter;
-                    used_profile = Some(profile);
+                    generated = Some((candidate, vacancy));
                 }
                 Err(apply_letter::Failure::WaitForSettings) => {
                     with_db(app.state(), |conn| store::wait_for_settings(conn, &work))?;
@@ -168,14 +168,10 @@ pub(crate) async fn external_apply_tick(
         }
     }
     if !with_db(app.state(), |conn| {
-        if let Some(profile) = used_profile
-            && profile != crate::store::workspace::get_profile(conn)?
+        if let Some((candidate, vacancy)) = generated
+            && !candidate.is_current(conn, &vacancy)?
         {
-            store::skip(
-                conn,
-                &work,
-                "Профиль изменился во время генерации. / Profile changed during generation.",
-            )?;
+            store::skip(conn, &work, apply_letter::CHANGED)?;
             return Ok(false);
         }
         store::reserve(conn, &work, form.posting_url())

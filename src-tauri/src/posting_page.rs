@@ -19,6 +19,7 @@ fn source(host: &str) -> Option<&'static source_requests::Source> {
     use source_requests::*;
     Some(match host {
         "talanto.work" => &TALANTO,
+        "himalayas.app" => &HIMALAYAS,
         "hh.ru" | "hh.kz" | "rabota.by" => &HH,
         "geekjob.ru" | "www.geekjob.ru" => &GEEKJOB,
         "getmatch.ru" | "www.getmatch.ru" => &GETMATCH,

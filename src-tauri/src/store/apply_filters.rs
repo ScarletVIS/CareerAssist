@@ -11,9 +11,12 @@ pub(crate) struct Filters {
     pub min_match: i64,
     pub key_skills: Vec<String>,
     pub exclude: Vec<String>,
+    // Existing rules approved only profile fields and the vacancy.
+    #[serde(default)]
+    pub include_cases: bool,
 }
 
-fn normalize(value: &str) -> String {
+pub(super) fn normalize(value: &str) -> String {
     value
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -163,6 +166,7 @@ mod tests {
     fn old_rules_do_not_require_skills_and_invalid_filters_are_rejected() {
         let conn = Connection::open_in_memory().unwrap();
         let filters = serde_json::from_str::<Filters>("{}").unwrap();
+        assert!(!filters.include_cases);
         assert!(filters.rejection(&conn, &draft("")).unwrap().is_none());
         for data in [
             json!({"minMatch": -1}),

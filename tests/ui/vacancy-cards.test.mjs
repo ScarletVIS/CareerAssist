@@ -536,6 +536,8 @@ test("source badges group corresponding domains and keep unrelated hosts distinc
   assert.equal(vacancySource({source:"spb.hh.ru"}, "en").key, "hh");
   assert.equal(vacancySource({source:"www.t.me"}, "en").icon, "telegram");
   assert.deepEqual(vacancySource({source:"talanto.work"}, "en"), {key:"talanto", label:"Talanto", icon:"talanto"});
+  assert.deepEqual(vacancySource({source:"himalayas.app"}, "ru"), {key:"himalayas", label:"Himalayas", icon:"himalayas"});
+  assert.equal(vacancySource({source:"himalayas.app.example"}, "en").key, "web:himalayas.app.example");
   assert.equal(vacancySource({source:"not-t.me"}, "en").key, "web:not-t.me");
   assert.equal(vacancySource({sourceKind:"manual"}, "en").key, "manual");
 });
@@ -668,6 +670,33 @@ test("posting history separates known dates from first sightings and pages recen
   assert.equal(list.children[8].children[1].textContent, "First seen · hh.ru");
   assert.ok(more.hidden);
   assert.ok(publicationHistory([], "ru").descendants().some(n => n.textContent === "Пока нет данных о публикациях."));
+});
+
+test("a saved Himalayas vacancy opens only the original job on click and allows retry", async t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  const url = "https://himalayas.app/companies/example/jobs/engineer-123";
+  const card = vacancyDetail({id: 9, title: "Engineer", skills: []}, [
+    {url: "https://himalayas.app.example/companies/example/jobs/engineer"},
+    {url: "https://himalayas.app/jobs"},
+    {url: url + "/apply"},
+    {url: url + "?utm_source=feed"},
+  ], "ru", null, async (...args) => {
+    calls.push(args);
+    if (calls.length === 1) throw new Error("Нет браузера / Browser unavailable");
+  });
+  const buttons = card.descendants().filter(node => node.textContent === "Открыть на Himalayas");
+  assert.equal(buttons.length, 1);
+  assert.deepEqual(calls, []);
+  const [open] = buttons;
+  await Promise.all([open.onclick(), open.onclick()]);
+  assert.deepEqual(calls, [["open_himalayas_job", {url}]]);
+  const error = open.parentElement.children.find(node => node.attributes.role === "alert");
+  assert.equal(error.textContent, "Нет браузера");
+  await open.onclick();
+  assert.equal(calls.length, 2);
+  assert.equal(error.textContent, "");
 });
 
 test("a saved vacancy opens only its LinkedIn source in the connected browser", async t => {

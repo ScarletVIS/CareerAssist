@@ -10,7 +10,10 @@ function restoreEditor(data) {
   if (data.step !== "text" || typeof data.body !== "string" || !Array.isArray(data.sources)) return null;
   const sources = data.sources.filter(source => Number.isSafeInteger(source?.id) && typeof source.title === "string");
   const suggestion = typeof data.suggestion === "string" ? data.suggestion : "";
-  return {step: "text", kind: data.kind, body: data.body, sources, rewrite: createRewriteState(data.body, suggestion)};
+  const issues = suggestion && Array.isArray(data.skipped) ? data.skipped
+    .filter(item => typeof item?.reason === "string" && Number.isInteger(item.source))
+    .map(({source, reason}) => ({title: sources[source]?.title ?? "", reason})) : [];
+  return {step: "text", kind: data.kind, body: data.body, sources, rewrite: createRewriteState(data.body, suggestion, issues)};
 }
 
 export function createDocumentWorkspace(storage) {
@@ -32,7 +35,12 @@ export function createDocumentWorkspace(storage) {
         if (entries.get(key) !== state) return true;
         const {editor, versionId} = state;
         const record = editor?.step === "text"
-          ? {step: editor.step, kind: editor.kind, body: editor.body, sources: editor.sources, suggestion: editor.rewrite.proposal}
+          ? {step: editor.step, kind: editor.kind, body: editor.body, sources: editor.sources, suggestion: editor.rewrite.proposal,
+            // Persist only local source references and reason codes alongside
+            // a usable proposal. Never store provider errors or rejected text.
+            skipped: editor.rewrite.proposal ? editor.rewrite.issues.map(({title, reason}) => ({
+              source: editor.sources.findIndex(item => item.title === title), reason,
+            })) : []}
           : editor;
         try {
           if (record || versionId != null) storage.setItem(key, JSON.stringify({editor: record, versionId, showDraft: state.showDraft}));

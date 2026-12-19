@@ -43,8 +43,8 @@ export async function setupAutoApply(t, {
   t.after(() => { globalThis.document = previous; });
   const content = new Element("main");
   const rules = {
-    external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
-    telegram: {enabled: false, channelIds: [17], resumeId: 3, dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: []}, letterProvider},
+    external: {enabled, searchId: 4, resumeId: 3, origins: [], dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: [], includeCases: false}, letterProvider},
+    telegram: {enabled: false, channelIds: [17], resumeId: 3, dailyLimit: 5, filters: {minMatch: 0, keySkills: [], exclude: [], includeCases: false}, letterProvider},
   };
   const actions = [];
   const refresh = await renderAutoApply({

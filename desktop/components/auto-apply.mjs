@@ -146,7 +146,7 @@ export async function renderAutoApply(ctx) {
       const review = element("button", tr("Проверить настройки", "Review settings"), "primary");
       review.type = "submit";
       const extra = telegram ? telegramFields(context, sourceForm) : externalFields(context, details, rule);
-      const letter = applicationLetter(context, details, telegram);
+      const letter = applicationLetter(context, details, telegram, !rule.letterProvider || !!rule.filters?.includeCases);
       review.disabled = !resume.available || !letter.ready || (!telegram && !contacts);
       sourceForm.append(sourceActions);
       const back = tr("Назад", "Back");
@@ -183,7 +183,8 @@ export async function renderAutoApply(ctx) {
         if (selected !== view || step !== 1 || !resume.select.value || review.disabled || writing) return;
         const target = telegram ? {channelIds: source.channelIds} : {searchId: Number(source.value)};
         pendingRule = {enabled: true, ...target, resumeId: Number(resume.select.value),
-          dailyLimit: Number(limit.value), filters: criteria.values(), letterProvider: letter.provider, ...extra.values()};
+          dailyLimit: Number(limit.value), filters: {...criteria.values(), includeCases: letter.includeCases},
+          letterProvider: letter.provider, ...extra.values()};
         summary.replaceChildren();
         const add = (label, value) => summary.append(element("dt", label), element("dd", value));
         add(titles[0], title);

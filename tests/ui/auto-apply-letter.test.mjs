@@ -3,6 +3,24 @@ import test from "node:test";
 import {setupAutoApply} from "./auto-apply-view.mjs";
 
 for (const channel of ["external", "telegram"]) {
+  test(`${channel} shares cases only after reviewing and saving the choice`, async t => {
+    const {open, actions} = await setupAutoApply(t);
+    const flow = open(channel);
+    await flow.next();
+    const checkbox = flow.find(n => n.type === "checkbox");
+    assert.equal(checkbox.checked, false);
+    const disclosure = n => n.textContent?.includes("up to three matching cases");
+    assert.equal(flow.find(disclosure), undefined);
+    checkbox.checked = true;
+    checkbox.onchange();
+    assert.ok(flow.find(disclosure));
+    await flow.next();
+    assert.ok(flow.find(disclosure));
+    assert.deepEqual(actions, []);
+    await flow.button("Enable automatic submissions").onclick();
+    assert.equal(actions[0][1].rule.filters.includeCases, true);
+  });
+
   test(`${channel} requires a configured provider even when a résumé and profile are available`, async t => {
     const {open, actions} = await setupAutoApply(t, {aiPreferences: {provider: "claude", models: {claude: "model"}}});
     const flow = open(channel);

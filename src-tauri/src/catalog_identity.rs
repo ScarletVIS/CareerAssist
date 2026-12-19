@@ -145,6 +145,9 @@ fn identifies_posting(url: &Url) -> bool {
         && url.port().is_none()
     {
         match (url.host_str(), team) {
+            (Some("himalayas.app"), "companies") => {
+                return crate::job_boards::is_himalayas_card(url);
+            }
             (Some("jobs.lever.co" | "jobs.eu.lever.co" | "jobs.ashbyhq.com"), _)
             | (Some("talanto.work"), "jobs") => {
                 return uuid(id);

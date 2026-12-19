@@ -133,7 +133,7 @@ test("filters and provider reach confirmation without sending a prompt or copyin
   assert.deepEqual(actions, []);
   await flow.button("Enable automatic submissions").onclick();
   const {rule} = actions[0][1];
-  assert.deepEqual(rule.filters, {minMatch: 70, keySkills: ["Rust", "SQL"], exclude: ["Internship", "junior"]});
+  assert.deepEqual(rule.filters, {minMatch: 70, keySkills: ["Rust", "SQL"], exclude: ["Internship", "junior"], includeCases: true});
   assert.equal(rule.letterProvider, "ollama");
   for (const key of ["email", "name", "letter", "model", "apiKey"]) assert.ok(!(key in rule));
 });

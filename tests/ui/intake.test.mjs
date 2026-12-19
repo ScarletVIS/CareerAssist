@@ -307,6 +307,32 @@ test("manual Talanto import accepts a job UUID and keeps the canonical link afte
   assert.deepEqual(ui.calls.at(-1), ["save_intake", {item: job}]);
 });
 
+test("manual Himalayas searches and direct imports preview the canonical source before saving", async t => {
+  installDom(t);
+  const url = "https://himalayas.app/companies/example/jobs/rust-engineer";
+  const job = {title: "Rust engineer", company: "Example", description: "Build tools.", skills: ["Rust"], url};
+  const ui = setup(command => command === "job_board_vacancies" ? {rows: [job]} : {id: 11, existing: false},
+    undefined, "manual");
+  assert.ok(ui.field("Source").children.some(option => option.value === "himalayas" && option.textContent === "Himalayas"));
+  ui.provider("himalayas");
+  const query = ui.field("Keywords or Himalayas URL");
+  assert.equal(query.placeholder, "https://himalayas.app/jobs");
+  assert.equal(query.required, false);
+  assert.deepEqual(ui.calls, []);
+  ui.field("Maximum results").value = "5";
+  for (const input of ["", "Rust", query.placeholder, url + "?utm_source=api"]) {
+    query.value = input;
+    await ui.submit();
+    assert.deepEqual(ui.calls.at(-1), ["job_board_vacancies", {provider: "himalayas", input, limit: 5}]);
+    assert.equal(ui.field("Source link").value, url);
+  }
+  assert.equal(ui.calls.length, 4);
+  await ui.click("Open on Himalayas");
+  assert.deepEqual(ui.calls.at(-1), ["open_himalayas_job", {url}]);
+  await ui.click("Save selected");
+  assert.deepEqual(ui.calls.at(-1), ["save_intake", {item: job}]);
+});
+
 test("source preview keeps structured fields and can retry a failed AI analysis", async t => {
   installDom(t);
   const metadata = {location: "Krasnoyarsk", workFormat: "hybrid", salary: 5000, currency: "USD", period: "month", salaryNet: true};
@@ -1508,7 +1534,7 @@ test("preset feeds show a real editable preview and only analyze and save the se
   installDom(t);
   const jobs = ["Rust developer", "Rust lead"].map((title, id) =>
     ({title, company: "Example", description: "Build Rust tools.", skills: [], url: "https://jobs.example/" + id}));
-  for (const [provider, input] of [["wwr", "https://weworkremotely.com/remote-jobs.rss"], ["himalayas", "https://himalayas.app/jobs/rss"]]) {
+  for (const [provider, input] of [["wwr", "https://weworkremotely.com/remote-jobs.rss"], ["himalayas-rss", "https://himalayas.app/jobs/rss"]]) {
     const ui = setupFeed(provider, command => {
       if (command === "board_vacancies") return jobs;
       if (command === "ai_analyze_vacancy") return {analysis: "Build tools.", skills: ["Rust"]};

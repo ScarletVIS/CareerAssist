@@ -7,7 +7,7 @@ import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 import {catalogExamples, companyBoardExamples, scheduledProviderNames} from "./vacancy-providers.mjs";
 import {appendLinkedInMode, linkedInScheduleLabel} from "./linkedin-schedule.mjs";
 
-const importsWithoutAI = provider => provider === "talanto" || Boolean(companyBoardExamples[provider]);
+const importsWithoutAI = provider => ["talanto", "himalayas"].includes(provider) || Boolean(companyBoardExamples[provider]);
 const keyOf = ({provider, id}) => `${provider}-${id}`;
 const directoryQuery = "catalog:ats-directory";
 const usesDirectory = source => Boolean(companyBoardExamples[source?.provider]) && source.query === directoryQuery;
@@ -136,8 +136,8 @@ export function renderScheduledSources({content, toolbar, lang, invoke, isCurren
     const note = node("div", null, "scheduled-note");
     const destination = providerNames[options?.provider];
     const message = !options
-      ? tr("Talanto, Greenhouse, Lever и Ashby добавляют вакансии в коллекцию без ИИ. Для авторазбора других источников подключите ИИ.",
-        "Talanto, Greenhouse, Lever and Ashby add vacancies to the collection without AI. Set up AI to analyze postings from other sources.")
+      ? tr("Talanto, Himalayas, Greenhouse, Lever и Ashby добавляют вакансии в коллекцию без ИИ. Для авторазбора других источников подключите ИИ.",
+        "Talanto, Himalayas, Greenhouse, Lever and Ashby add vacancies to the collection without AI. Set up AI to analyze postings from other sources.")
       : options.provider !== "ollama"
         ? tr(`Для авторазбора текст объявлений отправляется в ${destination}.`,
           `Automatic analysis sends posting text to ${destination}.`)
@@ -609,7 +609,7 @@ export function createSourceForm({provider, source, lang, aiPreferences, setting
     : tr("Запрос или ссылка на поиск", "Query or search URL"), {
     type: board || telegram ? "url" : "text", maxLength: 4096, readOnly: Boolean(source),
     value: directory.checked ? "" : source?.query ?? "",
-    placeholder: board ?? (telegram ? "https://t.me/example_jobs" : tr("Например, PHP-разработчик", "For example, PHP developer")),
+    placeholder: board ?? catalogExamples[provider] ?? (telegram ? "https://t.me/example_jobs" : tr("Например, PHP-разработчик", "For example, PHP developer")),
   });
   const hint = node("small");
   form.append(hint);

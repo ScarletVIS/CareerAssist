@@ -1,6 +1,7 @@
 import {createAiDraft, createRewriteState, providerError} from "./ai-draft.mjs";
 import {readingView, readingButton} from "./document-reading.mjs";
 import {applicationMessage, mentionsSkill} from "./application-message.mjs";
+import {contactBlock, documentCase, projectCaption, resumeCase} from "./document-facts.mjs";
 import {resumePdfBlocks} from "./reading-sections.mjs";
 
 const copy = {
@@ -18,7 +19,13 @@ const copy = {
     sources: "Источники", version: "Версия", saved: "Сохранена", sent: "Отправлена",
     mark: "Отметить как отправленную", copyVersion: "Создать копию для правок",
     evidence: "Примеры из опыта",
-    letterHelp: "Выберите один кейс для короткого отклика. Лучше всего подойдёт пример с конкретным результатом.",
+    cause: "В кейсе есть мониторинг и цифры. Уточните, что изменили в системе. Пока метрика не включена.",
+    outcome: "Мало контекста. В разделе «Опыт» уточните задачу или результат работы.",
+    action: "В разделе «Опыт» уточните, что именно вы реализовали и как.",
+    letterHelp: "Выберите до трёх кейсов. В отклик попадёт отдельный пример из каждого.",
+    noMatch: "По навыкам вакансии совпадений нет. Выберите подходящие кейсы вручную.",
+    notes: "В кейсе остались только рабочие заметки или заголовок содержит номер задачи. Уточните кейс в разделе «Опыт» или снимите выбор.",
+    tooLong: "Примеры не помещаются в 600 знаков. Выберите меньше кейсов или кейсы с более коротким описанием.",
     draft: "Черновик", resumeDraft: "Продолжить черновик", deleteDraft: "Удалить черновик",
     deleteDraftQuestion: "Удалить черновик?", deleteDraftHelp: "Текст черновика и предложение ИИ будут удалены.",
     deleteVersion: "Удалить версию", deleteVersionQuestion: "Удалить сохранённую версию?",
@@ -40,7 +47,13 @@ const copy = {
     history: "Saved versions", empty: "No saved versions yet.",
     sources: "Source cases", version: "Version", saved: "Saved", sent: "Sent",
     mark: "Mark as sent", copyVersion: "Edit a copy", evidence: "Selected experience",
-    letterHelp: "Choose one case for a short message. An example with a specific outcome works best.",
+    cause: "Monitoring alone does not explain the change. Add what you changed in the system to include this metric.",
+    outcome: "Add the task or outcome in Experience to give this case more context.",
+    action: "Add your contribution to this outcome in Experience.",
+    letterHelp: "Choose up to three cases. Each will contribute a separate example to the message.",
+    noMatch: "No cases match the job skills. Choose relevant examples manually.",
+    notes: "A case contains only work notes or has a ticket in its title. Edit the case in Experience or deselect it.",
+    tooLong: "These examples do not fit in 600 characters. Choose fewer cases or ones with shorter descriptions.",
     draft: "Draft", resumeDraft: "Resume draft", deleteDraft: "Delete draft",
     deleteDraftQuestion: "Delete this draft?", deleteDraftHelp: "The draft text and AI suggestion will be deleted.",
     deleteVersion: "Delete version", deleteVersionQuestion: "Delete this saved version?",
@@ -55,7 +68,8 @@ const normalize = s => s.trim().toLowerCase().replace(/\s+/g, " ");
 
 function matchingSkill(job) {
   const required = new Set((job.skills ?? []).map(normalize));
-  const context = normalize([job.title, job.description].filter(Boolean).join(" "));
+  const context = normalize([job.title, job.description].filter(Boolean).join(" "))
+    .split(" ").filter(word => !/@|:\/\/|www\.|\.\w+\//u.test(word)).join(" ");
   const scores = new Map();
   return name => {
     const key = normalize(name);
@@ -70,16 +84,10 @@ function matchingSkill(job) {
 export function suggestedCases(job, stories) {
   if (!job) return stories.map(story => ({story, score: 0}));
   const match = matchingSkill(job);
-  return stories.map(story => ({
-    story, score: (story.skills ?? []).reduce((score, name) => score + match(name), 0),
-  })).sort((a, b) => b.score - a.score);
-}
-
-function selectedStories(kind, ranked) {
-  if (kind !== "letter" || !ranked.length) return ranked.map(row => row.story);
-  // Among equally relevant examples, prefer one with a concrete outcome.
-  const best = ranked.find(row => row.score === ranked[0].score && row.story.result?.trim()) ?? ranked[0];
-  return [best.story];
+  return stories.map(story => {
+    const skills = (story.skills ?? []).filter(match);
+    return {story, skills, score: skills.reduce((score, name) => score + match(name), 0)};
+  }).sort((a, b) => b.score - a.score);
 }
 
 function relevantSkills(job, candidates) {
@@ -92,18 +100,23 @@ function relevantSkills(job, candidates) {
 }
 
 export function composeDocument(kind, job, profile, cases, lang) {
+  const prepare = kind === "letter" ? documentCase : resumeCase;
+  cases = cases.map(story => prepare(story, lang)).filter(Boolean);
   const name = [profile.name, profile.details?.familyName].filter(Boolean).join(" ");
   if (kind === "letter" && job) {
-    const [story] = selectedStories(kind, suggestedCases(job, cases));
-    const skills = relevantSkills(job, [...(story?.skills ?? []), ...(profile.skills ?? [])]);
-    return applicationMessage(job, name, story, skills, lang);
+    const skills = relevantSkills(job, [...cases.flatMap(story => story.skills ?? []), ...(profile.skills ?? [])]);
+    return applicationMessage(job, name, cases, skills, lang);
   }
   const t = copy[lang] ?? copy.ru;
-  const role = job ? [job.title, job.company].filter(Boolean).join(" · ") : profile.role;
-  const facts = cases.map(item => [item.title, item.action, item.result].filter(Boolean).join("\n"));
+  const role = job?.title?.trim() || profile.role;
+  const facts = cases.map(item => [item.title, projectCaption(item, lang), item.problem, item.action, item.result]
+    .filter(Boolean).join("\n"));
   const skillNames = relevantSkills(job, [...(profile.skills ?? []), ...cases.flatMap(story => story.skills ?? [])]);
   const skills = skillNames.length ? `${t.skills}: ${skillNames.join(", ")}` : "";
-  return [name, role, profile.location, profile.workFormat, profile.summary, skills,
+  const formats = lang === "en" ? {remote: "Remote", hybrid: "Hybrid", office: "Office"}
+    : {remote: "Удалённо", hybrid: "Гибрид", office: "Офис"};
+  const work = formats[profile.workFormat] ?? profile.workFormat;
+  return [name, role, profile.location, work, contactBlock(profile, lang), profile.summary, skills,
     facts.length && t.evidence, ...facts].filter(Boolean).join("\n\n");
 }
 
@@ -144,7 +157,7 @@ export async function renderDocuments(vacancyId, ctx) {
   if (!ctx.isCurrent()) return;
 
   const job = general ? null : {...vacancy, description: [vacancy.description, ...sources.map(source => source.description)].filter(Boolean).join("\n")};
-  const hasProfile = [profile.name, profile.details?.familyName, profile.role, profile.summary, profile.workFormat, profile.location, ...(profile.skills ?? [])]
+  const hasProfile = [contactBlock(profile, ctx.lang), profile.name, profile.details?.familyName, profile.role, profile.summary, profile.workFormat, profile.location, ...(profile.skills ?? [])]
     .some(value => value?.trim());
   const canCreate = ctx.library.cases.length > 0 || (general && hasProfile);
   const header = el("div");
@@ -225,11 +238,42 @@ export async function renderDocuments(vacancyId, ctx) {
     cancel.focus();
   }
 
-  function start(kind) {
-    const matched = suggestedCases(job, ctx.library.cases).filter(row => row.score > 0);
-    const caseIds = selectedStories(kind, matched).map(story => story.id);
-    state.editor = {step: "cases", kind, caseIds};
-    showEditor(true);
+  // Resolve project links and problems only for the résumé picker. Existing versions and
+  // AI edits keep their original text even when the underlying case changes.
+  let resumeStories;
+  const summaries = new Map();
+  async function loadResumeStories() {
+    if (resumeStories) return;
+    const {caseDetails = {}, entries = []} = ctx.library.cases.length ? await ctx.invoke("list_experience") : {};
+    const projects = new Map(entries.filter(entry => entry.kind === "project" && Number.isSafeInteger(entry.id))
+      .map(entry => [entry.id, entry.title]));
+    resumeStories = ctx.library.cases.map(story => {
+      const details = caseDetails[story.id];
+      const record = {...story, problem: details?.problem ?? "", projectName: projects.get(details?.projectId)};
+      summaries.set(story.id, resumeCase(record, ctx.lang));
+      return record;
+    });
+  }
+
+  async function start(kind) {
+    if (state.editor || choices.inert) return;
+    choices.inert = true;
+    try {
+      if (kind === "resume") await loadResumeStories();
+      const caseIds = kind === "letter"
+        ? await ctx.invoke("letter_case_ids", {id: vacancyId})
+        : suggestedCases(job, resumeStories).filter(row => {
+          if (!row.score) return false;
+          const item = summaries.get(row.story.id);
+          return item && item.hint !== "outcome" && item.hint !== "action";
+        })
+          .map(row => row.story.id);
+      if (!ctx.isCurrent() || state.editor) return;
+      state.editor = {step: "cases", kind, caseIds};
+      showEditor(true);
+    } catch (cause) {
+      if (ctx.isCurrent()) editor.replaceChildren(el("p", String(cause), "workspace-error"));
+    } finally { choices.inert = false; }
   }
 
   function showEditor(focus, editCopy = false) {
@@ -251,50 +295,81 @@ export async function renderDocuments(vacancyId, ctx) {
   function chooseCases(record, focus) {
     const {kind} = record;
     const form = el("form", null, "card workspace-form");
-    const ranked = suggestedCases(job, ctx.library.cases);
     const letter = kind === "letter";
-    const previous = new Set(record.caseIds);
-    const retained = ranked.filter(({story}) => previous.has(story.id));
-    // Older in-progress letters may still have several cases checked.
-    const chosen = new Set(selectedStories(kind, retained).map(story => story.id));
+    const ranked = suggestedCases(job, letter ? ctx.library.cases : resumeStories);
+    const stories = new Map(ranked.map(({story}) => [story.id, story]));
+    const retained = record.caseIds.filter(id => stories.has(id));
+    const chosen = new Set(letter ? retained.slice(0, 3) : retained);
+    const picks = [];
+    const error = el("p", null, "workspace-error");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
     const compose = button(t.compose, () => {
-      const selected = ranked.filter(row => chosen.has(row.story.id)).map(row => row.story);
+      const selected = letter ? [...chosen].map(id => stories.get(id))
+        : ranked.filter(row => chosen.has(row.story.id)).map(row => row.story);
+      const unsuitable = selected.find(story => letter ? !documentCase(story, ctx.lang) : !summaries.get(story.id));
+      if (unsuitable) {
+        error.textContent = [unsuitable.title, t.notes].join(". ");
+        error.hidden = false;
+        return;
+      }
       const body = composeDocument(kind, job, profile, selected, ctx.lang);
+      if (letter && !body) {
+        error.textContent = t.tooLong;
+        error.hidden = false;
+        return;
+      }
       state.editor = {step: "text", kind, sources: selected.map(({id, title}) => ({id, title})), body,
         rewrite: createRewriteState(body)};
       showEditor(true);
     }, "primary");
     const needsCase = !general || !hasProfile;
-    compose.disabled = needsCase && !chosen.size;
+    function syncSelection() {
+      compose.disabled = needsCase && !chosen.size;
+      if (letter) for (const pick of picks) pick.disabled = !pick.checked && chosen.size >= 3;
+      error.hidden = true;
+    }
 
     function caseGroup(items, title) {
       if (!items.length) return;
       const group = el("fieldset");
       const tags = el("div", null, "document-case-options");
       group.append(el("legend", title), tags);
-      for (const {story} of items) {
+      for (const {story, skills} of items) {
         const pick = el("input");
-        pick.type = letter ? "radio" : "checkbox";
-        if (letter) pick.name = "letter-case";
+        pick.type = "checkbox";
+        picks.push(pick);
         pick.checked = chosen.has(story.id);
         pick.onchange = () => {
-          if (letter) chosen.clear();
           if (pick.checked) chosen.add(story.id);
           else chosen.delete(story.id);
           record.caseIds = [...chosen];
           persist();
-          compose.disabled = needsCase && !chosen.size;
+          syncSelection();
         };
         const choice = el("label");
-        choice.append(pick, el("span", story.title));
+        const label = el("span", story.title);
+        if (letter && skills.length) label.append(el("small", skills.join(", ")));
+        if (!letter) {
+          const caption = projectCaption(story, ctx.lang);
+          if (caption) label.append(el("small", caption));
+          const hint = summaries.get(story.id)?.hint;
+          if (hint) label.append(el("small", t[hint]));
+        }
+        choice.append(pick, label);
         tags.append(choice);
       }
       form.append(group);
     }
     form.append(el("h2", general ? t.general : kind === "resume" ? t.tailoredAction : t.letterAction));
-    if (letter) form.append(el("p", t.letterHelp, "company"));
+    if (letter) {
+      form.append(el("p", t.letterHelp, "company"));
+      if (!ranked.some(row => row.score > 0)) form.append(el("p", t.noMatch, "company"));
+    }
     caseGroup(ranked.filter(row => row.score > 0), t.suggested);
     caseGroup(ranked.filter(row => row.score === 0), ranked.some(row => row.score > 0) ? t.remaining : t.cases);
+    syncSelection();
+    form.append(error);
     const actions = el("div", null, "actions");
     actions.append(compose, button(t.cancel, discardEditor));
     form.append(actions);
@@ -330,7 +405,7 @@ export async function renderDocuments(vacancyId, ctx) {
     bodyField.className = "document-draft-field";
     const panels = el("div", null, "document-edit-panels");
     const {signal} = editorView;
-    const rewrite = createAiDraft(text, {...ctx, kind, sources, signal, isCurrent: () => ctx.isCurrent() && !signal.aborted,
+    const rewrite = createAiDraft(text, {...ctx, kind, sources, job, signal, isCurrent: () => ctx.isCurrent() && !signal.aborted,
       onInput(value) { if (state.editor === record) record.body = value; },
       onChange() { if (state.editor === record) persist(); },
       onPreview(visible) { panels.classList.toggle("has-proposal", visible); },
@@ -519,10 +594,14 @@ export async function renderDocuments(vacancyId, ctx) {
     if (focus) selectedButton.focus({preventScroll: true});
   }
 
+  if (state.editor?.kind === "resume" && state.editor.step === "cases") {
+    await loadResumeStories();
+    if (!ctx.isCurrent()) return;
+  }
   if (versions.some(version => version.id === ctx.openVersionId)) {
     state.versionId = ctx.openVersionId;
     showHistory(false);
   } else if (state.editor && state.showDraft) showEditor(false);
-  else if (!state.editor && canCreate && (ctx.createKind === "resume" || (!general && ctx.createKind === "letter"))) start(ctx.createKind);
+  else if (!state.editor && canCreate && (ctx.createKind === "resume" || (!general && ctx.createKind === "letter"))) await start(ctx.createKind);
   else showHistory(false);
 }

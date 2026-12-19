@@ -133,7 +133,7 @@ test("the unified directory searches sites, companies, feeds and channels and pr
   assert.equal(toolbar.children.length, 1);
   assert.equal(toolbar.children[0].textContent, "Scheduled search");
   assert.equal(provider("hh")["aria-pressed"], "true");
-  assert.equal(content.querySelectorAll("[data-provider]").length, 12);
+  assert.equal(content.querySelectorAll("[data-provider]").length, 13);
   const request = find(el => el.placeholder === "For example, PHP developer");
   request.value = "Backend developer";
   search("lever");
@@ -141,7 +141,7 @@ test("the unified directory searches sites, companies, feeds and channels and pr
   provider("lever").onclick();
   assert.equal(find(el => el.type === "checkbox").checked, true);
   group("feeds");
-  assert.deepEqual(content.querySelectorAll("[data-provider]").map(el => el.dataset.provider), ["wwr", "himalayas", "custom"]);
+  assert.deepEqual(content.querySelectorAll("[data-provider]").map(el => el.dataset.provider), ["wwr", "himalayas-rss", "custom"]);
   const feed = find(el => el.placeholder === "For example, Backend");
   feed.value = "Rust";
   group("sites");
@@ -162,6 +162,40 @@ test("the unified directory searches sites, companies, feeds and channels and pr
   assert.equal(find(el => el.tag === "textarea").value, "PHP");
   assert.ok(find(el => el.textContent === "Channels selected · 1"));
   assert.deepEqual(calls, ["scheduled_sources", "get_profile"]);
+});
+
+test("Himalayas site and RSS keep separate drafts and the saved search reopens without AI", async t => {
+  const body = installDom(t);
+  const content = new Element("main"), toolbar = new Element("header"), sources = [];
+  body.append(toolbar, content);
+  sourceCreation(t, content, toolbar, sources)();
+  const find = predicate => tree(content).find(predicate);
+  const search = find(el => el.type === "search");
+  search.value = "Himalayas";
+  search.oninput();
+  const [site, rss] = content.querySelectorAll("[data-provider]");
+  assert.equal(site.dataset.provider, "himalayas");
+  assert.equal(rss.dataset.provider, "himalayas-rss");
+  site.onclick();
+  const query = () => find(el => el.textContent === "Query or search URL").children[0];
+  assert.equal(query().required, false);
+  assert.equal(query().placeholder, "https://himalayas.app/jobs");
+  assert.ok(find(el => el.textContent?.includes("Matching jobs will appear in your collection")));
+  const url = "https://himalayas.app/jobs?q=Rust";
+  query().value = url;
+  rss.onclick();
+  assert.ok(find(el => el.textContent === "https://himalayas.app/jobs/rss"));
+  site.onclick();
+  assert.equal(query().value, url);
+  await find(el => el.tag === "form").onsubmit({preventDefault() {}});
+  await waitForRender();
+  assert.deepEqual(sources, [{provider: "himalayas", name: "", query: url, filter: "", interval: 60, limit: 20,
+    id: 1, mode: "active"}]);
+  const row = find(el => el.dataset.sourceKey === "himalayas-1");
+  assert.ok(tree(row).some(el => el["data-source-icon"] === "himalayas"));
+  find(el => el.dataset.action === "settings").onclick();
+  assert.ok(find(el => el.tag === "h2" && el.textContent === "Himalayas"));
+  assert.equal(query().value, url);
 });
 
 test("save failure retains the site form and allows resubmission without duplicates", async t => {

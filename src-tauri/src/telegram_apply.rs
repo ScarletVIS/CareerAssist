@@ -110,7 +110,7 @@ pub(crate) async fn telegram_apply_tick(
         },
     )
     .await;
-    let (message, profile) = match result {
+    let (message, candidate) = match result {
         Ok(generated) => generated,
         Err(apply_letter::Failure::WaitForSettings) => return Ok(0),
         Err(apply_letter::Failure::Skip(reason)) => {
@@ -123,12 +123,8 @@ pub(crate) async fn telegram_apply_tick(
     let title = visible.lines().next().unwrap_or_default();
     let caption = caption(&message, title, &work.post_url);
     if !with_db(app.state(), |conn| {
-        if profile != crate::store::workspace::get_profile(conn)? {
-            store::skip(
-                conn,
-                &work,
-                "Профиль изменился во время генерации. / Profile changed during generation.",
-            )?;
+        if !candidate.is_current(conn, &work.draft())? {
+            store::skip(conn, &work, apply_letter::CHANGED)?;
             return Ok(false);
         }
         store::reserve(conn, &work, &username)

@@ -18,6 +18,7 @@ pub(crate) mod import;
 pub(crate) mod intake;
 pub(crate) mod interview;
 pub(crate) mod interview_audio;
+pub(crate) mod letter_cases;
 pub(crate) mod linkedin_searches;
 pub(crate) mod profile_context;
 pub(crate) mod publications;
@@ -44,7 +45,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 40;
+const SCHEMA_VERSION: i64 = 41;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -69,7 +70,28 @@ fn initialize(conn: &mut Connection) -> Result<()> {
             format!("Версия базы {version} требует более новой версии CareerAssist.").into(),
         );
     }
-    migrate_through_v20(&tx, version)?;
+    migrate_through_v40(&tx, version)?;
+    if version < 41 {
+        tx.execute_batch(include_str!("schema-v41.sql"))?;
+        // Earlier upgrades already rebuilt these keys in the v35 step above.
+        if version >= 35 {
+            let mut posts = tx.prepare(
+                "SELECT vacancy_id FROM vacancy_intake
+                 WHERE (url LIKE 'http%://t.me/%' OR reviewed_url LIKE 'http%://t.me/%')
+                   AND (description LIKE '%himalayas.app/%' OR reviewed_description LIKE '%himalayas.app/%')",
+            )?;
+            for id in posts.query_map([], |row| row.get(0))? {
+                catalog::reindex(&tx, id?)?;
+            }
+            telegram_channels::backfill_links(&tx, Some("%himalayas.app/%"))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_through_v40(tx: &rusqlite::Transaction<'_>, version: i64) -> Result<()> {
+    migrate_through_v20(tx, version)?;
     if version < 21 {
         tx.execute_batch(include_str!("schema-v21.sql"))?;
     }
@@ -84,7 +106,7 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 25 {
         tx.execute_batch(include_str!("schema-v25.sql"))?;
-        catalog::backfill_exchange_keys(&tx)?;
+        catalog::backfill_exchange_keys(tx)?;
     }
     if version < 26 {
         tx.execute_batch(include_str!("schema-v26.sql"))?;
@@ -97,7 +119,7 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 29 {
         tx.execute_batch(include_str!("schema-v29.sql"))?;
-        vacancy_cards::install_invalidation(&tx)?;
+        vacancy_cards::install_invalidation(tx)?;
     }
     if version < 30 {
         tx.execute_batch(include_str!("schema-v30.sql"))?;
@@ -113,21 +135,21 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 34 {
         tx.execute_batch(include_str!("schema-v34.sql"))?;
-        telegram_channels::spread_first_checks(&tx, 0)?;
+        telegram_channels::spread_first_checks(tx, 0)?;
     }
     if version < 35 {
         tx.execute_batch(include_str!("schema-v35.sql"))?;
         if version >= 25 {
-            catalog::backfill_linked_keys(&tx)?;
+            catalog::backfill_linked_keys(tx)?;
         }
-        publications::normalize_talanto(&tx)?;
-        telegram_channels::backfill_links(&tx)?;
+        publications::normalize_talanto(tx)?;
+        telegram_channels::backfill_links(tx, None)?;
     }
     if version < 36 {
         tx.execute_batch(include_str!("schema-v36.sql"))?;
     }
     if version < 37 {
-        external_apply::migrate_contacts(&tx)?;
+        external_apply::migrate_contacts(tx)?;
         tx.execute_batch(include_str!("schema-v37.sql"))?;
     }
     if version < 38 {
@@ -139,7 +161,6 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     if version < 40 {
         tx.execute_batch(include_str!("schema-v40.sql"))?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -384,7 +405,7 @@ fn drop_v29_tables(conn: &Connection) {
 fn drop_v20_tables(conn: &Connection) {
     drop_v29_tables(conn);
     conn.execute(
-        "DELETE FROM vacancy_source_cooldown WHERE provider='talanto'",
+        "DELETE FROM vacancy_source_cooldown WHERE provider IN ('talanto','himalayas')",
         [],
     )
     .unwrap();

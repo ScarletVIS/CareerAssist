@@ -194,6 +194,11 @@ fn sent_versions(db: Db<'_>) -> Result<Vec<store::documents::SentVersion>, Strin
 }
 
 #[tauri::command]
+fn letter_case_ids(db: Db<'_>, id: i64) -> Result<Vec<i64>, String> {
+    with_db(db, |conn| store::letter_cases::for_vacancy(conn, id))
+}
+
+#[tauri::command]
 fn list_documents(
     db: Db<'_>,
     vacancy_id: Option<i64>,
@@ -396,6 +401,7 @@ fn main() {
             external_apply::external_apply_open_hh,
             external_apply::external_apply_tick,
             job_boards::job_board_vacancies,
+            job_boards::open_himalayas_job,
             telegram::telegram_vacancies,
             telegram::details::telegram_vacancy_details,
             linkedin_browser::linkedin_browser_state,
@@ -487,6 +493,7 @@ fn main() {
             set_application_reply,
             save_tracked_application,
             sent_versions,
+            letter_case_ids,
             list_documents,
             resume_options::resume_options,
             resume_options::resume_version,

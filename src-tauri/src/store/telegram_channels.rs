@@ -522,12 +522,14 @@ pub(crate) fn finish_post(
 
 // Keep this derived column out of backups. Rebuild it for pre-v35 queues and
 // retire pending posts whose job was already saved through another source.
-pub(super) fn backfill_links(tx: &Transaction<'_>) -> Result<()> {
-    let mut scan =
-        tx.prepare("SELECT rowid,description FROM telegram_channel_post WHERE dismissed=0")?;
+pub(super) fn backfill_links(tx: &Transaction<'_>, pattern: Option<&str>) -> Result<()> {
+    let mut scan = tx.prepare(
+        "SELECT rowid,description FROM telegram_channel_post
+         WHERE dismissed=0 AND (?1 IS NULL OR description LIKE ?1)",
+    )?;
     let mut update =
         tx.prepare("UPDATE telegram_channel_post SET posting_key=?2 WHERE rowid=?1")?;
-    let mut rows = scan.query([])?;
+    let mut rows = scan.query([pattern])?;
     while let Some(row) = rows.next()? {
         if let Some(key) = posting_key(&row.get::<_, String>(1)?) {
             update.execute(params![row.get::<_, i64>(0)?, key])?;
@@ -537,10 +539,12 @@ pub(super) fn backfill_links(tx: &Transaction<'_>) -> Result<()> {
         .prepare(
             "SELECT p.posting_key, MIN(k.vacancy_id) FROM telegram_channel_post p
          JOIN vacancy_exchange_key k ON k.kind='url' AND k.value=p.posting_key
-         WHERE p.dismissed=0 AND p.posting_key IS NOT NULL
+         WHERE p.dismissed=0 AND p.posting_key IS NOT NULL AND (?1 IS NULL OR p.posting_key LIKE ?1)
          GROUP BY p.posting_key HAVING MIN(k.vacancy_id)=MAX(k.vacancy_id)",
         )?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([pattern], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (key, id) in imported {
         resolve_linked(tx, id, &key)?;
@@ -807,7 +811,7 @@ pub(crate) fn restore(conn: &Transaction<'_>, backup: &Snapshot) -> Result<()> {
             )?;
         }
     }
-    backfill_links(conn)?;
+    backfill_links(conn, None)?;
     spread_first_checks(conn, 0)
 }
 

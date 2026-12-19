@@ -300,9 +300,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
                         *usage = Some(TokenUsage { input, output });
                     }
                 }
-                Some("item/completed") => {
+                Some("hook/started" | "hook/completed") => return Err(ISOLATION.into()),
+                Some("item/started" | "item/completed") => {
                     let item = &params["item"];
-                    if item["type"] == "agentMessage"
+                    // A tool notification can arrive without an approval request.
+                    // Never use a reply from a turn that left text-only mode.
+                    if !matches!(
+                        item["type"].as_str(),
+                        Some(
+                            "userMessage"
+                                | "agentMessage"
+                                | "reasoning"
+                                | "plan"
+                                | "contextCompaction"
+                        )
+                    ) {
+                        return Err(ISOLATION.into());
+                    }
+                    if msg["method"] == "item/completed"
+                        && item["type"] == "agentMessage"
                         && (item["phase"].is_null() || item["phase"] == "final_answer")
                     {
                         let answer = item["text"]
@@ -328,6 +344,8 @@ fn isolated_thread(response: &Value) -> Result<&str, String> {
     let thread = &response["thread"];
     if thread["ephemeral"] != true
         || thread["environments"] != json!([])
+        || !thread["forkedFromId"].is_null()
+        || thread.get("turns").is_some_and(|turns| turns != &json!([]))
         || response["modelProvider"] != "openai"
         || response["approvalPolicy"] != "never"
         || response["sandbox"]["type"] != "readOnly"
@@ -336,7 +354,10 @@ fn isolated_thread(response: &Value) -> Result<&str, String> {
     {
         return Err(ISOLATION.into());
     }
-    thread["id"].as_str().ok_or_else(|| ISOLATION.into())
+    thread["id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| ISOLATION.into())
 }
 
 fn start_app_server(
@@ -434,11 +455,14 @@ mod tests {
 
     #[test]
     fn unverified_thread_never_receives_the_draft() {
-        let session = json!({"thread":{"id":"demo","ephemeral":true,"environments":[]},
+        let session = json!({"thread":{"id":"demo","ephemeral":true,"environments":[],"turns":[],"forkedFromId":null},
             "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
             "instructionSources":[]});
         assert_eq!(isolated_thread(&session).unwrap(), "demo");
         for (field, wrong) in [
+            ("/thread/id", json!("")),
+            ("/thread/turns", json!([{"id":"older-turn"}])),
+            ("/thread/forkedFromId", json!("parent")),
             ("/thread/environments", Value::Null),
             ("/thread/environments", json!(["local"])),
             ("/thread/ephemeral", json!(false)),
@@ -455,6 +479,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_events_in_the_current_thread_invalidate_the_answer() {
+        for (method, kind) in [
+            ("item/started", "mcpToolCall"),
+            ("item/completed", "commandExecution"),
+            ("item/completed", "webSearch"),
+            ("hook/started", "hook"),
+        ] {
+            let messages = [
+                json!({"id":1,"result":{}}),
+                json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
+                json!({"id":3,"result":{"data":[],"nextCursor":null}}),
+                json!({"id":4,"result":{"thread":{"id":"t","ephemeral":true,"environments":[]},
+                    "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
+                    "instructionSources":[]}}),
+                json!({"id":5,"result":{"turn":{"id":"one"}}}),
+                json!({"method":method,"params":{"threadId":"t","item":{"type":kind}}}),
+                json!({"method":"item/completed","params":{"threadId":"t","item":{"type":"agentMessage","text":"Ignored"}}}),
+                json!({"method":"turn/completed","params":{"threadId":"t","turn":{"status":"completed"}}}),
+            ];
+            let wire = messages
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut protocol = Protocol {
+                input: Vec::new(),
+                output: BufReader::new(wire.as_bytes()),
+            };
+            let result = protocol
+                .run("Example".into(), Path::new("empty"), None, &mut None)
+                .await;
+            assert_eq!(result.unwrap_err(), ISOLATION, "{kind}");
+        }
+    }
+
+    #[tokio::test]
     async fn stdio_protocol_releases_only_the_final_answer_after_isolated_handshake() {
         let session = json!({"thread":{"id":"t","ephemeral":true,"environments":[]},"model":"demo-model",
             "modelProvider":"openai","approvalPolicy":"never","sandbox":{"type":"readOnly","networkAccess":false},
@@ -465,6 +525,8 @@ mod tests {
             json!({"id":3,"result":{"data":[],"nextCursor":null}}),
             json!({"id":4,"result":session}),
             json!({"id":5,"result":{"turn":{"id":"one"}}}),
+            json!({"method":"item/started","params":{"threadId":"other","item":{"type":"mcpToolCall"}}}),
+            json!({"method":"item/started","params":{"threadId":"t","item":{"type":"agentMessage","text":""}}}),
             json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t",
                 "tokenUsage":{"total":{"inputTokens":5,"outputTokens":1}}}}),
             json!({"method":"thread/tokenUsage/updated","params":{"threadId":"t",

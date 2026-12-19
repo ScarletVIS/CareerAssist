@@ -13,7 +13,7 @@ const selected = [
 
 test("résumé preserves selected case order, facts and profile", () => {
   assert.equal(composeDocument("resume", job, profile, selected, "en"), [
-    "Sam", "Backend developer · Fixture", "Berlin", "Backend engineer", "Selected experience",
+    "Sam", "Backend developer", "Berlin", "Backend engineer", "Selected experience",
     "Release tooling\nBuilt the pipeline\nSaved one hour", "Rollbacks\nRestored service",
   ].join("\n\n"));
 });
@@ -51,6 +51,13 @@ test("job role, description and explicit skills suggest only relevant cases", ()
   assert.ok(suggestedCases(null, cases).every(item => item.score === 0));
 });
 
+test("links and contact handles do not add job requirements to the picker or letter", () => {
+  const listing = {title: "Backend", description: "Rust ⟨https://example.org/Kafka⟩ @Kafka"};
+  const stories = [{title: "Queue", action: "Published events", skills: ["Kafka"]}];
+  assert.equal(suggestedCases(listing, stories)[0].score, 0);
+  assert.doesNotMatch(composeDocument("letter", listing, {}, stories, "en"), /Kafka/);
+});
+
 test("application message names requirements only when backed by selected records", () => {
   const job = {title:"Engineer", company:"Example", skills:["Rust", "Kubernetes"], description:"Uses SQL"};
   const profile = {name:"Sam", skills:["rust", "German"]};
@@ -62,7 +69,7 @@ test("application message names requirements only when backed by selected record
   assert.doesNotMatch(result,/Skills:|Kubernetes|German/);
 });
 
-test("a letter uses one relevant example with an outcome, even for a long profile and many cases", () => {
+test("a letter uses all three selected examples even for a long profile and long cases", () => {
   const job = {title: "Разработчик", company: "Пример", skills: ["PHP", "SQL", "Redis"]};
   const candidate = {name: "Вера", details: {familyName: "Петрова"}, summary: "Мой опыт. ".repeat(500)};
   const cases = [
@@ -73,10 +80,12 @@ test("a letter uses one relevant example with an outcome, even for a long profil
   ];
   const result = composeDocument("letter", job, candidate, cases, "ru");
   assert.ok(result.length <= 600);
-  assert.match(result, /вакансию «Разработчик» в компании «Пример»/);
+  assert.match(result, /вакансию Разработчик в Пример/);
   assert.match(result, /Оптимизировала запросы\. Время ответа сократилось с 1,5 до 0,4 с\./);
   assert.match(result, /обсужу задачи вашей команды\.\n\nВера Петрова$/);
-  assert.doesNotMatch(result, /Выпустила|Добавила|Мой опыт|Подробности|Детали|Навыки:|Поиск/);
+  assert.match(result, /Выпустила сайт/);
+  assert.match(result, /Добавила подписки/);
+  assert.doesNotMatch(result, /Мой опыт|Подробности|Детали|Навыки:|Поиск/);
 });
 
 test("the first fact preserves .NET and distinguishes Go from Google and C from C#", () => {
@@ -136,35 +145,92 @@ class Element extends EventTarget {
   }
 }
 
-test("the letter picker preselects a single match and saves only the user's replacement as a source", async t => {
+function letterPicker(t, caseIds) {
   const previous = globalThis.document;
   globalThis.document = {createElement: tag => new Element(tag)};
   t.after(() => {
     if (previous === undefined) delete globalThis.document;
     else globalThis.document = previous;
   });
-  const workspace = createDocumentWorkspace(memoryStorage());
+  const storage = memoryStorage();
   const content = new Element("main");
-  const cases = selected.map((story, index) => ({...story, id: index + 1, skills: ["SQL"]}));
+  const cases = [...selected, {title: "Cache", result: "Faster reads"}, {title: "Backup", action: "Automated backups"}]
+    .map((story, index) => ({...story, id: index + 1, skills: [index === 3 ? "Docker" : "SQL"]}));
+  const saved = [];
   const ctx = {
-    lang: "en", content, toolbar: new Element("header"), workspace, isCurrent: () => true, createKind: "letter",
+    lang: "en", content, toolbar: new Element("header"), workspace: createDocumentWorkspace(storage),
+    isCurrent: () => true, createKind: "letter",
     library: {vacancies: [{...job, id: 9, skills: ["SQL"]}], cases},
-    invoke: command => command === "get_profile" ? profile : [],
+    invoke(command, args) {
+      if (command === "get_profile") return profile;
+      if (command === "letter_case_ids") {
+        assert.deepEqual(args, {id: 9});
+        return caseIds;
+      }
+      if (command === "save_document") {
+        saved.push(args.item);
+        return {id: 20, ...args.item, sources: ctx.workspace.open(9).editor.sources};
+      }
+      return [];
+    },
   };
-  await renderDocuments(9, ctx);
   const choices = () => [...content.visible()].filter(node => node.tagName === "input");
-  assert.deepEqual(choices().map(input => [input.type, input.checked]), [["radio", true], ["radio", false]]);
-  workspace.open(9).editor.caseIds = [1, 2]; // selection saved before the picker became single-choice
+  return {ctx, choices, content, storage, saved};
+}
+
+test("a letter retains up to three case choices and saves their facts and IDs in selection order", async t => {
+  const {ctx, choices, content, storage, saved} = letterPicker(t, [3, 1, 2]);
   await renderDocuments(9, ctx);
-  assert.deepEqual(choices().map(input => input.checked), [true, false]);
+  assert.ok(choices().every(input => input.type === "checkbox"));
+  assert.deepEqual(choices().map(input => input.checked), [true, true, true, false]);
+  assert.ok(choices()[3].disabled);
+  const first = choices()[0];
+  first.checked = false;
+  first.onchange();
+  assert.equal(choices()[3].disabled, false);
+  const other = choices()[3];
+  other.checked = true;
+  other.onchange();
+  ctx.workspace = createDocumentWorkspace(storage);
+  await renderDocuments(9, ctx);
+  assert.deepEqual(choices().map(input => input.checked), [false, true, true, true]);
+  content.button("Compose text").onclick();
+  const draft = ctx.workspace.open(9).editor;
+  assert.deepEqual(draft.sources.map(source => source.id), [3, 2, 4]);
+  assert.match(draft.body, /Faster reads.*Restored service.*Automated backups/s);
+  assert.doesNotMatch(draft.body, /Saved one hour|Docker/);
+  await [...content.visible()].find(node => node.tagName === "form").onsubmit({preventDefault() {}});
+  assert.deepEqual(saved, [{kind: "letter", vacancyId: 9, body: draft.body, caseIds: [3, 2, 4]}]);
+});
+
+test("without matches a letter waits for a manual choice and can use just one case", async t => {
+  const {ctx, choices, content} = letterPicker(t, []);
+  ctx.library.vacancies[0].skills = ["Go"];
+  await renderDocuments(9, ctx);
+  assert.ok(choices().every(input => !input.checked));
+  assert.ok(content.button("Compose text").disabled);
   const second = choices()[1];
   second.checked = true;
   second.onchange();
   content.button("Compose text").onclick();
-  const draft = workspace.open(9).editor;
+  const draft = ctx.workspace.open(9).editor;
   assert.deepEqual(draft.sources, [{id: 2, title: "Rollbacks"}]);
   assert.match(draft.body, /Restored service/);
   assert.doesNotMatch(draft.body, /Saved one hour/);
+});
+
+test("when examples do not fit, the picker keeps the selection for correction", async t => {
+  const {ctx, content, choices} = letterPicker(t, [2, 3]);
+  Object.assign(ctx.library.cases[1], {title: "A".repeat(200), result: "B".repeat(800)});
+  await renderDocuments(9, ctx);
+  content.button("Compose text").onclick();
+  assert.ok([...content.visible()].some(node => node.textContent?.includes("600 characters")));
+  assert.deepEqual(ctx.workspace.open(9).editor.caseIds, [2, 3]);
+  const second = choices()[1];
+  second.checked = false;
+  second.onchange();
+  content.button("Compose text").onclick();
+  assert.match(ctx.workspace.open(9).editor.body, /Faster reads/);
 });
 
 for (const [lang, edit, improve, read, review, apply] of [
@@ -359,4 +425,79 @@ test("saved PDF uses the selected résumé, and letters request a short AI rewri
   assert.deepEqual(calls[1], ["ai_rewrite", {provider: "codex", language: "en", model: null,
     apiKey: null, text: letter.body, kind: "letter"}]);
   assert.equal(workspace.open(7).editor.body, letter.body);
+});
+
+test("the résumé picker reads the selected problem, preserves details and shows gaps outside the PDF", async t => {
+  const {ctx, content, choices, storage, saved} = letterPicker(t, []);
+  ctx.createKind = "resume";
+  const item = (id, title, action, result = "") => ({id, title, action, result, skills: ["SQL"]});
+  ctx.library.cases = [
+    item(1, "Release automation", "Configured two GitLab runners. Automated delivery after merge.", "Updates reach the test environment automatically."),
+    item(2, "Monitoring", "Set up Prometheus and Grafana dashboards.", "CPU load fell from 80% to 30%."),
+    item(3, "Favorites", "Found a bug with regions."),
+    item(4, "Events", "Published order events. Added a CRM subscriber.\nOpen items:\n- contact TEST_SECRET"),
+  ];
+  const invoke = ctx.invoke;
+  ctx.invoke = (command, args) => {
+    if (command === "list_experience") return {caseDetails: {
+      1: {problem: "Developers deployed each build manually.", lesson: "TEST_SECRET", mistake: "TEST_SECRET"},
+      3: {problem: "TEST_SECRET"},
+      4: {problem: "CRM downtime interrupted checkout."},
+    }};
+    return invoke(command, args);
+  };
+  await renderDocuments(9, ctx);
+  assert.ok([...content.visible()].some(node => node.textContent?.includes("Monitoring alone")));
+  const third = choices()[2];
+  third.checked = false;
+  third.onchange();
+  ctx.workspace = createDocumentWorkspace(storage);
+  await renderDocuments(9, ctx);
+  content.button("Compose text").onclick();
+  const draft = ctx.workspace.open(9).editor;
+  assert.deepEqual(draft.sources.map(s => s.id), [1, 2, 4]);
+  assert.match(draft.body, /Release automation\nDevelopers deployed each build manually\.\nConfigured two GitLab runners\. Automated delivery after merge\.\nUpdates reach/);
+  assert.match(draft.body, /Events\nCRM downtime interrupted checkout\.\nPublished order events\. Added a CRM subscriber\./);
+  assert.match(draft.body, /Set up Prometheus and Grafana dashboards/);
+  assert.doesNotMatch(draft.body, /80%|30%|TEST_SECRET|Open items|Monitoring alone|Favorites/);
+  await [...content.visible()].find(node => node.tagName === "form").onsubmit({preventDefault() {}});
+  assert.deepEqual(saved, [{kind: "resume", vacancyId: 9, body: draft.body, caseIds: [1, 2, 4]}]);
+});
+
+test("the résumé picker resolves only explicit project links and freezes the names when saving", async t => {
+  const {ctx, content, choices, saved} = letterPicker(t, []);
+  ctx.createKind = "resume";
+  ctx.lang = "ru";
+  const snapshot = {
+    entries: [
+      {id: 11, kind: "project", title: "Сервис рассылок", description: "PRIVATE"},
+      {id: 12, kind: "workplace", title: "PRIVATE", company: "PRIVATE"},
+      {id: 13, kind: "achievement", title: "PRIVATE"},
+      {id: 14, kind: "project", title: "Невыбранный проект"},
+    ],
+    caseDetails: {
+      1: {projectId: 11}, 2: {workplaceId: 12}, 3: {projectId: 13},
+      4: {projectId: 14}, 5: {projectId: 999},
+    },
+  };
+  ctx.library.cases = [1, 2, 3, 4, 5].map(id => ({
+    id, title: "Кейс " + id, action: "Настроил обработку.", result: "Очередь разгрузилась.", skills: ["SQL"],
+  }));
+  const previous = ctx.invoke;
+  ctx.invoke = (command, args) => command === "list_experience" ? snapshot : previous(command, args);
+  await renderDocuments(9, ctx);
+  assert.ok([...content.visible()].some(node => node.textContent === "Проект «Сервис рассылок»"));
+  const unchecked = choices()[3];
+  unchecked.checked = false;
+  unchecked.onchange();
+  content.button("Составить текст").onclick();
+  const draft = ctx.workspace.open(9).editor;
+  assert.match(draft.body, /Кейс 1\nПроект «Сервис рассылок»\nНастроил обработку\./);
+  assert.equal(draft.body.match(/Проект «/gu).length, 1);
+  assert.doesNotMatch(draft.body, /PRIVATE|Невыбранный|undefined|Кейс 4/);
+  assert.deepEqual(draft.sources.map(item => item.title), ["Кейс 1", "Кейс 2", "Кейс 3", "Кейс 5"]);
+  await [...content.visible()].find(node => node.tagName === "form").onsubmit({preventDefault() {}});
+  snapshot.entries[0].title = "Новое название";
+  assert.match(saved[0].body, /Проект «Сервис рассылок»/);
+  assert.deepEqual(saved[0].caseIds, [1, 2, 3, 5]);
 });

@@ -96,6 +96,7 @@ fn section(operation: &str) -> Option<&'static str> {
         "company_vacancy"
         | "board_vacancies"
         | "job_board_vacancies"
+        | "open_himalayas_job"
         | "vacancy_searches"
         | "save_vacancy_search"
         | "remove_vacancy_search"
@@ -162,10 +163,9 @@ fn section(operation: &str) -> Option<&'static str> {
         "check_update" | "install_update" => "updates",
         "library" => "storage",
         "gmail_state" | "gmail_connect" | "gmail_sync" | "gmail_disconnect" => "gmail",
-        "sent_versions" | "list_documents" | "resume_options" | "resume_version"
-        | "save_document" | "delete_document" | "mark_document_sent" | "export_resume_pdf" => {
-            "documents"
-        }
+        "sent_versions" | "letter_case_ids" | "list_documents" | "resume_options"
+        | "resume_version" | "save_document" | "delete_document" | "mark_document_sent"
+        | "export_resume_pdf" => "documents",
         "preview_import" | "apply_import" | "read_cv_file" | "apply_cv_import" => "import",
         "export_backup" | "choose_backup" | "restore_backup" => "backup",
         "window_error" | "unhandled_rejection" | "render_page" => "interface",

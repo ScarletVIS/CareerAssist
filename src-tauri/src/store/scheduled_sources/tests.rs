@@ -813,17 +813,114 @@ fn catalog_links_hide_only_matching_queue_entries_and_recheck_in_flight_saves() 
 }
 
 #[test]
-fn talanto_reopens_queue_rejects_other_hosts_and_remembers_reviewed_urls() {
+fn upgrades_v40_without_replaying_jobs_or_changing_reports_and_favorites() {
     let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("talanto.sqlite");
+    let path = folder.path().join("v40.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    store::migrate_through_v40(&tx, 0).unwrap();
+    tx.commit().unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy VALUES(1,'Engineer','Example');
+         INSERT INTO skill VALUES(1,'SQL','sql');
+         INSERT INTO vacancy_skill VALUES(1,1);
+         INSERT INTO story VALUES(1,'Case','Action','Result');
+         INSERT INTO story_skill VALUES(1,1);
+         UPDATE vacancy_age SET added_at=1;
+         INSERT INTO vacancy_inbox VALUES(1,'talanto','favorite');
+         INSERT INTO vacancy_listing VALUES(1,'example','engineer','','himalayas.app','intake','web:himalayas.app');
+         INSERT INTO vacancy(id,title,company) VALUES(2,'Rust','Example');
+         INSERT INTO vacancy_intake(vacancy_id,title,company,skills,description,url)
+            VALUES(2,'Rust','Example','[]','Apply: https://himalayas.app/companies/example/jobs/rust','http://t.me/example_jobs/123');
+         INSERT INTO telegram_channel(id,channel,interval_minutes,filter,enabled)
+            VALUES(1,'example_jobs',60,'',0);
+         INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description)
+            VALUES(1,'https://t.me/example_jobs/124',124,'Rust','Apply: https://himalayas.app/companies/example/jobs/rust');
+         INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at,catalog_cursor)
+            VALUES(1,'hh','Rust','',30,20,1,100,'cursor');
+         INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(1,'https://hh.ru/vacancy/42','{}');
+         INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Example');
+         UPDATE external_apply_rule SET enabled=1,search_id=1,resume_id=1;
+         CREATE TABLE vacancy_inbox_v40(conflict INTEGER);"
+    ).unwrap();
+    let before = store::report(&mut db, 1).unwrap();
+    // Fail late in the migration, after the schedule and queue have been rebuilt.
+    assert!(store::initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        40
+    );
+    db.execute_batch("DROP TABLE vacancy_inbox_v40").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = store::open(&path).unwrap();
+        assert_eq!(store::report(&mut db, 1).unwrap(), before);
+        assert_eq!(vacancy_inbox::favorite_ids(&db).unwrap(), [1]);
+        assert_eq!(get(&db, Provider::Hh, 1).unwrap().pending, 1);
+        assert!(
+            db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM archived_vacancy)
+                AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)
+                AND NOT EXISTS(SELECT 1 FROM external_apply_job)
+                AND EXISTS(SELECT 1 FROM external_apply_rule WHERE enabled=1 AND search_id=1)
+                AND EXISTS(SELECT 1 FROM vacancy_search WHERE catalog_cursor='cursor')
+                AND EXISTS(SELECT 1 FROM vacancy_exchange_key WHERE vacancy_id=2 AND kind='url'
+                    AND value='https://himalayas.app/companies/example/jobs/rust')
+                AND EXISTS(SELECT 1 FROM telegram_channel_post WHERE post_id=124 AND dismissed=1)
+                AND EXISTS(SELECT 1 FROM vacancy_listing WHERE source_key='himalayas')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            vacancy_searches::blocked_until(&db, vacancy_searches::Provider::Himalayas).unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn talanto_reopens_queue_rejects_other_hosts_and_remembers_reviewed_urls() {
+    check_catalog_queue(
+        Provider::Talanto,
+        "Rust",
+        posting("https://talanto.work/jobs/01234567-89ab-4cde-b012-3456789abcde"),
+        "https://talanto.work.example/jobs/01234567-89ab-4cde-b012-3456789abcde",
+    );
+}
+
+#[test]
+fn himalayas_reopens_queue_rejects_other_hosts_and_remembers_reviewed_urls() {
+    let url = "https://himalayas.app/companies/example/jobs/rust-engineer";
+    let row = Draft {
+        skills: vec![],
+        application_url: Some(format!("{url}?utm_source=api")),
+        metadata: Some(intake::Metadata {
+            work_format: "remote".into(),
+            ..Default::default()
+        }),
+        ..posting(url)
+    };
+    check_catalog_queue(
+        Provider::Himalayas,
+        "https://himalayas.app/jobs",
+        row,
+        "https://himalayas.app.example/companies/example/jobs/rust-engineer",
+    );
+}
+
+fn check_catalog_queue(provider: Provider, query: &str, row: Draft, invalid: &str) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("catalog.sqlite");
     let mut db = store::open(&path).unwrap();
-    let provider = Provider::Talanto;
-    let id = save(&mut db, &settings(provider, "Rust"), 10).unwrap().id;
+    let id = save(&mut db, &settings(provider, query), 10).unwrap().id;
     let claim = vacancy_searches::claim(&db, id, 10, false)
         .unwrap()
         .unwrap();
-    let row = posting("https://talanto.work/jobs/01234567-89ab-4cde-b012-3456789abcde");
-    let wrong = posting("https://talanto.work.example/jobs/01234567-89ab-4cde-b012-3456789abcde");
+    let wrong = posting(invalid);
     assert!(vacancy_searches::finish(&mut db, &claim, 20, &[wrong, row.clone()], None).is_err());
     assert_eq!(get(&db, provider, id).unwrap().pending, 0);
     vacancy_searches::finish(&mut db, &claim, 20, std::slice::from_ref(&row), None).unwrap();

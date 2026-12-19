@@ -372,11 +372,49 @@ fn waiting_for_ai_does_not_spend_quota_or_exhaust_retries() {
     }
     let work = next(&mut db).unwrap().unwrap();
     assert_eq!(
-        prepare_letter(&mut db, &work, TARGET).unwrap().role,
+        prepare_letter(&mut db, &work, TARGET, &work.draft)
+            .unwrap()
+            .profile
+            .role,
         "Engineer"
     );
     assert!(quota_available(&db, 1).unwrap());
     user_pause(&mut db).unwrap();
-    assert!(prepare_letter(&mut db, &work, TARGET).is_err());
+    assert!(prepare_letter(&mut db, &work, TARGET, &work.draft).is_err());
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
+}
+
+#[test]
+fn website_uses_the_full_description_only_for_confirmed_case_sharing() {
+    for include_cases in [false, true] {
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        let mut rule = setup(&db);
+        rule.filters.include_cases = include_cases;
+        save(&mut db, &rule).unwrap();
+        store::save_story(
+            &mut db,
+            store::Story {
+                id: None,
+                title: "API".into(),
+                action: "Built a service".into(),
+                result: "Improved latency".into(),
+                skills: vec!["Rust".into()],
+            },
+        )
+        .unwrap();
+        post(&db, 80);
+        let work = next(&mut db).unwrap().unwrap();
+        assert_eq!(work.rule.filters.include_cases, include_cases);
+        let mut vacancy = work.draft.clone();
+        vacancy.description = "Rust engineer".into();
+        let candidate = prepare_letter(&mut db, &work, TARGET, &vacancy).unwrap();
+        assert!(candidate.is_current(&mut db, &vacancy).unwrap());
+        db.execute("UPDATE story SET result='Corrected'", [])
+            .unwrap();
+        assert_eq!(
+            candidate.is_current(&mut db, &vacancy).unwrap(),
+            !include_cases
+        );
+        assert!(quota_available(&db, 1).unwrap());
+    }
 }

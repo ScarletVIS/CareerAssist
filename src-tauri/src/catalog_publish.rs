@@ -29,6 +29,21 @@ pub(crate) struct Preview {
     pending: bool,
 }
 
+// Himalayas permits local use but excludes redistribution to other job boards.
+// Check the original import as well as edits, even when the caller omits the URL.
+fn local_only(conn: &Connection, id: i64) -> store::Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(
+            SELECT 1 FROM vacancy_exchange_key WHERE vacancy_id=?1 AND kind='url'
+                AND value GLOB 'https://himalayas.app/*'
+            UNION ALL SELECT 1 FROM vacancy_publication
+                WHERE vacancy_id=?1 AND source LIKE 'https://himalayas.app/%'
+        )",
+        )?
+        .query_row([id], |r| r.get(0))?)
+}
+
 fn draft(conn: &Connection, job: store::Job) -> store::Result<PublicDraft> {
     let id = job.id.ok_or("Missing vacancy ID")?;
     let source = crate::intake::publication_source(conn, id)?;
@@ -93,6 +108,11 @@ pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Previe
         let jobs = store::library(conn)?.vacancies;
         let mut previews = Vec::with_capacity(jobs.len());
         for job in jobs {
+            if let Some(id) = job.id
+                && local_only(conn, id)?
+            {
+                continue;
+            }
             let mut draft = draft(conn, job)?;
             let pending_text: Option<String> = conn
                 .query_row(
@@ -144,11 +164,14 @@ fn outbox(conn: &mut Connection, after: Option<i64>) -> store::Result<Outbox> {
         .query_map([after], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     let mut items = Vec::with_capacity(ids.len());
+    let cursor = ids.last().copied().unwrap_or(last.max(after));
     for id in ids {
+        if local_only(conn, id)? {
+            continue;
+        }
         let job = store::job(conn, id)?;
         items.push(draft(conn, job)?);
     }
-    let cursor = items.last().map_or(last.max(after), |item| item.id);
     Ok(Outbox { cursor, items })
 }
 
@@ -169,6 +192,13 @@ fn claim(
     retry: bool,
 ) -> store::Result<Claim> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if local_only(&tx, item.id)?
+        || item.url.as_deref().is_some_and(|value| {
+            reqwest::Url::parse(value).is_ok_and(|url| url.host_str() == Some("himalayas.app"))
+        })
+    {
+        return Err("Вакансии Himalayas нельзя публиковать в общем каталоге. / Himalayas jobs cannot be shared with the catalog.".into());
+    }
     if let Some(id) = item.shared_id(&tx, site)? {
         return Ok(Claim::Linked(id));
     }
@@ -470,6 +500,66 @@ mod tests {
                 .items
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn himalayas_stays_out_of_manual_and_automatic_sharing_after_edits() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        let original = store::intake::Draft {
+            title: "Engineer".into(),
+            company: "Example".into(),
+            skills: vec![],
+            description: "Build and maintain a remote engineering platform in Rust.".into(),
+            url: "https://himalayas.app/companies/example/jobs/engineer?utm_source=rss".into(),
+            application_url: None,
+            published_at: None,
+            metadata: None,
+        };
+        let mut edited = original.clone();
+        edited.url.clear();
+        let id = store::intake::save_review(
+            &mut db,
+            &edited,
+            store::intake::Review {
+                original: Some(&original),
+                analysis: None,
+                requirements: None,
+            },
+        )
+        .unwrap()
+        .id;
+        let batch = outbox(&mut db, Some(0)).unwrap();
+        assert!(batch.items.is_empty());
+        assert_eq!(batch.cursor, id);
+        let job = store::job(&mut db, id).unwrap();
+        let item = draft(&db, job).unwrap();
+        assert!(item.url.is_none());
+        assert!(
+            claim(&mut db, "https://example.test", &item, false)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("Himalayas")
+        );
+    }
+
+    #[test]
+    fn himalayas_linked_from_telegram_stays_local() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        let post = store::intake::Draft {
+            title: "Rust engineer".into(),
+            company: "Example".into(),
+            skills: vec![],
+            description: "Rust engineer\nApply: https://himalayas.app/companies/example/jobs/rust"
+                .into(),
+            url: "https://t.me/example_jobs/123".into(),
+            application_url: None,
+            published_at: None,
+            metadata: None,
+        };
+        let id = store::intake::save(&mut db, &post).unwrap().id;
+        assert!(local_only(&db, id).unwrap());
+        assert!(outbox(&mut db, Some(0)).unwrap().items.is_empty());
     }
 
     #[test]

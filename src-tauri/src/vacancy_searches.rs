@@ -56,6 +56,7 @@ impl From<Provider> for Source {
             Provider::Geekjob => Self::Catalog(job_boards::Provider::Geekjob),
             Provider::Getmatch => Self::Catalog(job_boards::Provider::Getmatch),
             Provider::Talanto => Self::Catalog(job_boards::Provider::Talanto),
+            Provider::Himalayas => Self::Catalog(job_boards::Provider::Himalayas),
             Provider::Greenhouse => Self::Company(boards::Provider::Greenhouse),
             Provider::Lever => Self::Company(boards::Provider::Lever),
             Provider::Ashby => Self::Company(boards::Provider::Ashby),

@@ -5,16 +5,15 @@ import {createSourceForm} from "./scheduled-sources.mjs";
 import {createTelegramDirectory} from "./telegram-directory.mjs";
 import {telegramDirectory} from "./telegram-directory-data.mjs";
 import {providerIcon} from "./vacancy-cards.mjs";
-import {companyBoardExamples, scheduledProviderNames} from "./vacancy-providers.mjs";
+import {catalogExamples, companyBoardExamples, scheduledProviderNames} from "./vacancy-providers.mjs";
 
 function logo(id) {
   const mark = element("span", null, "directory-logo directory-logo-" + id);
   mark.setAttribute("aria-hidden", "true");
   if (id === "own" || id === "custom") mark.append(directoryIcon("link"));
-  else if (id === "himalayas") mark.append(directoryIcon(id));
   else if (id === "wwr") mark.textContent = "W";
   else if (companyBoardExamples[id]) mark.textContent = scheduledProviderNames[id][0];
-  else mark.append(providerIcon(id));
+  else mark.append(providerIcon(id === "himalayas-rss" ? "himalayas" : id));
   return mark;
 }
 
@@ -26,11 +25,11 @@ export function renderSourceDirectory(context) {
   const feedLabel = tr("RSS-лента", "RSS feed");
   const count = telegramDirectory.length;
   const providers = [
-    ...["hh", "linkedin", "geekjob", "getmatch", "talanto"].map(id =>
+    ...["hh", "linkedin", ...Object.keys(catalogExamples)].map(id =>
       ({id, group: "sites", name: scheduledProviderNames[id], type: tr("Сайт вакансий", "Job site")})),
     {id: "telegram", group: "telegram", name: "Telegram", type: tr("Каналов · " + count, count + " channels")},
     {id: "wwr", group: "feeds", name: "We Work Remotely", type: feedLabel},
-    {id: "himalayas", group: "feeds", name: "Himalayas", type: feedLabel},
+    {id: "himalayas-rss", group: "feeds", name: "Himalayas", type: feedLabel},
     {id: "custom", group: "feeds", name: tr("Своя лента", "Custom feed"), type: "RSS, Atom, JobPosting"},
     ...Object.keys(companyBoardExamples).map(id =>
       ({id, group: "companies", name: scheduledProviderNames[id], type: tr("Страницы компаний", "Company job boards")})),

@@ -151,6 +151,7 @@ pub(crate) struct Work {
     pub resume: String,
     pub account_id: String,
     pub letter_provider: Option<crate::ai::Provider>,
+    include_cases: bool,
     revision: i64,
     collection: String,
     resume_id: i64,
@@ -175,7 +176,8 @@ impl Work {
 pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
     Ok(conn.query_row(
         "SELECT j.post_url,j.title,j.description,d.body,r.account_id,r.letter_provider,r.revision,
-                cs.revision,d.id,c.id FROM telegram_apply_rule r
+                cs.revision,d.id,c.id,coalesce(json_extract(r.filters,'$.includeCases'),0)
+         FROM telegram_apply_rule r
          JOIN document_version d ON d.id=r.resume_id
          JOIN telegram_apply_job j ON j.status='queued'
          JOIN telegram_apply_channel a ON a.channel_id=j.channel_id
@@ -187,7 +189,7 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
          ORDER BY j.rowid LIMIT 1",[],|r|Ok(Work {
             post_url:r.get(0)?,title:r.get(1)?,description:r.get(2)?,resume:r.get(3)?,
             account_id:r.get(4)?,letter_provider:r.get(5)?,revision:r.get(6)?,collection:r.get(7)?,
-            resume_id:r.get(8)?,channel_id:r.get(9)?,
+            resume_id:r.get(8)?,channel_id:r.get(9)?,include_cases:r.get(10)?,
         })).optional()?)
 }
 
@@ -206,11 +208,11 @@ pub(crate) fn prepare_letter(
     conn: &mut Connection,
     work: &Work,
     recipient: &str,
-) -> Result<super::workspace::Profile> {
+) -> Result<crate::apply_letter::Candidate> {
     if !check(conn, work, recipient, false)? {
         return Err("Application no longer eligible".into());
     }
-    super::workspace::get_profile(conn)
+    crate::apply_letter::Candidate::read(conn, &work.draft(), work.include_cases)
 }
 
 fn check(conn: &mut Connection, work: &Work, recipient: &str, reserve: bool) -> Result<bool> {

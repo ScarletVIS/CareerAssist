@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {createDocumentWorkspace} from "../../desktop/components/document-workspace.mjs";
 import {bindProvider, createAiDraft, createRewriteState} from "../../desktop/components/ai-draft.mjs";
 
 class Control extends EventTarget {
@@ -21,7 +22,7 @@ function controls() {
   );
 }
 
-function editor(respond, lang = "en", aiPreferences = {provider: "codex"}, state = createRewriteState(), initial) {
+function editor(respond, lang = "en", aiPreferences = {provider: "codex"}, state = createRewriteState(), initial, options = {}) {
   const draft = new Control("textarea");
   draft.value = initial ?? "  Example project\nCompleted in 3 days.";
   const calls = [];
@@ -30,7 +31,7 @@ function editor(respond, lang = "en", aiPreferences = {provider: "codex"}, state
   let parts;
   try {
     globalThis.document = {createElement: tag => new Control(tag)};
-    parts = createAiDraft(draft, {lang, aiPreferences, signal: view.signal, isCurrent: () => !view.signal.aborted, invoke(name, args) {
+    parts = createAiDraft(draft, {...options, lang, aiPreferences, signal: view.signal, isCurrent: () => !view.signal.aborted, invoke(name, args) {
       calls.push([name, args]);
       return respond(name, args);
     }}, state);
@@ -259,4 +260,85 @@ test("Russian provider errors remain in the editor alongside the original draft"
   assert.equal(nodes.draft.value, draft);
   assert.equal(nodes.result.hidden, true);
   assert.equal(calls.length, 1);
+});
+
+const resume = {
+  body: "Примеры из опыта\n\nМониторинг\nСнизил нагрузку до 30%.\n\nСборки\nНастроил два раннера в GitLab.",
+  kind: "resume", sources: [{id: 2, title: "Мониторинг"}, {id: 3, title: "Сборки"}],
+};
+
+test("a partial edit identifies the skipped case, persists only the safe result and restores the reason in the active language", async () => {
+  const storage = new Map();
+  const cache = {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value)};
+  const state = createDocumentWorkspace(cache).open(1);
+  state.editor = {...resume, step: "text", rewrite: createRewriteState(resume.body)};
+  const {nodes, calls} = editor((name, args) => args.text.replace("30%", "99% PRIVATE").replace("Настроил", "Подключил"),
+    "ru", undefined, state.editor.rewrite, resume.body, {...resume, onChange: () => state.persist()});
+  await nodes.request.onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(nodes.draft.value, resume.body);
+  assert.equal(nodes.result.hidden, false);
+  assert.equal(nodes.proposal.textContent, resume.body.replace("Настроил", "Подключил"));
+  assert.equal(nodes.status.attributes["data-state"], "warning");
+  assert.match(nodes.status.textContent, /Часть правок.*Мониторинг.*Числа/s);
+  assert.doesNotMatch([...storage.values()].join(""), /PRIVATE|99%|Часть правок/);
+  const record = createDocumentWorkspace(cache).open(1).editor;
+  const reopened = editor(() => assert.fail("Unrequested retry"), "en", undefined, record.rewrite, record.body, record);
+  assert.match(reopened.nodes.status.textContent, /Some edits.*Мониторинг.*Numbers/s);
+  reopened.nodes.apply.onclick();
+  assert.equal(reopened.nodes.draft.value, resume.body.replace("Настроил", "Подключил"));
+  assert.equal(reopened.nodes.result.hidden, true);
+  assert.doesNotMatch(reopened.nodes.status.textContent, /Мониторинг/);
+});
+
+test("a rejected answer and an unchanged answer get distinct visible outcomes, never an old proposal", async () => {
+  const responses = [
+    text => text.replace("Настроил", "Подключил"),
+    () => "Ответ без меток",
+    text => text.replace("два раннера", "два   раннера"),
+    () => { throw Error("Provider offline"); },
+  ];
+  const {nodes, calls} = editor((name, args) => responses.shift()(args.text), "ru", undefined,
+    createRewriteState(), resume.body, resume);
+  await nodes.request.onclick();
+  assert.equal(nodes.result.hidden, false);
+  await nodes.request.onclick();
+  assert.equal(nodes.result.hidden, true);
+  assert.equal(nodes.proposal.textContent, "");
+  assert.match(nodes.status.textContent, /Черновик остался без изменений.*Мониторинг.*Сборки.*сопоставить/s);
+  await nodes.request.onclick();
+  assert.equal(nodes.result.hidden, true);
+  assert.match(nodes.status.textContent, /ИИ вернул текст без изменений/);
+  await nodes.request.onclick();
+  assert.equal(nodes.status.attributes["data-state"], "error");
+  assert.match(nodes.status.textContent, /offline/);
+  assert.equal(nodes.draft.value, resume.body);
+  assert.equal(calls.length, 4);
+});
+
+test("the pending button shows progress and editing while the model works prevents scrolling and stale suggestions", async () => {
+  let resolve;
+  const {nodes} = editor(() => new Promise(done => { resolve = done; }));
+  nodes.draft.ownerDocument = {body: {}, activeElement: nodes.draft};
+  nodes.status.scrollIntoView = () => assert.fail("Do not move the viewport while typing");
+  const pending = nodes.request.onclick();
+  assert.equal(nodes.request.disabled, true);
+  assert.equal(nodes.request.textContent, "Preparing an edit…");
+  nodes.draft.value = "Now editing";
+  nodes.draft.dispatchEvent(new Event("input"));
+  resolve("A late reply");
+  await pending;
+  assert.equal(nodes.request.disabled, false);
+  assert.equal(nodes.result.hidden, true);
+  assert.equal(nodes.request.textContent, "Suggest an edit with AI");
+  assert.match(nodes.status.textContent, /draft has changed/);
+});
+
+test("a letter compares the final suggestion after local motivation restoration", async () => {
+  const draft = "Здравствуйте!\n\nОткликаюсь на вакансию разработчика.\n\nМеня интересует развитие API.\n\nНастроил тесты.";
+  const {nodes} = editor(() => draft.replace("Меня интересует развитие API.\n\n", ""), "ru", undefined,
+    createRewriteState(), draft, {kind: "letter", job: {title: "Разработчик"}});
+  await nodes.request.onclick();
+  assert.equal(nodes.result.hidden, true);
+  assert.match(nodes.status.textContent, /без изменений/);
 });

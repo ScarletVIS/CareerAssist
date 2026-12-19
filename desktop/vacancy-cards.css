@@ -209,6 +209,8 @@ button.vacancy-skill-chip[data-matched]:hover,
   clip-path: polygon(0 36%, 100% 0, 77% 100%, 49% 73%, 34% 90%, 34% 63%, 83% 17%, 29% 52%);
 }
 .vacancy-source-mark[data-source-icon="hh"] { background: var(--vacancy-hh-fill); color: var(--vacancy-hh-ink); }
+.vacancy-source-mark[data-source-icon="himalayas"] { background: #3f3d66; color: #d0c4ff; }
+.vacancy-source-mark[data-source-icon="himalayas"] svg { width: 75%; height: 75%; }
 .vacancy-source-mark[data-source-icon="getmatch"],
 .vacancy-source-mark[data-source-icon="geekjob"],
 .vacancy-source-mark[data-source-icon="talanto"],

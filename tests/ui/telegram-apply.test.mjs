@@ -19,7 +19,7 @@ test("Telegram and employer websites enable and pause independently, retaining u
   await flow.button("Enable automatic submissions").onclick();
   assert.deepEqual(actions, [["telegram_apply_save", {rule: {
     enabled: true, channelIds: [17], resumeId: 3, dailyLimit: 7, letterProvider: "codex",
-    filters: {minMatch: 0, keySkills: [], exclude: []},
+    filters: {minMatch: 0, keySkills: [], exclude: [], includeCases: false},
   }}]]);
   assert.equal(pause("external"), undefined);
   const websites = open("external");

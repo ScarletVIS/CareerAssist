@@ -4,6 +4,7 @@ export const scheduledProviderNames = {
   geekjob: "GeekJob",
   getmatch: "getmatch",
   talanto: "Talanto",
+  himalayas: "Himalayas",
   telegram: "Telegram",
   greenhouse: "Greenhouse",
   lever: "Lever",
@@ -14,6 +15,7 @@ export const catalogExamples = {
   geekjob: "https://geekjob.ru/vacancies",
   getmatch: "https://getmatch.ru/vacancies",
   talanto: "https://talanto.work/",
+  himalayas: "https://himalayas.app/jobs",
 };
 
 export const companyBoardExamples = {

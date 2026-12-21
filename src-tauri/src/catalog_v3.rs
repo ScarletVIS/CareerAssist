@@ -1,9 +1,10 @@
-//! Explicit, session-only vacancy sharing on a local API v3 pilot.
+//! Explicit vacancy sharing on a local API v3 pilot.
 //! Neither v2 credentials nor collection IDs are part of the wire protocol.
 mod auth;
 pub(crate) mod background;
 pub(crate) mod card;
 mod sources;
+mod storage;
 use card::Card;
 pub(crate) fn public_link(raw: &str) -> Option<(&'static str, String)> {
     sources::public_link(raw)
@@ -32,6 +33,7 @@ type PendingLogin = std::sync::Mutex<Option<(String, tokio::sync::watch::Sender<
 
 pub(crate) struct Pilot {
     pending_login: PendingLogin,
+    remembered: Mutex<Option<storage::Slot>>,
     base: Option<String>,
     // Serialize writes and revocation. Never hold a SQLite guard across HTTP.
     session: Mutex<Option<Installation>>,
@@ -66,6 +68,7 @@ impl Installation {
 pub(crate) struct Status {
     available: bool,
     connected: bool,
+    remembered: bool,
     automatic: bool,
     enabled: bool,
 }
@@ -306,6 +309,7 @@ impl Pilot {
         Self {
             base,
             pending_login: Default::default(),
+            remembered: Default::default(),
             session: Mutex::new(None),
         }
     }
@@ -331,6 +335,7 @@ impl Pilot {
         let response = send(request, StatusCode::OK).await;
         if matches!(response, Err(UNAUTHORIZED)) || !authorized(session, db) {
             *session = None;
+            let _ = self.forget().await;
             return Err(UNAUTHORIZED);
         }
         response
@@ -447,14 +452,7 @@ impl Pilot {
 
 #[tauri::command]
 pub(crate) async fn catalog_v3_status(pilot: State<'_, Pilot>, db: Db<'_>) -> Result<Status> {
-    let mut session = pilot.session.lock().await;
-    let connected = authorized(&mut session, &db);
-    Ok(Status {
-        available: pilot.base.is_some(),
-        connected,
-        enabled: session.as_ref().is_some_and(|s| s.enabled),
-        automatic: session.as_ref().is_some_and(|s| s.automatic.is_some()),
-    })
+    pilot.status(&db).await
 }
 
 #[tauri::command]

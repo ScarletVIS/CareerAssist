@@ -691,7 +691,7 @@ test("v3 requires website sign-in before showing anything and removes all data a
   await ui.click("Выйти из каталога");
   assert.ok(ui.find("Войти через сайт"));
   assert.ok(!ui.find(fullCard.title));
-  assert.ok(ui.find("Вы вышли на устройстве. Сайт не подтвердил выход."));
+  assert.ok(ui.find("Вы вышли на устройстве. Проверьте подключение в аккаунте на сайте."));
 });
 
 test("v3 automatic sharing requires an extra checkbox, syncs immediately and stops on disable", async t => {
@@ -746,4 +746,36 @@ test("v3 blocks parsing a legacy link during automatic exchange, sync and transi
   }
   ui.click("Open import form");
   assert.deepEqual(ui.imports, [["hh",link.url]]);
+});
+
+test("v3 can retry a saved sign-in without launching the browser or enabling publishing", async () => {
+  let online = false;
+  const ui = await v3Screen(name => {
+    assert.equal(name, "catalog_v3_list");
+    return {data:[],nextCursor:null};
+  }, "en", () => ({available:true,connected:online,remembered:true,enabled:false,automatic:false}));
+  assert.ok(ui.find("Retry connection"));
+  assert.ok(!ui.find("Community vacancies"));
+  online = true;
+  await ui.click("Retry connection");
+  assert.ok(ui.find("Allow for this session"));
+  assert.ok(ui.find("Enable automatic exchange").disabled);
+  assert.ok(ui.find("Sign-in is saved on this device. Allow publishing again after restarting."));
+  assert.deepEqual(ui.calls.map(([name])=>name), ["catalog_v3_status","catalog_v3_status","catalog_v3_list"]);
+});
+
+test("v3 forgets offline sign-in before restoring a backup", async () => {
+  const ui = await v3Screen(name => assert.equal(name, "catalog_v3_logout"), "ru",
+    () => ({available:true,connected:false,remembered:true,enabled:false,automatic:false}));
+  await ui.v3.prepareRestore();
+  assert.ok(!ui.v3.remembered);
+  assert.ok(ui.find("Войти через сайт"));
+  assert.deepEqual(ui.calls.map(([name])=>name), ["catalog_v3_status","catalog_v3_logout"]);
+});
+
+test("a local sign-out failure directs the user to device revocation", async () => {
+  const ui = await v3Screen(() => { throw "storage"; }, "en",
+    () => ({available:true,connected:false,remembered:true}));
+  await ui.click("Sign out of catalog");
+  assert.ok(ui.find("Could not remove the saved sign-in. Disconnect this app from your account on the website."));
 });

@@ -27,8 +27,14 @@ export async function renderCatalogV3(context) {
   const error = element("p", null, "workspace-error");
   status.setAttribute("role", "status");
   error.setAttribute("role", "alert");
-  const access = button("", () => state.connected || state.signingIn ? state.logout() : state.login(lang));
-  controls.append(heading, access);
+  const access = button("", () => state.connected || state.remembered || state.signingIn ? state.logout() : state.login(lang));
+  const retry = button(tr("Повторить проверку", "Retry connection"), async () => {
+    retry.disabled = true;
+    try { await state.refresh(); }
+    catch { state.error = "connection"; }
+    finally { state.changed?.(); }
+  });
+  controls.append(heading, retry, access);
   account.append(controls, status, error);
   const cards = element("section", null, "catalog-panel");
   panel.append(account, cards);
@@ -36,10 +42,20 @@ export async function renderCatalogV3(context) {
   state.changed = () => {
     if (!isCurrent()) return;
     heading.textContent = state.connected ? tr("Вход выполнен", "Signed in") : tr("Вход в каталог", "Sign in to the catalog");
-    access.textContent = state.connected ? tr("Выйти из каталога", "Sign out of catalog")
+    retry.hidden = state.connected || !state.remembered;
+    retry.disabled = state.changing;
+    access.textContent = state.connected || state.remembered ? tr("Выйти из каталога", "Sign out of catalog")
       : state.signingIn ? tr("Отменить вход", "Cancel sign-in") : tr("Войти через сайт", "Sign in via website");
     access.disabled = state.changing;
-    status.textContent = state.connected ? "" : state.signingIn ? tr("Подтвердите вход в браузере.", "Confirm sign-in in your browser.")
+    status.textContent = state.connected
+      ? state.remembered
+        ? tr("Вход сохранён на этом устройстве. После перезапуска публикацию нужно разрешить снова.",
+          "Sign-in is saved on this device. Allow publishing again after restarting.")
+        : tr("Вход действует до закрытия приложения. Не удалось сохранить его в системном хранилище.",
+          "Sign-in lasts until you close the app. It could not be saved in the system keychain.")
+      : state.remembered ? tr("Не удалось проверить сохранённый вход. Проверьте подключение и доступ к системному хранилищу.",
+        "Could not verify your saved sign-in. Check your connection and system keychain.")
+      : state.signingIn ? tr("Подтвердите вход в браузере.", "Confirm sign-in in your browser.")
       : tr("Войдите, чтобы просматривать и добавлять вакансии. Публикация и автообмен включаются отдельно.",
         "Sign in to browse and import vacancies. Publishing and automatic exchange require separate consent.");
     const errors = {
@@ -49,7 +65,10 @@ export async function renderCatalogV3(context) {
       login_cancelled: tr("Вход отменён.", "Sign-in cancelled."),
       stop_failed: tr("Автообмен остановлен на устройстве. Не удалось подтвердить отключение на сайте.",
         "Automatic exchange stopped on this device. The site did not confirm disconnection."),
-      logout_unconfirmed: tr("Вы вышли на устройстве. Сайт не подтвердил выход.", "Signed out locally. The site did not confirm sign-out."),
+      storage: tr("Не удалось удалить сохранённый вход. Отключите приложение в аккаунте на сайте.",
+        "Could not remove the saved sign-in. Disconnect this app from your account on the website."),
+      logout_unconfirmed: tr("Вы вышли на устройстве. Проверьте подключение в аккаунте на сайте.",
+        "Signed out locally. Check connected apps in your account on the website."),
       consent_required: tr("Разрешите публикацию для этого сеанса.", "Allow publishing for this session."),
       v2_active: tr("Сначала остановите обмен jobAssist в настройках.", "Stop jobAssist exchange in Settings first."),
       cursor_expired: tr("Автообмен остановлен. Включите его снова для обновления каталога.",

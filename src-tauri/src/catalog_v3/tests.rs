@@ -163,13 +163,14 @@ async fn cancelling_login_drops_callback_and_keeps_catalog_locked() {
         base: Some("http://127.0.0.1:18431/api/v3".into()),
         session: Mutex::new(None),
         pending_login: Default::default(),
+        remembered: Default::default(),
     };
     assert_eq!(pilot.list(&db, None).await.err(), Some(UNAUTHORIZED));
     assert_eq!(pilot.enable(&db, true).await, Err(UNAUTHORIZED));
     let launched = tokio::sync::Notify::new();
     let login = pilot.login(&db, true, async |url: &str| {
         let url = reqwest::Url::parse(url).unwrap();
-        assert_eq!(url.path(), "/connect");
+        assert_eq!(url.path(), "/account/connect");
         let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(fields["lang"], "en");
         assert_eq!(fields["desktop_state"].len(), 43);
@@ -197,19 +198,36 @@ async fn browser(raw: &str) -> std::result::Result<(), String> {
         .ok_or(failed)?
         .1;
     let client = client()?;
-    let html = send(client.get(raw), StatusCode::OK).await?;
-    let request = std::str::from_utf8(&html)
-        .ok()
-        .and_then(|h| h.split_once(r#"name="request" value=""#))
-        .and_then(|(_, tail)| tail.split_once('"'))
-        .map(|(value, _)| value)
-        .ok_or(failed)?;
+    let page = client.get(raw).send().await.map_err(|_| failed)?;
+    let cookie = page
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split_once(';'))
+        .ok_or(failed)?
+        .0
+        .to_owned();
+    let html = page.text().await.map_err(|_| failed)?;
+    let field = |name: &str| {
+        let pattern = format!(r#"name="{name}" value=""#);
+        html.split_once(&pattern)
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or(failed)
+    };
+    let request = field("request")?;
+    let csrf = field("csrf")?;
     let login = std::env::var("CAREERASSIST_TEST_LOGIN").map_err(|_| failed)?;
     let password = std::env::var("CAREERASSIST_TEST_PASSWORD").map_err(|_| failed)?;
     let response = client
-        .post(format!("{}/connect", url.origin().ascii_serialization()))
+        .post(format!(
+            "{}/account/connect",
+            url.origin().ascii_serialization()
+        ))
+        .header("cookie", cookie)
         .form(&[
             ("request", request),
+            ("csrf", csrf),
             ("login", &login),
             ("password", &password),
             ("approve", "yes"),
@@ -268,6 +286,13 @@ async fn live() {
     let path = dir.path().join("reader.sqlite");
     let second = Collection::new(store::open(&path).unwrap());
     reader.login(&second, false, browser).await.unwrap();
+    assert!(reader.status(&second).await.unwrap().remembered);
+    reader.enable(&second, true).await.unwrap();
+    drop(reader);
+    let reader = Pilot::from_env();
+    let restored = reader.status(&second).await.unwrap();
+    assert!(restored.connected && restored.remembered);
+    assert!(!restored.enabled && !restored.automatic);
     let page = reader.list(&second, None).await.unwrap();
     let Some(Listing::Full(entry)) = page
         .data
@@ -309,6 +334,7 @@ async fn live() {
     writer.list(&db, None).await.unwrap();
     writer.logout().await.unwrap();
     reader.logout().await.unwrap();
+    assert!(!Pilot::from_env().status(&second).await.unwrap().connected);
     assert_eq!(writer.list(&db, None).await.err(), Some(UNAUTHORIZED));
     let mut conn = second.into_inner().unwrap();
     assert_eq!(
@@ -333,6 +359,7 @@ async fn restored_backup_never_inherits_write_consent() {
     let pilot = Pilot {
         base: None,
         pending_login: Default::default(),
+        remembered: Default::default(),
         session: Mutex::new(Some(Installation::test(original.clone()))),
     };
     assert!(authorized(&mut *pilot.session.lock().await, &db));

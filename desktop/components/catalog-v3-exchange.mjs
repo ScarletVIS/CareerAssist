@@ -9,7 +9,7 @@ export function catalogV3Exchange(invoke) {
   const v2 = catalogExchange(invoke);
   let timer, pending, login, change, revision = 0, statusRequest = 0;
   const state = {
-    available:false, connected:false, enabled:false, automatic:false,
+    available:false, connected:false, remembered:false, enabled:false, automatic:false,
     running:false, changing:false, signingIn:false, error:null, result:null, retryAt:0,
     async refresh(afterLogin = false) {
       if (state.changing || (state.signingIn && !afterLogin)) return;
@@ -19,9 +19,11 @@ export function catalogV3Exchange(invoke) {
       state.available = status.available;
       if (!status.available || !status.connected) {
         clearSession(state.connected ? "unauthorized" : state.error);
+        state.remembered = Boolean(status.available && status.remembered);
         return;
       }
       state.connected = true;
+      state.remembered = Boolean(status.remembered);
       state.enabled = status.enabled;
       const resume = state.enabled && status.automatic;
       if (!resume) stopTimer();
@@ -56,7 +58,7 @@ export function catalogV3Exchange(invoke) {
       return transition(async () => {
         clearSession(null);
         try { await invoke("catalog_v3_logout"); }
-        catch { state.error = "logout_unconfirmed"; }
+        catch (cause) { state.error = String(cause) === "storage" ? "storage" : "logout_unconfirmed"; }
         await Promise.all([cancelledLogin, pending]);
       });
     },
@@ -130,7 +132,7 @@ export function catalogV3Exchange(invoke) {
     },
     async prepareRestore() {
       await change;
-      if (state.connected || state.signingIn) await state.logout();
+      if (state.connected || state.remembered || state.signingIn) await state.logout();
       await pending;
     },
   };
@@ -144,7 +146,7 @@ export function catalogV3Exchange(invoke) {
   }
   function clearSession(reason) {
     stopTimer();
-    state.signingIn = state.connected = state.enabled = false;
+    state.signingIn = state.connected = state.remembered = state.enabled = false;
     state.error = reason;
     state.result = null;
   }

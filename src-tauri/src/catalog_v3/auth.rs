@@ -17,7 +17,7 @@ struct Credentials {
 const FAILED: &str = "login_failed";
 const CANCELLED: &str = "login_cancelled";
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         write!(out, "{byte:02x}").expect("writing to a String");
@@ -25,13 +25,13 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(super) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(|_| "unavailable")?;
     Ok(bytes)
 }
 
-fn valid_secret(s: &str) -> bool {
+pub(super) fn valid_secret(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
@@ -108,14 +108,15 @@ impl Pilot {
         collection: String,
         english: bool,
         launch: impl AsyncFnOnce(&str) -> std::result::Result<(), String>,
-    ) -> Result<Installation> {
+    ) -> Result<(Installation, [u8; 32])> {
         let base = self.base()?;
         let origin = base.strip_suffix("/api/v3").ok_or("unavailable")?;
-        let key = Ed25519KeyPair::from_seed_unchecked(&random::<32>()?).map_err(|_| FAILED)?;
+        let seed = random::<32>()?;
+        let key = Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| FAILED)?;
         let public = hex(key.public_key().as_ref());
         let (code, verifier) = login::browser_ticket_at(
             english,
-            &format!("{origin}/connect"),
+            &format!("{origin}/account/connect"),
             &[
                 ("desktop_key", &public),
                 ("lang", if english { "en" } else { "ru" }),
@@ -150,7 +151,7 @@ impl Pilot {
         if !valid_secret(&user.token) || !user.active() {
             return Err(INVALID);
         }
-        Ok(user)
+        Ok((user, seed))
     }
 
     pub(super) async fn login(
@@ -183,8 +184,13 @@ impl Pilot {
             }
             *pending = None;
         }
-        let user = result?;
+        let (user, seed) = result?;
         if user.collection != revision(db)? {
+            return Err(UNAUTHORIZED);
+        }
+        self.remember(db, &user, seed).await;
+        if user.collection != revision(db)? {
+            let _ = self.forget().await;
             return Err(UNAUTHORIZED);
         }
         *session = Some(user);
@@ -192,16 +198,24 @@ impl Pilot {
     }
 
     pub(super) async fn logout(&self) -> Result<()> {
-        let old = {
+        let (old, removed) = {
             let mut session = self.session.lock().await;
             *self.pending_login.lock().map_err(|_| FAILED)? = None;
-            session.take()
+            (session.take(), self.forget().await)
         };
-        let Some(old) = old else { return Ok(()) };
+        let Some(old) = old else {
+            return if removed? {
+                Err("logout_unconfirmed")
+            } else {
+                Ok(())
+            };
+        };
         let request = self.signed(&old, Method::DELETE, "/installations/current", None)?;
-        match send(request, StatusCode::NO_CONTENT).await {
+        let response = send(request, StatusCode::NO_CONTENT).await;
+        removed?;
+        match response {
             Ok(_) | Err(UNAUTHORIZED) => Ok(()),
-            Err(reason) => Err(reason),
+            Err(_) => Err("logout_unconfirmed"),
         }
     }
 }
@@ -217,6 +231,7 @@ mod tests {
             base: Some("http://127.0.0.1:18431/api/v3".into()),
             session: Mutex::new(None),
             pending_login: Default::default(),
+            remembered: Default::default(),
         };
         let user = Installation::test("profile".into());
         let public = UnparsedPublicKey::new(&ED25519, user.key.public_key().as_ref());

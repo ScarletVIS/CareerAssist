@@ -156,6 +156,84 @@ fn pin_origin_and_reject_untrusted_responses() {
 }
 
 #[tokio::test]
+async fn cancelling_login_drops_callback_and_keeps_catalog_locked() {
+    let (conn, _) = intake(URL);
+    let db = Collection::new(conn);
+    let pilot = Pilot {
+        base: Some("http://127.0.0.1:18431/api/v3".into()),
+        session: Mutex::new(None),
+        pending_login: Default::default(),
+    };
+    assert_eq!(pilot.list(&db, None).await.err(), Some(UNAUTHORIZED));
+    assert_eq!(pilot.enable(&db, true).await, Err(UNAUTHORIZED));
+    let launched = tokio::sync::Notify::new();
+    let login = pilot.login(&db, true, async |url: &str| {
+        let url = reqwest::Url::parse(url).unwrap();
+        assert_eq!(url.path(), "/connect");
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["lang"], "en");
+        assert_eq!(fields["desktop_state"].len(), 43);
+        assert_eq!(fields["desktop_challenge"].len(), 43);
+        assert_eq!(fields["desktop_key"].len(), 64);
+        assert_eq!(fields.len(), 5);
+        launched.notify_one();
+        Ok(())
+    });
+    let cancel = async {
+        launched.notified().await;
+        pilot.logout().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(login, cancel);
+    assert_eq!(result, Err("login_cancelled"));
+    assert!(pilot.session.lock().await.is_none());
+}
+
+async fn browser(raw: &str) -> std::result::Result<(), String> {
+    let failed = "test browser login failed";
+    let url = reqwest::Url::parse(raw).map_err(|_| failed)?;
+    let port = url
+        .query_pairs()
+        .find(|(key, _)| key == "desktop_port")
+        .ok_or(failed)?
+        .1;
+    let client = client()?;
+    let html = send(client.get(raw), StatusCode::OK).await?;
+    let request = std::str::from_utf8(&html)
+        .ok()
+        .and_then(|h| h.split_once(r#"name="request" value=""#))
+        .and_then(|(_, tail)| tail.split_once('"'))
+        .map(|(value, _)| value)
+        .ok_or(failed)?;
+    let login = std::env::var("CAREERASSIST_TEST_LOGIN").map_err(|_| failed)?;
+    let password = std::env::var("CAREERASSIST_TEST_PASSWORD").map_err(|_| failed)?;
+    let response = client
+        .post(format!("{}/connect", url.origin().ascii_serialization()))
+        .form(&[
+            ("request", request),
+            ("login", &login),
+            ("password", &password),
+            ("approve", "yes"),
+            ("lang", "ru"),
+        ])
+        .send()
+        .await
+        .map_err(|_| failed)?;
+    if response.status() != StatusCode::SEE_OTHER {
+        return Err(failed.into());
+    }
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|h| h.to_str().ok())
+        .ok_or(failed)?;
+    if !location.starts_with(&format!("http://127.0.0.1:{port}/careerassist/callback?")) {
+        return Err(failed.into());
+    }
+    send(client.get(location), StatusCode::OK).await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "Requires a fresh local jobAssist API v3, set CAREERASSIST_CATALOG_V3_URL"]
 async fn live() {
     let (mut conn, id) = intake(URL);
@@ -167,6 +245,11 @@ async fn live() {
     assert_eq!(
         writer.share(&db, id, &card, true).await.err(),
         Some(UNAUTHORIZED)
+    );
+    writer.login(&db, false, browser).await.unwrap();
+    assert_eq!(
+        writer.share(&db, id, &card, true).await.err(),
+        Some("consent_required")
     );
     writer.enable(&db, true).await.unwrap();
     assert_eq!(
@@ -181,7 +264,11 @@ async fn live() {
     );
     let ack = writer.share(&db, id, &card, true).await.unwrap();
     assert_eq!(ack.status, "created");
-    let page = reader.list(None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader.sqlite");
+    let second = Collection::new(store::open(&path).unwrap());
+    reader.login(&second, false, browser).await.unwrap();
+    let page = reader.list(&second, None).await.unwrap();
     let Some(Listing::Full(entry)) = page
         .data
         .into_iter()
@@ -194,15 +281,6 @@ async fn live() {
     let retry = writer.share(&db, id, &card, true).await.unwrap();
     assert_eq!(retry.id, ack.id);
     assert_eq!(retry.status, ack.status);
-    writer.disable().await.unwrap();
-    assert_eq!(
-        writer.share(&db, id, &card, true).await.err(),
-        Some(UNAUTHORIZED)
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("reader.sqlite");
-    let second = Collection::new(store::open(&path).unwrap());
     let saved = reader.import(&second, entry.clone()).await.unwrap();
     assert!(!saved.existing);
     drop(second);
@@ -221,6 +299,17 @@ async fn live() {
     let again = reader.import(&second, entry).await.unwrap();
     assert!(again.existing);
     assert_eq!(again.id, saved.id);
+    reader.enable(&second, true).await.unwrap();
+    background::live(&writer, &db, &reader, &second).await;
+    writer.disable().await.unwrap();
+    assert_eq!(
+        writer.share(&db, id, &card, true).await.err(),
+        Some("consent_required")
+    );
+    writer.list(&db, None).await.unwrap();
+    writer.logout().await.unwrap();
+    reader.logout().await.unwrap();
+    assert_eq!(writer.list(&db, None).await.err(), Some(UNAUTHORIZED));
     let mut conn = second.into_inner().unwrap();
     assert_eq!(
         store::job(&mut conn, saved.id).unwrap().title,
@@ -243,12 +332,8 @@ async fn restored_backup_never_inherits_write_consent() {
     let original = revision(&db).unwrap();
     let pilot = Pilot {
         base: None,
-        session: Mutex::new(Some(Installation {
-            token: "test".into(),
-            expires_at: u64::MAX,
-            nonce: [0; 32],
-            collection: original.clone(),
-        })),
+        pending_login: Default::default(),
+        session: Mutex::new(Some(Installation::test(original.clone()))),
     };
     assert!(authorized(&mut *pilot.session.lock().await, &db));
     store::backup::restore(&mut db.lock().unwrap(), &backup).unwrap();

@@ -7,6 +7,60 @@ use crate::catalog_v3::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+fn confirmed_day(tx: &Transaction<'_>, id: i64, raw: &str) -> Result<Option<String>> {
+    // Include only the source's confirmed day. Discovery dates can disclose user activity.
+    let key = crate::catalog_identity::url_key(raw).ok_or("missing key")?;
+    Ok(tx.query_row(
+        "SELECT MAX(day) FROM vacancy_publication
+         WHERE vacancy_id=?1 AND confirmed=1 AND source=?2",
+        params![id, key],
+        |r| r.get(0),
+    )?)
+}
+
+// Consent to automatic exchange covers only an unchanged source posting.
+// The fit_vacancy editor has no immutable source snapshot, so even seemingly
+// public details such as a city must stay in the manual preview.
+pub(crate) fn automatic_snapshot(tx: &Transaction<'_>, id: i64) -> Result<Option<Card>> {
+    let mut query = tx.prepare_cached(
+        "SELECT i.url, i.title, i.company, i.description, i.skills
+         FROM vacancy_intake i JOIN vacancy v ON v.id=i.vacancy_id
+         WHERE i.vacancy_id=?1 AND i.title=v.title AND i.company=v.company
+           AND i.reviewed_url IS NULL AND i.reviewed_description IS NULL",
+    )?;
+    let mut rows = query.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let raw: String = row.get(0)?;
+    let Some((source, url)) = public_link(&raw) else {
+        return Ok(None);
+    };
+    // Draft::normalized stores sorted, unique, lowercase labels. Compare the
+    // same keys, never the user's preferred spelling in the skill directory.
+    let skills: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
+    let current = tx
+        .prepare_cached(
+            "SELECT s.normalized FROM vacancy_skill vs JOIN skill s ON s.id=vs.skill_id
+         WHERE vs.vacancy_id=?1 ORDER BY s.normalized",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    if current != skills {
+        return Ok(None);
+    }
+    Ok(Some(Card {
+        source: source.to_owned(),
+        url,
+        title: row.get(1)?,
+        company: row.get(2)?,
+        description: row.get(3)?,
+        skills,
+        published_at: confirmed_day(tx, id, &raw)?,
+        details: Details::default(),
+    }))
+}
+
 pub(crate) fn snapshot(tx: &Transaction<'_>, id: i64) -> Result<Card> {
     // A replacement URL must never turn an unsupported origin into a public one.
     let (raw, reviewed, description): (String, String, String) = tx.query_row(
@@ -21,14 +75,7 @@ pub(crate) fn snapshot(tx: &Transaction<'_>, id: i64) -> Result<Card> {
     }
     let (source, url) = link;
     let job = read_jobs(tx, Some(id))?.pop().ok_or("missing job")?;
-    // Include only the source's confirmed day. Discovery dates can disclose user activity.
-    let key = crate::catalog_identity::url_key(&raw).ok_or("missing key")?;
-    let published_at = tx.query_row(
-        "SELECT MAX(day) FROM vacancy_publication
-         WHERE vacancy_id=?1 AND confirmed=1 AND source=?2",
-        params![id, key],
-        |r| r.get(0),
-    )?;
+    let published_at = confirmed_day(tx, id, &raw)?;
     let (conditions, employment_type): (String, Option<String>) = tx
         .query_row(
             "SELECT conditions, employment_type FROM fit_vacancy WHERE vacancy_id=?1",
@@ -96,6 +143,24 @@ fn save_details(tx: &Transaction<'_>, id: i64, card: &Card) -> Result<()> {
     fit::save_vacancy_details(tx, id, &details, Some(&requirements))
 }
 
+// These identity conflicts cannot be resolved by replaying a changes page.
+// Only this error can be skipped. SQLite and collection failures must retry.
+#[derive(Debug)]
+pub(crate) enum ImportConflict {
+    ReusedId,
+    AmbiguousUrl,
+}
+
+impl std::fmt::Display for ImportConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReusedId => "catalog id was reused",
+            Self::AmbiguousUrl => "ambiguous local vacancy",
+        })
+    }
+}
+impl std::error::Error for ImportConflict {}
+
 fn find(tx: &Transaction<'_>, site: &str, remote: i64, card: &Card) -> Result<Option<i64>> {
     let previous: Option<(i64, Option<String>)> = tx
         .query_row(
@@ -111,7 +176,7 @@ fn find(tx: &Transaction<'_>, site: &str, remote: i64, card: &Card) -> Result<Op
             .and_then(public_link)
             .is_some_and(|(_, u)| u == card.url)
         {
-            return Err("catalog id was reused".into());
+            return Err(ImportConflict::ReusedId.into());
         }
         return Ok(Some(id));
     }
@@ -128,7 +193,7 @@ fn find(tx: &Transaction<'_>, site: &str, remote: i64, card: &Card) -> Result<Op
         if public_link(&raw).is_some_and(|(_, url)| url == card.url) {
             let id = row.get(0)?;
             if found.is_some_and(|existing| existing != id) {
-                return Err("ambiguous local vacancy".into());
+                return Err(ImportConflict::AmbiguousUrl.into());
             }
             found = Some(id);
         }

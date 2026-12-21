@@ -328,6 +328,7 @@ dependencies = [
  "libc",
  "lopdf",
  "reqwest",
+ "ring",
  "roxmltree",
  "rusqlite",
  "semver",

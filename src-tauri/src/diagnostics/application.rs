@@ -42,6 +42,10 @@ fn section(operation: &str) -> Option<&'static str> {
         | "chat_clear" => "ai",
         "catalog_state"
         | "catalog_v3_status"
+        | "catalog_v3_login"
+        | "catalog_v3_logout"
+        | "catalog_v3_automatic"
+        | "catalog_v3_sync"
         | "catalog_v3_list"
         | "catalog_v3_import"
         | "catalog_v3_preview"

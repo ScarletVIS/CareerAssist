@@ -1,5 +1,7 @@
 //! Explicit, session-only vacancy sharing on a local API v3 pilot.
 //! Neither v2 credentials nor collection IDs are part of the wire protocol.
+mod auth;
+pub(crate) mod background;
 pub(crate) mod card;
 mod sources;
 use card::Card;
@@ -11,7 +13,7 @@ mod tests;
 
 use crate::{Db, catalog, catalog_publish, store};
 use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine};
-use reqwest::{RequestBuilder, StatusCode};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,21 +28,23 @@ const INVALID: &str = "invalid_response";
 const UNAUTHORIZED: &str = "unauthorized";
 const BLOCKED: &str = "source_not_allowed";
 
+type PendingLogin = std::sync::Mutex<Option<(String, tokio::sync::watch::Sender<()>)>>;
+
 pub(crate) struct Pilot {
+    pending_login: PendingLogin,
     base: Option<String>,
     // Serialize writes and revocation. Never hold a SQLite guard across HTTP.
     session: Mutex<Option<Installation>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Installation {
     token: String,
     expires_at: u64,
-    #[serde(skip)]
     nonce: [u8; 32],
-    #[serde(skip)]
     collection: String,
+    key: ring::signature::Ed25519KeyPair,
+    enabled: bool,
+    automatic: Option<background::Progress>,
 }
 
 impl Installation {
@@ -61,6 +65,8 @@ impl Installation {
 #[derive(Serialize)]
 pub(crate) struct Status {
     available: bool,
+    connected: bool,
+    automatic: bool,
     enabled: bool,
 }
 
@@ -128,6 +134,7 @@ async fn send(request: RequestBuilder, expected: StatusCode) -> Result<Vec<u8>> 
             catalog::response_bytes(response).await.map_err(|_| INVALID)
         }
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(UNAUTHORIZED),
+        StatusCode::GONE => Err("cursor_expired"),
         StatusCode::TOO_MANY_REQUESTS => Err("rate_limited"),
         status if status.is_server_error() => Err("connection"),
         _ => Err(INVALID),
@@ -255,18 +262,21 @@ fn preview(tx: &rusqlite::Transaction<'_>, id: i64) -> Result<Card> {
     Ok(card)
 }
 
+impl Receipt {
+    fn valid(&self, request_id: &str) -> bool {
+        self.request_id == request_id
+            && match self.status.as_str() {
+                "created" | "existing" | "updated" => self.id.is_some_and(valid_id),
+                "rejected" | "review" => self.id.is_none(),
+                _ => false,
+            }
+    }
+}
+
 fn receipt(bytes: &[u8], request_id: &str) -> Result<Receipt> {
     let batch: Batch = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let [result]: [Receipt; 1] = batch.results.try_into().map_err(|_| INVALID)?;
-    let valid = match result.status.as_str() {
-        "created" | "existing" | "updated" => result.id.is_some_and(valid_id),
-        "rejected" | "review" => result.id.is_none(),
-        _ => false,
-    };
-    if !valid || result.request_id != request_id {
-        return Err(INVALID);
-    }
-    Ok(result)
+    result.valid(request_id).then_some(result).ok_or(INVALID)
 }
 
 fn revision(db: &Collection) -> Result<String> {
@@ -295,6 +305,7 @@ impl Pilot {
             .and_then(base_url);
         Self {
             base,
+            pending_login: Default::default(),
             session: Mutex::new(None),
         }
     }
@@ -303,7 +314,29 @@ impl Pilot {
         self.base.as_deref().ok_or("unavailable")
     }
 
-    async fn list(&self, cursor: Option<&str>) -> Result<Page> {
+    // Commands hold the per-pilot lock until a response has been checked.
+    // No SQLite guard crosses an await, and a logout cannot cross an import.
+    async fn request(
+        &self,
+        db: &Collection,
+        session: &mut Option<Installation>,
+        method: Method,
+        route: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>> {
+        if !authorized(session, db) {
+            return Err(UNAUTHORIZED);
+        }
+        let request = self.signed(session.as_ref().ok_or(UNAUTHORIZED)?, method, route, body)?;
+        let response = send(request, StatusCode::OK).await;
+        if matches!(response, Err(UNAUTHORIZED)) || !authorized(session, db) {
+            *session = None;
+            return Err(UNAUTHORIZED);
+        }
+        response
+    }
+
+    async fn list(&self, db: &Collection, cursor: Option<&str>) -> Result<Page> {
         let mut url = reqwest::Url::parse(&format!("{}/vacancies?linksOnly=true", self.base()?))
             .map_err(|_| INVALID)?;
         if let Some(value) = cursor {
@@ -312,18 +345,25 @@ impl Pilot {
             }
             url.query_pairs_mut().append_pair("cursor", value);
         }
-        read_page(&send(client()?.get(url), StatusCode::OK).await?, cursor)
+        let route = format!("/vacancies?{}", url.query().ok_or(INVALID)?);
+        let mut session = self.session.lock().await;
+        let body = self
+            .request(db, &mut session, Method::GET, &route, None)
+            .await?;
+        read_page(&body, cursor)
     }
 
     async fn import(&self, db: &Collection, entry: Entry) -> Result<store::catalog::Imported> {
         if !valid_id(entry.id) || !entry.card.valid() {
             return Err(INVALID);
         }
-        let base = self.base()?;
-        let origin = base.strip_suffix("/api/v3").ok_or("unavailable")?;
+        let origin = self.base()?.strip_suffix("/api/v3").ok_or("unavailable")?;
         let collection = revision(db)?;
-        let request = client()?.get(format!("{base}/vacancies/{}", entry.id));
-        let bytes = send(request, StatusCode::OK).await?;
+        let mut session = self.session.lock().await;
+        let route = format!("/vacancies/{}", entry.id);
+        let bytes = self
+            .request(db, &mut session, Method::GET, &route, None)
+            .await?;
         let remote: Entry = serde_json::from_slice(&bytes).map_err(|_| "stale_preview")?;
         if remote != entry {
             return Err("stale_preview");
@@ -337,52 +377,20 @@ impl Pilot {
         if !consent {
             return Err("consent_required");
         }
-        let collection = revision(db)?;
         let mut session = self.session.lock().await;
-        if collection != revision(db)? {
+        if !authorized(&mut session, db) {
             return Err(UNAUTHORIZED);
         }
-        if authorized(&mut session, db) {
-            return Ok(());
-        }
-        let mut nonce = [0; 32];
-        getrandom::fill(&mut nonce).map_err(|_| "unavailable")?;
-        let request = client()?
-            .post(format!("{}/installations", self.base()?))
-            .json(&json!({"consent":true}));
-        let mut issued: Installation =
-            serde_json::from_slice(&send(request, StatusCode::CREATED).await?)
-                .map_err(|_| INVALID)?;
-        if issued.token.len() != 64
-            || !issued
-                .token
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            || !issued.active()
-        {
-            return Err(INVALID);
-        }
-        if collection != revision(db)? {
-            return Err(UNAUTHORIZED);
-        }
-        issued.collection = collection;
-        issued.nonce = nonce;
-        *session = Some(issued);
+        session.as_mut().ok_or(UNAUTHORIZED)?.enabled = true;
         Ok(())
     }
 
     async fn disable(&self) -> Result<()> {
-        let mut session = self.session.lock().await;
-        let Some(previous) = session.take() else {
-            return Ok(());
-        };
-        let request = client()?
-            .delete(format!("{}/installations/current", self.base()?))
-            .bearer_auth(previous.token);
-        match send(request, StatusCode::NO_CONTENT).await {
-            Ok(_) | Err(UNAUTHORIZED) => Ok(()),
-            Err(reason) => Err(reason),
+        if let Some(user) = self.session.lock().await.as_mut() {
+            user.enabled = false;
+            user.automatic = None;
         }
+        Ok(())
     }
 
     async fn share(
@@ -399,6 +407,9 @@ impl Pilot {
         let Some(current) = session.as_ref() else {
             return Err(UNAUTHORIZED);
         };
+        if !current.enabled {
+            return Err("consent_required");
+        }
         let card = {
             let mut conn = db.lock().map_err(|_| UNAUTHORIZED)?;
             let tx = conn.transaction().map_err(|_| UNAUTHORIZED)?;
@@ -414,43 +425,92 @@ impl Pilot {
             return Err("stale_preview");
         }
         let request_id = current.request_id(&card)?;
-        let request = client()?
-            .post(format!("{}/vacancies/batch", self.base()?))
-            .bearer_auth(&current.token)
-            .json(&json!({"items":[{"requestId":request_id,"vacancy":card}]}));
-        let response = send(request, StatusCode::OK).await;
-        if matches!(response, Err(UNAUTHORIZED)) || !authorized(&mut session, db) {
-            *session = None;
-            return Err(UNAUTHORIZED);
+        let payload = json!({"items":[{"requestId":request_id,"vacancy":card}]});
+        let body = self
+            .request(
+                db,
+                &mut session,
+                Method::POST,
+                "/vacancies/batch",
+                Some(&payload),
+            )
+            .await?;
+        let result = receipt(&body, &request_id)?;
+        if let Some(remote) = result.id
+            && let Some(progress) = session.as_mut().and_then(|s| s.automatic.as_mut())
+        {
+            progress.record(id, remote);
         }
-        receipt(&response?, &request_id)
+        Ok(result)
     }
 }
 
 #[tauri::command]
 pub(crate) async fn catalog_v3_status(pilot: State<'_, Pilot>, db: Db<'_>) -> Result<Status> {
     let mut session = pilot.session.lock().await;
+    let connected = authorized(&mut session, &db);
     Ok(Status {
         available: pilot.base.is_some(),
-        enabled: authorized(&mut session, &db),
+        connected,
+        enabled: session.as_ref().is_some_and(|s| s.enabled),
+        automatic: session.as_ref().is_some_and(|s| s.automatic.is_some()),
     })
 }
 
 #[tauri::command]
-pub(crate) async fn catalog_v3_list(
+pub(crate) async fn catalog_v3_login(
     pilot: State<'_, Pilot>,
-    cursor: Option<String>,
-) -> Result<Page> {
-    pilot.list(cursor.as_deref()).await
+    db: Db<'_>,
+    lang: String,
+) -> Result<()> {
+    pilot
+        .login(&db, lang == "en", crate::browser_link::open)
+        .await
 }
 
 #[tauri::command]
-pub(crate) fn catalog_v3_preview(
+pub(crate) async fn catalog_v3_logout(pilot: State<'_, Pilot>) -> Result<()> {
+    pilot.logout().await
+}
+
+#[tauri::command]
+pub(crate) async fn catalog_v3_automatic(
+    pilot: State<'_, Pilot>,
+    db: Db<'_>,
+    enabled: bool,
+    consent: bool,
+) -> Result<()> {
+    pilot.automatic(&db, enabled, consent).await
+}
+
+#[tauri::command]
+pub(crate) async fn catalog_v3_sync(
+    pilot: State<'_, Pilot>,
+    db: Db<'_>,
+) -> Result<background::Stats> {
+    pilot.sync(&db).await
+}
+
+#[tauri::command]
+pub(crate) async fn catalog_v3_list(
+    db: Db<'_>,
+    pilot: State<'_, Pilot>,
+    cursor: Option<String>,
+) -> Result<Page> {
+    pilot.list(&db, cursor.as_deref()).await
+}
+
+#[tauri::command]
+pub(crate) async fn catalog_v3_preview(
     pilot: State<'_, Pilot>,
     db: Db<'_>,
     vacancy_id: i64,
 ) -> Result<Card> {
     pilot.base()?;
+    let mut session = pilot.session.lock().await;
+    if !authorized(&mut session, &db) {
+        return Err(UNAUTHORIZED);
+    }
     let mut conn = db.lock().map_err(|_| BLOCKED)?;
     let tx = conn.transaction().map_err(|_| BLOCKED)?;
     preview(&tx, vacancy_id)

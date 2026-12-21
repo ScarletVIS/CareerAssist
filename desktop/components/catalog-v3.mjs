@@ -1,15 +1,17 @@
 import {button, choiceField, element} from "./application-fields.mjs";
 import {catalogExchange} from "./catalog-exchange.mjs";
+import {catalogV3Exchange} from "./catalog-v3-exchange.mjs";
 import {text} from "../i18n.mjs";
 import {formatPayBasis} from "./fit.mjs";
 import {vacancyFacts} from "./vacancy-cards.mjs";
 import {scheduledProviderNames} from "./vacancy-providers.mjs";
 
-export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent, back, openIntake, afterImport}) {
+export async function renderCatalogV3(context) {
+  const {invoke, lang, content, toolbar, isCurrent, back} = context;
   const tr = (ru, en) => lang === "en" ? en : ru;
   const t = key => text(lang, key);
-  const providers = {...scheduledProviderNames, habr:tr("Хабр Карьера", "Habr Career")};
-  const state = await invoke("catalog_v3_status");
+  const state = catalogV3Exchange(invoke);
+  await state.refresh();
   if (!isCurrent()) return;
   if (!state.available) return back();
   const goBack = button(tr("К настройкам", "Back to settings"), back);
@@ -18,6 +20,60 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
   const panel = element("section", null, "catalog-panel");
   content.replaceChildren(panel);
 
+  const account = element("section", null, "card workspace-form catalog-exchange");
+  const controls = element("div", null, "catalog-connection");
+  const heading = element("h2");
+  const status = element("p");
+  const error = element("p", null, "workspace-error");
+  status.setAttribute("role", "status");
+  error.setAttribute("role", "alert");
+  const access = button("", () => state.connected || state.signingIn ? state.logout() : state.login(lang));
+  controls.append(heading, access);
+  account.append(controls, status, error);
+  const cards = element("section", null, "catalog-panel");
+  panel.append(account, cards);
+  let screen;
+  state.changed = () => {
+    if (!isCurrent()) return;
+    heading.textContent = state.connected ? tr("Вход выполнен", "Signed in") : tr("Вход в каталог", "Sign in to the catalog");
+    access.textContent = state.connected ? tr("Выйти из каталога", "Sign out of catalog")
+      : state.signingIn ? tr("Отменить вход", "Cancel sign-in") : tr("Войти через сайт", "Sign in via website");
+    access.disabled = state.changing;
+    status.textContent = state.connected ? "" : state.signingIn ? tr("Подтвердите вход в браузере.", "Confirm sign-in in your browser.")
+      : tr("Войдите, чтобы просматривать и добавлять вакансии. Публикация и автообмен включаются отдельно.",
+        "Sign in to browse and import vacancies. Publishing and automatic exchange require separate consent.");
+    const errors = {
+      unauthorized: tr("Сеанс истёк. Войдите снова.", "Session expired. Sign in again."),
+      login_failed: tr("Не удалось войти через сайт. Попробуйте снова.", "Website sign-in failed. Try again."),
+      login_timeout: tr("Время входа истекло. Попробуйте снова.", "Sign-in timed out. Try again."),
+      login_cancelled: tr("Вход отменён.", "Sign-in cancelled."),
+      stop_failed: tr("Автообмен остановлен на устройстве. Не удалось подтвердить отключение на сайте.",
+        "Automatic exchange stopped on this device. The site did not confirm disconnection."),
+      logout_unconfirmed: tr("Вы вышли на устройстве. Сайт не подтвердил выход.", "Signed out locally. The site did not confirm sign-out."),
+      consent_required: tr("Разрешите публикацию для этого сеанса.", "Allow publishing for this session."),
+      v2_active: tr("Сначала остановите обмен jobAssist в настройках.", "Stop jobAssist exchange in Settings first."),
+      cursor_expired: tr("Автообмен остановлен. Включите его снова для обновления каталога.",
+        "Automatic exchange stopped. Enable it again to refresh the catalog."),
+      rate_limited: tr("Слишком много запросов. Подождите пять минут.", "Too many requests. Wait five minutes."),
+    };
+    error.textContent = !state.error ? "" : errors[state.error] || (state.automatic
+      ? tr("Не удалось синхронизировать. Повторим через пять минут.", "Sync failed. Retrying in five minutes.")
+      : tr("Не удалось выполнить запрос. Попробуйте снова.", "Request failed. Try again."));
+    if (!state.connected) {
+      screen = null;
+      cards.replaceChildren();
+    } else if (!screen) {
+      const active = screen = {};
+      return renderCards({...context, isCurrent: () => isCurrent() && screen === active}, state, cards, active);
+    } else screen.update();
+  };
+  await state.changed();
+}
+
+async function renderCards({invoke, lang, isCurrent, openIntake, afterImport}, state, panel, screen) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const t = key => text(lang, key);
+  const providers = {...scheduledProviderNames, habr:tr("Хабр Карьера", "Habr Career")};
   // Keep the session controls usable even when a page of vacancies cannot be loaded.
   function region(className, {feedbackFirst = false} = {}) {
     const box = element("section", null, className);
@@ -39,9 +95,14 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
         if (!isCurrent()) return;
         status.textContent = "";
         const code = cause instanceof Error ? cause.message : String(cause);
-        if (code === "unauthorized" || code === "consent_required") {
-          setEnabled(false);
-          error.textContent = tr("Разрешите публикацию для этого сеанса.", "Allow publishing for this session.");
+        if (code === "unauthorized") {
+          state.expire();
+        } else if (code === "consent_required") {
+          await state.refresh().catch(() => {});
+          if (isCurrent()) {
+            state.error = "consent_required";
+            state.changed?.();
+          }
         } else if (code === "rate_limited") {
           error.textContent = tr("Слишком много запросов. Попробуйте через минуту.", "Too many requests. Try again in a minute.");
         } else if (["private_content", "invalid_card", "source_not_allowed", "stale_preview"].includes(code)) {
@@ -104,24 +165,11 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
 
   const share = region("card workspace-form catalog-exchange");
   const controls = element("div", null, "catalog-connection");
-  const permission = button("", () => {
-    const disable = state.enabled;
-    return share.run(tr("Обновляем разрешение…", "Updating permission…"), async () => {
-      if (disable) {
-        try { await invoke("catalog_v3_disable"); }
-        finally { setEnabled(false); }
-      } else {
-        await invoke("catalog_v3_enable", {consent:true});
-        setEnabled(true);
-      }
-    }, disable ? tr("Отправка отключена на устройстве. Сервер не подтвердил отзыв разрешения.",
-      "Sharing is off on this device. The server did not confirm revocation.")
-      : tr("Не удалось разрешить публикацию. Попробуйте ещё раз.", "Could not enable publishing. Try again."));
-  });
+  const permission = button("", () => state.permission(!state.enabled));
   controls.append(element("h2", tr("Поделиться вакансией", "Share a vacancy")), permission);
   const policy = element("p", tr(
-    "Каждому читателю каталога будут доступны название, компания, описание, навыки, условия, дата публикации, источник и ссылка. Проверяйте каждую карточку перед отправкой. Разрешение действует до отключения, восстановления копии или выхода из приложения. Опубликованные вакансии останутся в каталоге.",
-    "Anyone can see the title, company, description, skills, terms, posting date, source and link. Review each vacancy before sharing it. Permission ends when you disable sharing, restore a backup or quit the app. Published vacancies stay in the catalog."));
+    "Пользователям каталога будут доступны название, компания, описание, навыки, условия, дата публикации, источник и ссылка. При ручной публикации проверьте каждую карточку перед отправкой. Разрешение действует до отключения, восстановления копии или выхода из приложения. Опубликованные вакансии останутся в каталоге.",
+    "Catalog users can see the title, company, description, skills, terms, posting date, source and link. When publishing manually, review each vacancy first. Permission ends when you disable sharing, restore a backup or quit the app. Published vacancies stay in the catalog."));
   policy.id = "vacancy-sharing-policy";
   permission.setAttribute("aria-describedby", policy.id);
   const picker = element("div", null, "catalog-panel");
@@ -151,8 +199,9 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
     preview.append(consent, send);
     preview.hidden = false;
   }
-  function setEnabled(enabled) {
-    state.enabled = enabled;
+  function updatePermission() {
+    const enabled = state.enabled;
+    permission.disabled = state.changing;
     permission.textContent = enabled ? tr("Отключить публикацию", "Disable publishing")
       : tr("Разрешить на этот сеанс", "Allow for this session");
     if (draft) {
@@ -160,7 +209,7 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
       draft.send.disabled = !enabled || !draft.confirm.checked;
     }
   }
-  setEnabled(state.enabled);
+  updatePermission();
   clearPreview();
   const choose = button(tr("Выбрать из моих вакансий", "Choose from my vacancies"), () =>
     share.run(tr("Загружаем список…", "Loading choices…"), async () => {
@@ -188,6 +237,58 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
   picker.append(choose);
   share.box.append(controls, policy, element("small", tr("Поддерживаются hh.ru, Хабр Карьера, Greenhouse и Lever.",
     "Supports hh.ru, Habr Career, Greenhouse and Lever.")), picker, preview);
+
+  const automatic = element("section", null, "card workspace-form catalog-exchange");
+  const explanation = element("p", tr(
+    "Каждые пять минут приложение добавляет новые вакансии из каталога в коллекцию и публикует только новые результаты поиска по расписанию на hh.ru, Greenhouse и Lever после включения обмена. Передаются только неизменённые данные источника — название, компания, описание, навыки, дата публикации и ссылка. Условия из редактора, архивные вакансии и вакансии с отправленными документами исключены. Разрешайте обмен, только если у вас есть право делиться ими и они не содержат личных данных или контактов. Автоматическая проверка может пропустить контакты.",
+    "Every five minutes, the app imports new vacancies from the catalog and shares only new scheduled search results from hh.ru, Greenhouse and Lever saved after you enable exchange. Only unchanged source fields are shared — title, company, description, skills, publication date and link. Editable job terms, archived vacancies and jobs with sent documents are excluded. Only enable this if you have permission to share them and they contain no personal data or contact details. Automatic checks may miss contacts."));
+  explanation.id = "catalog-v3-auto-policy";
+  const consent = element("label", null, "intake-choice");
+  const agreed = element("input");
+  agreed.type = "checkbox";
+  agreed.setAttribute("aria-describedby", explanation.id);
+  consent.append(agreed, element("span", tr("Разрешаю автоматический обмен новыми вакансиями без проверки каждой карточки",
+    "I allow automatic exchange of new vacancies without reviewing each one")));
+  const actions = element("div", null, "actions");
+  const toggle = button("", () => {
+    if (state.automatic || agreed.checked) return state.automaticMode(!state.automatic);
+  });
+  const sync = button(tr("Синхронизировать сейчас", "Sync now"), () => state.sync());
+  const summary = element("p");
+  summary.setAttribute("role", "status");
+  actions.append(toggle, sync);
+  automatic.append(element("h2", tr("Автоматический обмен", "Automatic exchange")), explanation, consent, actions, summary);
+  panel.append(automatic);
+  agreed.onchange = updateAutomatic;
+  function updateAutomatic() {
+    const {automatic, changing, enabled, running, result} = state;
+    if (!enabled || automatic) agreed.checked = false;
+    consent.hidden = automatic;
+    agreed.disabled = changing || !enabled;
+    toggle.disabled = changing || (!automatic && (!enabled || !agreed.checked));
+    toggle.textContent = automatic ? tr("Остановить автообмен", "Stop automatic exchange")
+      : tr("Включить автообмен", "Enable automatic exchange");
+    sync.hidden = !automatic;
+    sync.disabled = changing || running || Date.now() < state.retryAt;
+    summary.textContent = !enabled ? tr("Для автообмена сначала разрешите публикацию на этот сеанс.",
+      "Allow publishing for this session before enabling automatic exchange.")
+      : !automatic ? tr("Автообмен выключен.", "Automatic exchange is off.")
+      : running ? tr("Идёт синхронизация…", "Syncing…")
+      : result ? [tr("Добавлено", "Imported") + " " + result.imported, tr("Опубликовано", "Published") + " " + result.published,
+        tr("Пропущено", "Skipped") + " " + result.skipped,
+        result.more && tr("Остальные вакансии обработаем при следующей проверке.", "Remaining vacancies will be processed on the next sync.")].filter(Boolean).join(" · ")
+      : tr("Автообмен включён.", "Automatic exchange is on.");
+  }
+  let lastResult = state.result;
+  screen.update = () => {
+    updatePermission();
+    updateAutomatic();
+    if (lastResult !== state.result) {
+      lastResult = state.result;
+      if (lastResult?.published || lastResult?.imported) void load([null]);
+    }
+  };
+  updateAutomatic();
 
   function publish(vacancyId, card) {
     return share.run(tr("Публикуем…", "Publishing…"), async () => {
@@ -237,6 +338,11 @@ export async function renderCatalogV3({invoke, lang, content, toolbar, isCurrent
           continue;
         }
         const add = button(tr("Открыть форму добавления", "Open import form"), () => {
+          if (state.automatic || state.running || state.changing) {
+            list.error.textContent = tr("Сначала остановите автообмен v3 и дождитесь завершения обмена, чтобы не отправить эту вакансию повторно.",
+              "Stop automatic exchange in v3 and wait for it to finish to avoid sharing this vacancy again.");
+            return;
+          }
           const v2 = catalogExchange(invoke);
           if (v2.enabled || v2.running) {
             list.error.textContent = tr("Сначала остановите обмен jobAssist в настройках, чтобы полная вакансия не попала на сайт.",

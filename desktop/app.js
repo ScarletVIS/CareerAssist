@@ -3,6 +3,7 @@ import {text, localizePage} from "./i18n.mjs";
 import {renderIntake, renderLinkedInInbox} from "./components/intake.mjs";
 import {renderScheduledSources, scheduledQueryLabel} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
+import {catalogV3Exchange} from "./components/catalog-v3-exchange.mjs";
 import {renderCatalogV3} from "./components/catalog-v3.mjs";
 import {catalogExchange, startCatalogExchange} from "./components/catalog-exchange.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
@@ -37,6 +38,7 @@ import {createOnboardingProgress} from "./components/onboarding-progress.mjs";
 const byId = id => document.getElementById(id);
 const {invoke, reportRenderError} = applicationCommands(window, () => lang);
 let lang = localStorage.getItem("careerassist.language") === "en" ? "en" : "ru";
+const exchangeV3 = catalogV3Exchange(invoke);
 const [settings] = await Promise.all([
   openSettings(localStorage, document.documentElement, invoke),
   catalogExchange(invoke).restore(),
@@ -244,6 +246,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   refreshGmail = undefined;
   refreshHh = undefined;
   catalogExchange(invoke).changed = undefined;
+  exchangeV3.changed = undefined;
   refreshHome = undefined;
   documentsView?.abort();
   documentsView = undefined;
@@ -942,6 +945,8 @@ updates.checkInBackground();
 setInterval(updates.checkInBackground, 6 * 60 * 60 * 1000);
 syncScheduledSources();
 setInterval(syncScheduledSources, 30_000);
+exchangeV3.onImported = refreshScheduledVacancies;
+void exchangeV3.refresh().catch(() => {});
 const prepareCatalogRestore = startCatalogExchange({
   invoke,
   async onImported() {
@@ -1082,7 +1087,7 @@ const backups = bindBackupDialog({
   byId, invoke, notice, t,
   async beforeRestore() {
     await documentWorkspace.settleWrites();
-    await prepareCatalogRestore();
+    await Promise.all([prepareCatalogRestore(), exchangeV3.prepareRestore()]);
   },
   afterExport() {
     taskNotifications.push({title: [text("ru", "backupSaved"), text("en", "backupSaved")], collection: false});

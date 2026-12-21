@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {catalogExchange} from "../../desktop/components/catalog-exchange.mjs";
+import {catalogV3Exchange} from "../../desktop/components/catalog-v3-exchange.mjs";
 import {renderCatalogV3} from "../../desktop/components/catalog-v3.mjs";
 import {renderCatalog} from "../../desktop/components/catalog.mjs";
 import {renderPublication} from "../../desktop/components/publication.mjs";
@@ -471,12 +472,12 @@ const fullCard = {source:"hh", url:link.url, title:"Rust engineer", company:"Fic
     salary:5500, salaryNet:true, salaryBasisUnknown:false, period:"month", currency:"EUR", months:18,
     seniority:"middle", languages:[{code:"de",level:"b1"}],
     remoteScope:{kind:"restricted",countries:["DE"],cities:["Hamburg"],locations:["Bavaria"]}}};
-async function v3Screen(respond, lang = "en") {
+async function v3Screen(respond, lang = "en", status = () => ({available:true,connected:true,enabled:false,automatic:false})) {
   const content = new Element("section"), toolbar = new Element("header");
   const calls = [], imports = [];
   const invoke = async (name, args) => {
     calls.push([name, args]);
-    if (name === "catalog_v3_status") return {available:true, enabled:false};
+    if (name === "catalog_v3_status") return status();
     if (name === "vacancy_choices") return [row, {...row,id:18}];
     return respond(name, args);
   };
@@ -491,14 +492,19 @@ async function v3Screen(respond, lang = "en") {
     select.onchange();
   }
   function confirm() {
-    const input = tree(content).find(node => node.type === "checkbox");
+    const input = tree(content).find(node => node.type === "checkbox" && !node["aria-describedby"]);
     input.checked = true;
     input.onchange();
   }
-  return {calls, imports, click, find, choose, confirm, leave: () => { current = false; }, exchange:catalogExchange(invoke)};
+  function agreeToExchange() {
+    const input = tree(content).find(node => node["aria-describedby"] === "catalog-v3-auto-policy");
+    input.checked = true;
+    input.onchange();
+  }
+  return {calls, imports, click, find, choose, confirm, agreeToExchange, v3:catalogV3Exchange(invoke), leave: () => { current = false; }, exchange:catalogExchange(invoke)};
 }
 
-test("v3 reads without signing in, pages through empty results and hands off a URL on request", async () => {
+test("signed-in v3 pages through empty results and hands off a URL on request", async () => {
   const ui = await v3Screen((name, {cursor}) => {
     assert.equal(name, "catalog_v3_list");
     return cursor ? {data:[{...link,source:"habr",url:"https://career.habr.com/vacancies/42"}], nextCursor:null}
@@ -529,7 +535,7 @@ test("v3 requires separate session and card consent, drops stale previews and re
       if (!attempts++) throw "stale_preview";
       return {status:"existing", id:link.id};
     }
-    if (name === "catalog_v3_disable") throw "connection";
+    if (name === "catalog_v3_disable") return;
     throw Error(name);
   });
   await ui.click("Choose from my vacancies");
@@ -564,7 +570,7 @@ test("v3 requires separate session and card consent, drops stale previews and re
   await ui.click("Disable publishing");
   assert.deepEqual(ui.calls.at(-1), ["catalog_v3_disable", undefined]);
   assert.ok(ui.find("Allow for this session"));
-  assert.ok(ui.find("Sharing is off on this device. The server did not confirm revocation."));
+  assert.ok(ui.find("Allow publishing for this session before enabling automatic exchange."));
 });
 
 test("v3 ignores a late preview after leaving the screen", async () => {
@@ -665,4 +671,79 @@ test("v3 keeps a local preview separate from a failed import and displays partia
   assert.ok(ui.find("The listing changed or was withdrawn. Refresh the catalog."));
   assert.ok(ui.find("Publish vacancy"));
   assert.deepEqual(ui.imports, []);
+});
+
+test("v3 requires website sign-in before showing anything and removes all data after logout", async () => {
+  let connected = false;
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_login") { connected = true; return; }
+    if (name === "catalog_v3_list") return {data:[{id:99,...fullCard}],nextCursor:null};
+    if (name === "catalog_v3_logout") { connected = false; throw "connection"; }
+    throw Error(name);
+  }, "ru", () => ({available:true,connected,enabled:false,automatic:false}));
+  assert.deepEqual(ui.calls, [["catalog_v3_status",undefined]]);
+  assert.ok(!ui.find("Вакансии сообщества"));
+  assert.ok(!ui.find("Выбрать из моих вакансий"));
+  await ui.click("Войти через сайт");
+  assert.deepEqual(ui.calls.slice(1), [["catalog_v3_login",{lang:"ru"}],["catalog_v3_status",undefined],["catalog_v3_list",{cursor:null}]]);
+  assert.ok(ui.find(fullCard.title));
+  assert.ok(ui.find("Включить автообмен").disabled);
+  await ui.click("Выйти из каталога");
+  assert.ok(ui.find("Войти через сайт"));
+  assert.ok(!ui.find(fullCard.title));
+  assert.ok(ui.find("Вы вышли на устройстве. Сайт не подтвердил выход."));
+});
+
+test("v3 automatic sharing requires an extra checkbox, syncs immediately and stops on disable", async t => {
+  let attempts = 0;
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_list") return {data:[],nextCursor:null};
+    if (name === "catalog_v3_sync") return {imported:++attempts, published:0, skipped:1, more:false};
+    if (!["catalog_v3_enable","catalog_v3_disable","catalog_v3_logout","catalog_v3_automatic"].includes(name)) throw Error(name);
+  });
+  t.after(ui.v3.prepareRestore);
+  await ui.click("Allow for this session");
+  assert.ok(ui.find("Enable automatic exchange").disabled);
+  assert.equal(attempts, 0);
+  ui.agreeToExchange();
+  await ui.click("Enable automatic exchange");
+  assert.deepEqual(ui.calls.slice(-3), [["catalog_v3_automatic",{enabled:true,consent:true}],["catalog_v3_sync",undefined],
+    ["catalog_v3_list",{cursor:null}]]);
+  assert.ok(ui.find("Imported 1 · Published 0 · Skipped 1"));
+  await ui.click("Sync now");
+  assert.equal(attempts, 2);
+  await ui.click("Stop automatic exchange");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_automatic",{enabled:false,consent:false}]);
+  assert.ok(ui.find("Enable automatic exchange").disabled);
+  ui.agreeToExchange();
+  await ui.click("Enable automatic exchange");
+  await ui.click("Disable publishing");
+  assert.equal(ui.v3.automatic, false);
+  assert.equal(ui.v3.enabled, false);
+});
+
+test("v3 removes displayed vacancies on unauthorized, with no local publication visible", async () => {
+  let count = 0;
+  const ui = await v3Screen(() => {
+    if (count++) throw "unauthorized";
+    return {data:[{id:18,...fullCard}],nextCursor:null};
+  });
+  assert.ok(ui.find(fullCard.title));
+  await ui.click("Refresh");
+  assert.ok(!ui.find(fullCard.title));
+  assert.ok(ui.find("Sign in via website"));
+  assert.ok(ui.find("Session expired. Sign in again."));
+});
+
+test("v3 blocks parsing a legacy link during automatic exchange, sync and transitions", async () => {
+  const ui = await v3Screen(() => ({data:[link],nextCursor:null}));
+  for (const flag of ["automatic", "running", "changing"]) {
+    ui.v3[flag] = true;
+    ui.click("Open import form");
+    assert.deepEqual(ui.imports, []);
+    assert.ok(ui.find("Stop automatic exchange in v3 and wait for it to finish to avoid sharing this vacancy again."));
+    ui.v3[flag] = false;
+  }
+  ui.click("Open import form");
+  assert.deepEqual(ui.imports, [["hh",link.url]]);
 });

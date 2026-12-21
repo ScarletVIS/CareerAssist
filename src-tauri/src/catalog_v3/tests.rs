@@ -1,0 +1,262 @@
+use super::*;
+
+const URL: &str = "https://hh.ru/vacancy/1234567890";
+
+fn intake(original: &str) -> (Connection, i64) {
+    let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+    let draft = store::intake::Draft {
+        title: "Data Engineer".into(),
+        company: "Example".into(),
+        skills: vec!["Rust".into()],
+        description: "Build data pipelines and test operational software.".into(),
+        url: original.into(),
+        application_url: None,
+        published_at: Some("2025-10-02".into()),
+        metadata: Some(store::intake::Metadata {
+            salary_min: Some(5000),
+            salary: Some(7000),
+            currency: "USD".into(),
+            period: "month".into(),
+            work_format: "remote".into(),
+            location: "Madrid".into(),
+            employment_type: Some("fullTime".into()),
+            remote_scope: Some(careerassist::fit::RemoteScope::Worldwide),
+            ..Default::default()
+        }),
+    };
+    let mut edited = draft.clone();
+    edited.url = format!("{URL}?utm_source=test");
+    let id = store::intake::save_review(
+        &mut conn,
+        &edited,
+        store::intake::Review {
+            original: Some(&draft),
+            analysis: Some("private analysis"),
+            requirements: Some(&store::fit::Requirements {
+                months: Some(24),
+                seniority: "senior".into(),
+                languages: vec![careerassist::fit::Language {
+                    code: "en".into(),
+                    level: "b2".into(),
+                    certificate: "private certificate".into(),
+                }],
+            }),
+        },
+    )
+    .unwrap()
+    .id;
+    (conn, id)
+}
+
+fn snapshot(conn: &mut Connection, id: i64) -> Result<Card> {
+    preview(&conn.transaction().unwrap(), id)
+}
+
+#[test]
+fn preview_excludes_local_data_and_rechecks_source_history() {
+    let (mut conn, id) = intake(URL);
+    let card = snapshot(&mut conn, id).unwrap();
+    assert_eq!(card.url, URL);
+    assert_eq!(card.details.languages[0].code, "en");
+    assert_eq!(card.published_at.as_deref(), Some("2025-10-02"));
+    assert!(!serde_json::to_string(&card).unwrap().contains("private"));
+    assert_eq!(snapshot(&mut conn, id + 1).err(), Some(BLOCKED));
+    for text in [
+        "от 150 000 до 200 000",
+        "150 000–200 000 ₽",
+        "120,000 - 140,000 USD",
+        "120000 - 150000",
+    ] {
+        assert!(!contact(text), "{text}");
+    }
+    for text in [
+        "test@example.org",
+        "t.me/recruiter",
+        "+7 (999) 123-45-67",
+        "8 999 111 22 33",
+        "89991234567",
+        "89999 123456",
+        "wa.me/123456789",
+    ] {
+        conn.execute("UPDATE vacancy_intake SET reviewed_description=?1", [text])
+            .unwrap();
+        assert_eq!(snapshot(&mut conn, id).err(), Some("private_content"));
+    }
+    for raw in [
+        "https://himalayas.app/companies/example/jobs/engineer",
+        "https://example.com/unknown",
+        "https://hh.ru/vacancy/42",
+    ] {
+        let (mut conn, id) = intake(raw);
+        assert_eq!(snapshot(&mut conn, id).err(), Some(BLOCKED));
+    }
+}
+
+#[test]
+fn empty_skills_backup_id_collisions_and_restore_guards() {
+    let site = "http://127.0.0.1:43210";
+    let (mut src, id) = intake(URL);
+    let mut card = snapshot(&mut src, id).unwrap();
+    card.skills.clear();
+    card.description = "a".repeat(2050);
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let rev = crate::browser_profiles::revision(&db).unwrap();
+    let saved = store::catalog::v3::import(&mut db, site, 45, card.clone(), &rev).unwrap();
+    assert!(!saved.existing);
+    let fit = serde_json::to_value(store::fit::get(&mut db, saved.id).unwrap()).unwrap();
+    assert_eq!(fit["description"], "");
+    let backup = store::backup::export(&mut db).unwrap();
+    store::backup::restore(&mut db, &backup).unwrap();
+    assert_eq!(
+        store::catalog::sources(&db, saved.id).unwrap()[0].description,
+        card.description
+    );
+    assert!(store::catalog::v3::import(&mut db, site, 45, card.clone(), &rev).is_err());
+    let rev = crate::browser_profiles::revision(&db).unwrap();
+    card.url = "https://hh.ru/vacancy/333".into();
+    assert!(store::catalog::v3::import(&mut db, site, 45, card, &rev).is_err());
+    assert_eq!(store::vacancy_choices(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn pin_origin_and_reject_untrusted_responses() {
+    let base = "http://127.0.0.1:18000/api/v3";
+    assert_eq!(base_url(base).as_deref(), Some(base));
+    for input in [
+        "http://127.0.0.1:18000/api/v2",
+        "http://127.0.0.1:1@evil.org/api/v3",
+        "https://host.example/api/v3",
+        "http://127.0.0.1:0/api/v3",
+    ] {
+        assert!(base_url(input).is_none());
+    }
+    let page = |url, source| {
+        json!({"data":[{"id":42,"url":url,"source":source}],"nextCursor":"42"}).to_string()
+    };
+    assert!(read_page(page(URL, "hh").as_bytes(), None).is_ok());
+    assert!(read_page(page(URL, "hh").as_bytes(), Some("42")).is_err());
+    assert!(
+        read_page(page(URL, "demo").as_bytes(), None)
+            .unwrap()
+            .data
+            .is_empty()
+    );
+    assert!(read_page(page(URL, "habr").as_bytes(), None).is_err());
+    assert!(read_page(page("https://example.org/", "hh").as_bytes(), None).is_err());
+    let ack = br#"{"results":[{"requestId":"one","status":"created","id":12}]}"#;
+    assert_eq!(receipt(ack, "one").unwrap().id, Some(12));
+    assert!(receipt(ack, "two").is_err());
+    assert!(
+        receipt(
+            br#"{"results":[{"requestId":"one","status":"created"}]}"#,
+            "one"
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "Requires a fresh local jobAssist API v3, set CAREERASSIST_CATALOG_V3_URL"]
+async fn live() {
+    let (mut conn, id) = intake(URL);
+    let card = snapshot(&mut conn, id).unwrap();
+    let db = Collection::new(conn);
+    let writer = Pilot::from_env();
+    let reader = Pilot::from_env();
+    assert_eq!(writer.enable(&db, false).await, Err("consent_required"));
+    assert_eq!(
+        writer.share(&db, id, &card, true).await.err(),
+        Some(UNAUTHORIZED)
+    );
+    writer.enable(&db, true).await.unwrap();
+    assert_eq!(
+        writer.share(&db, id, &card, false).await.err(),
+        Some("consent_required")
+    );
+    let mut changed = card.clone();
+    changed.title = "different".into();
+    assert_eq!(
+        writer.share(&db, id, &changed, true).await.err(),
+        Some("stale_preview")
+    );
+    let ack = writer.share(&db, id, &card, true).await.unwrap();
+    assert_eq!(ack.status, "created");
+    let page = reader.list(None).await.unwrap();
+    let Some(Listing::Full(entry)) = page
+        .data
+        .into_iter()
+        .find(|item| matches!(item,Listing::Full(e) if Some(e.id)==ack.id))
+    else {
+        panic!("missing full card")
+    };
+    let entry = *entry;
+    assert_eq!(entry.card, card);
+    let retry = writer.share(&db, id, &card, true).await.unwrap();
+    assert_eq!(retry.id, ack.id);
+    assert_eq!(retry.status, ack.status);
+    writer.disable().await.unwrap();
+    assert_eq!(
+        writer.share(&db, id, &card, true).await.err(),
+        Some(UNAUTHORIZED)
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reader.sqlite");
+    let second = Collection::new(store::open(&path).unwrap());
+    let saved = reader.import(&second, entry.clone()).await.unwrap();
+    assert!(!saved.existing);
+    drop(second);
+    let mut conn = store::open(&path).unwrap();
+    let mut job = store::job(&mut conn, saved.id).unwrap();
+    assert_eq!(job.skills, card.skills);
+    let fit = serde_json::to_value(store::fit::get(&mut conn, saved.id).unwrap()).unwrap();
+    assert_eq!(fit["vacancy"]["salaryMin"], 5000);
+    assert_eq!(fit["vacancy"]["months"], 24);
+    assert_eq!(fit["vacancy"]["languages"][0]["level"], "b2");
+    assert_eq!(fit["vacancy"]["remoteScope"]["kind"], "worldwide");
+    job.title = "My private edit".into();
+    store::save_job(&mut conn, job).unwrap();
+    conn.execute("INSERT INTO application(vacancy_id,status,next_action) VALUES(?1,'planned','private note')",[saved.id]).unwrap();
+    let second = Collection::new(conn);
+    let again = reader.import(&second, entry).await.unwrap();
+    assert!(again.existing);
+    assert_eq!(again.id, saved.id);
+    let mut conn = second.into_inner().unwrap();
+    assert_eq!(
+        store::job(&mut conn, saved.id).unwrap().title,
+        "My private edit"
+    );
+    assert_eq!(
+        conn.query_row("SELECT next_action FROM application", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "private note"
+    );
+}
+
+#[tokio::test]
+async fn restored_backup_never_inherits_write_consent() {
+    let (mut conn, id) = intake(URL);
+    let card = snapshot(&mut conn, id).unwrap();
+    let backup = store::backup::export(&mut conn).unwrap();
+    let db = Collection::new(conn);
+    let original = revision(&db).unwrap();
+    let pilot = Pilot {
+        base: None,
+        session: Mutex::new(Some(Installation {
+            token: "test".into(),
+            expires_at: u64::MAX,
+            nonce: [0; 32],
+            collection: original.clone(),
+        })),
+    };
+    assert!(authorized(&mut *pilot.session.lock().await, &db));
+    store::backup::restore(&mut db.lock().unwrap(), &backup).unwrap();
+    assert_ne!(revision(&db).unwrap(), original);
+    assert_eq!(snapshot(&mut db.lock().unwrap(), id).unwrap().url, URL);
+    assert_eq!(
+        pilot.share(&db, id, &card, true).await.err(),
+        Some(UNAUTHORIZED)
+    );
+    assert!(pilot.session.lock().await.is_none());
+}

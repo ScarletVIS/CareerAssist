@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {catalogExchange} from "../../desktop/components/catalog-exchange.mjs";
+import {renderCatalogV3} from "../../desktop/components/catalog-v3.mjs";
 import {renderCatalog} from "../../desktop/components/catalog.mjs";
 import {renderPublication} from "../../desktop/components/publication.mjs";
 import {renderChat} from "../../desktop/components/vacancy-chat.mjs";
@@ -461,4 +462,207 @@ test("expired exchange discards a concurrent catalog response and blocks editing
   assert.equal(ui.returns, 1);
   assert.equal(ui.exchange.account, null);
   assert.ok(!tree(ui.content).some(node => node.tag === "textarea"));
+});
+
+const link = {id:45, source:"hh", url:"https://hh.ru/vacancy/123"};
+const fullCard = {source:"hh", url:link.url, title:"Rust engineer", company:"Fictional Labs",
+  description:"Build a <safe> search tool", skills:["SQL", "Rust"], publishedAt:"2026-03-12",
+  details:{location:"Berlin", workFormat:"remote", employmentType:"fullTime", salaryMin:4500,
+    salary:5500, salaryNet:true, salaryBasisUnknown:false, period:"month", currency:"EUR", months:18,
+    seniority:"middle", languages:[{code:"de",level:"b1"}],
+    remoteScope:{kind:"restricted",countries:["DE"],cities:["Hamburg"],locations:["Bavaria"]}}};
+async function v3Screen(respond, lang = "en") {
+  const content = new Element("section"), toolbar = new Element("header");
+  const calls = [], imports = [];
+  const invoke = async (name, args) => {
+    calls.push([name, args]);
+    if (name === "catalog_v3_status") return {available:true, enabled:false};
+    if (name === "vacancy_choices") return [row, {...row,id:18}];
+    return respond(name, args);
+  };
+  let current = true;
+  await renderCatalogV3({content, toolbar, lang, invoke, isCurrent: () => current,
+    openIntake: (...args) => imports.push(args), afterImport: result => imports.push(result)});
+  const find = text => tree(content).find(node => node.textContent === text);
+  const click = text => find(text).onclick();
+  function choose(value) {
+    const select = tree(content).find(node => node.tag === "select");
+    select.value = String(value);
+    select.onchange();
+  }
+  function confirm() {
+    const input = tree(content).find(node => node.type === "checkbox");
+    input.checked = true;
+    input.onchange();
+  }
+  return {calls, imports, click, find, choose, confirm, leave: () => { current = false; }, exchange:catalogExchange(invoke)};
+}
+
+test("v3 reads without signing in, pages through empty results and hands off a URL on request", async () => {
+  const ui = await v3Screen((name, {cursor}) => {
+    assert.equal(name, "catalog_v3_list");
+    return cursor ? {data:[{...link,source:"habr",url:"https://career.habr.com/vacancies/42"}], nextCursor:null}
+      : {data:[], nextCursor:"opaque"};
+  }, "ru");
+  assert.deepEqual(ui.calls, [["catalog_v3_status",undefined], ["catalog_v3_list",{cursor:null}]]);
+  await ui.click("Дальше");
+  assert.equal(ui.find("Дальше").disabled,true);
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_list",{cursor:"opaque"}]);
+  assert.deepEqual(ui.imports, []);
+  ui.exchange.enabled = true;
+  ui.click("Открыть форму добавления");
+  assert.deepEqual(ui.imports, []);
+  ui.exchange.enabled = false;
+  ui.click("Открыть форму добавления");
+  assert.deepEqual(ui.imports, [["company", "https://career.habr.com/vacancies/42"]]);
+  await ui.click("Назад");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_list",{cursor:null}]);
+});
+
+test("v3 requires separate session and card consent, drops stale previews and revokes locally", async () => {
+  let attempts = 0;
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_list") return {data:[link], nextCursor:null};
+    if (name === "catalog_v3_preview") return fullCard;
+    if (name === "catalog_v3_enable") return;
+    if (name === "catalog_v3_share") {
+      if (!attempts++) throw "stale_preview";
+      return {status:"existing", id:link.id};
+    }
+    if (name === "catalog_v3_disable") throw "connection";
+    throw Error(name);
+  });
+  await ui.click("Choose from my vacancies");
+  ui.choose(17);
+  await ui.click("Preview vacancy");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_preview", {vacancyId:17}]);
+  assert.equal(ui.find("Publish vacancy").disabled, true);
+  await ui.click("Allow for this session");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_enable", {consent:true}]);
+  assert.equal(ui.find("Publish vacancy").disabled, true);
+  await ui.click("Publish vacancy");
+  assert.equal(ui.calls.at(-1)[0], "catalog_v3_enable");
+  ui.confirm();
+  const previous = ui.find("Publish vacancy");
+  assert.equal(previous.disabled, false);
+  ui.choose(18);
+  assert.ok(!ui.find("Publish vacancy"));
+  await ui.click("Preview vacancy");
+  assert.equal(ui.find("Publish vacancy").disabled, true);
+  ui.confirm();
+  await previous.onclick();
+  assert.equal(ui.calls.at(-1)[0], "catalog_v3_preview");
+  await ui.click("Publish vacancy");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_share",{vacancyId:18, card:fullCard, confirmed:true}]);
+  assert.ok(ui.find("The vacancy changed. Preview it again."));
+  assert.ok(!ui.find("Publish vacancy"));
+  await ui.click("Preview vacancy");
+  assert.equal(ui.find("Publish vacancy").disabled, true);
+  ui.confirm();
+  await ui.click("Publish vacancy");
+  assert.ok(ui.find("The catalog confirmed receipt of the vacancy."));
+  await ui.click("Disable publishing");
+  assert.deepEqual(ui.calls.at(-1), ["catalog_v3_disable", undefined]);
+  assert.ok(ui.find("Allow for this session"));
+  assert.ok(ui.find("Sharing is off on this device. The server did not confirm revocation."));
+});
+
+test("v3 ignores a late preview after leaving the screen", async () => {
+  let finish;
+  const ui = await v3Screen(name => name === "catalog_v3_list" ? {data:[],nextCursor:null}
+    : new Promise(resolve => { finish = resolve; }));
+  await ui.click("Choose from my vacancies");
+  ui.choose(17);
+  const pending = ui.click("Preview vacancy");
+  ui.leave();
+  finish(fullCard);
+  await pending;
+  assert.ok(!ui.find("Publish vacancy"));
+});
+
+test("v3 directs European Greenhouse links to the single-page reader and US boards to their own adapter", async () => {
+  for (const [host, provider] of [["job-boards.eu.greenhouse.io", "company"], ["job-boards.greenhouse.io", "greenhouse"]]) {
+    const url = "https://" + host + "/example/jobs/123";
+    const ui = await v3Screen(() => ({data:[{source:"greenhouse", url, id:5}], nextCursor:null}));
+    ui.click("Open import form");
+    assert.deepEqual(ui.imports, [[provider, url]]);
+  }
+});
+
+test("v3 cannot read without the pilot enabled", async () => {
+  let returned = false;
+  await renderCatalogV3({isCurrent: () => true, back: () => { returned = true; }, invoke: async name => {
+    assert.equal(name, "catalog_v3_status");
+    return {available:false,enabled:false};
+  }});
+  assert.ok(returned);
+});
+
+test("v3 imports complete cards directly without v2, dispatching an import only once", async () => {
+  const entry = {id:495, ...fullCard};
+  let finish;
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_list") return {data:[entry],nextCursor:null};
+    if (name === "catalog_v3_import") return new Promise(resolve => { finish = resolve; });
+    throw Error(name);
+  });
+  for (const field of [fullCard.title, fullCard.company, fullCard.description, "SQL", "Rust", "Published · 2026-03-12",
+    "Berlin", "Remote", "Full-time", "4,500–5,500 EUR / month", "Pay · net", "18 mo.", "middle", "DE B1",
+    "Countries — DE · Cities — Hamburg · Regions — Bavaria", "hh.ru", fullCard.url]) assert.ok(ui.find(field), field);
+  assert.ok(!ui.find("Open import form"));
+  ui.exchange.enabled = true;
+  const pending = ui.click("Add to collection");
+  await ui.click("Add to collection");
+  assert.deepEqual(ui.calls, [["catalog_v3_status",undefined], ["catalog_v3_list",{cursor:null}], ["catalog_v3_import",{entry}]]);
+  finish({id:64,existing:true});
+  await pending;
+  assert.deepEqual(ui.imports, [{id:64,existing:true}]);
+});
+
+test("v3 RU previews, rejects personal data and requires fresh confirmation for an update", async () => {
+  let rejected = true;
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_list") return {data:[],nextCursor:null};
+    if (name === "catalog_v3_preview") return fullCard;
+    if (name === "catalog_v3_enable") return;
+    if (name === "catalog_v3_share") {
+      if (rejected) throw "private_content";
+      return {status:"updated", id:link.id};
+    }
+    throw Error(name);
+  }, "ru");
+  await ui.click("Разрешить на этот сеанс");
+  await ui.click("Выбрать из моих вакансий");
+  ui.choose(17);
+  await ui.click("Проверить карточку");
+  assert.ok(ui.find("У меня есть право делиться этой вакансией, в ней нет личных данных и контактов"));
+  assert.ok(ui.find(fullCard.description));
+  ui.confirm();
+  await ui.click("Опубликовать вакансию");
+  assert.ok(ui.find("В карточке обнаружены возможные контакты. Публикация заблокирована."));
+  assert.ok(!ui.find("Опубликовать вакансию"));
+  rejected = false;
+  await ui.click("Проверить карточку");
+  assert.equal(ui.find("Опубликовать вакансию").disabled, true);
+  ui.confirm();
+  await ui.click("Опубликовать вакансию");
+  assert.ok(ui.find("Каталог подтвердил приём вакансии."));
+});
+
+test("v3 keeps a local preview separate from a failed import and displays partial pay terms", async () => {
+  const details = {...fullCard.details, salary:null, salaryMin:null};
+  const ui = await v3Screen(name => {
+    if (name === "catalog_v3_list") return {data:[{id:72,...fullCard,details}], nextCursor:null};
+    if (name === "catalog_v3_preview") return fullCard;
+    if (name === "catalog_v3_import") throw "stale_preview";
+    throw Error(name);
+  });
+  assert.ok(ui.find("Pay · EUR · month · net"));
+  await ui.click("Choose from my vacancies");
+  ui.choose(17);
+  await ui.click("Preview vacancy");
+  await ui.click("Add to collection");
+  assert.ok(ui.find("The listing changed or was withdrawn. Refresh the catalog."));
+  assert.ok(ui.find("Publish vacancy"));
+  assert.deepEqual(ui.imports, []);
 });

@@ -11,6 +11,7 @@ mod catalog;
 mod catalog_commands;
 mod catalog_identity;
 mod catalog_publish;
+mod catalog_v3;
 mod cv_file;
 mod diagnostics;
 mod experience_chat;
@@ -264,6 +265,7 @@ fn main() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::Updates::default())
         .manage(catalog::login::Pending::default())
+        .manage(catalog_v3::Pilot::from_env())
         .manage(backup_files::Pending::default())
         .manage(interview::recording::Recordings::default())
         .manage(telegram_channels::Scans::default())
@@ -357,6 +359,13 @@ fn main() {
             ai::ai_codex_models,
             ai::ai_login_codex,
             ai::ai_logout_codex,
+            catalog_v3::catalog_v3_status,
+            catalog_v3::catalog_v3_list,
+            catalog_v3::catalog_v3_import,
+            catalog_v3::catalog_v3_preview,
+            catalog_v3::catalog_v3_enable,
+            catalog_v3::catalog_v3_disable,
+            catalog_v3::catalog_v3_share,
             catalog::session::catalog_state,
             catalog::session::catalog_synced,
             catalog_commands::catalog_list,

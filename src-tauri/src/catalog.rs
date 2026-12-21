@@ -11,7 +11,7 @@ const INVALID_DATA: &str =
 const CONNECTION: &str = "Не удалось связаться с jobAssist. / Could not reach jobAssist.";
 pub(crate) const AUTH: &str = "Войдите в jobAssist повторно. / Sign in to jobAssist again.";
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ID: i64 = (1_i64 << 53) - 1;
+pub(crate) const MAX_ID: i64 = (1_i64 << 53) - 1;
 
 pub(crate) fn normalized_site(site: &str) -> Result<String, String> {
     let input = site.trim();
@@ -37,7 +37,7 @@ pub(crate) fn normalized_site(site: &str) -> Result<String, String> {
     Ok(url.origin().ascii_serialization())
 }
 
-fn client() -> Result<Client, String> {
+pub(crate) fn client() -> Result<Client, String> {
     Client::builder()
         .redirect(redirect::Policy::none())
         .no_proxy()

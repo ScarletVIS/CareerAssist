@@ -431,7 +431,7 @@ function settingsTabs(content, lang, initial, {createPerformance, refreshUsage, 
   return {openLogs, ...Object.fromEntries(tabs.map(({id, panel}) => [id, panel]))};
 }
 
-function jobAssistSettings({lang, invoke, isCurrent, openJobAssist}) {
+function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV3}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const exchange = catalogExchange(invoke);
   const account = element("strong");
@@ -453,6 +453,12 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist}) {
   const disconnect = button(tr("Отключить jobAssist", "Disconnect jobAssist"), exchange.signOut);
   const retry = button(tr("Проверить подключение", "Retry loading connection"), () => exchange.restore());
   actions.append(connect, cancel, retry, toggle, sync, catalog, disconnect);
+  if (openCatalogV3) {
+    void invoke("catalog_v3_status").then(state => {
+      if (!state?.available || !isCurrent()) return;
+      actions.append(button(text(lang, "catalogV3"), openCatalogV3));
+    }).catch(() => { /* The optional pilot is independent of the website account. */ });
+  }
   const card = section("jobAssist", account, help, actions, status, error);
   card.className += " settings-jobassist";
   function refresh() {
@@ -493,7 +499,7 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist}) {
 
 export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, onAnalysisChanged,
   focusAi, onBackup, onCheckUpdates,
-  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist,
+  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist, openCatalogV3,
   focusHh, registerHhRefresh, onHhChange, openTracker, focusLinkedIn, openLinkedInSearch, openLinkedInIntake}) {
   const t = key => text(lang, key);
   const tr = (ru, en) => lang === "en" ? en : ru;
@@ -586,7 +592,7 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const gmailTitle = gmail.querySelector("h2");
   gmailTitle.id = "settings-gmail-title";
   gmailTitle.tabIndex = -1;
-  const jobAssist = jobAssistSettings({lang, invoke, isCurrent, openJobAssist});
+  const jobAssist = jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV3});
   const jobAssistTitle = jobAssist.querySelector("h2");
   jobAssistTitle.tabIndex = -1;
   const platforms = section(lang === "en" ? "Job sites" : "Площадки");

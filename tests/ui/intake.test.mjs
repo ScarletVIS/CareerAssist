@@ -71,10 +71,10 @@ function installDom(t) {
 
 function tree(root) { return [root, ...root.children.flatMap(tree)]; }
 
-function setup(respond, aiPreferences, view, initialProvider, lang = "en") {
+function setup(respond, aiPreferences, view, initialProvider, lang = "en", options = {}) {
   const content = new Element("section"), toolbar = new Element("div"), calls = [];
   let active = true, refreshes = 0;
-  renderIntake({content, toolbar, lang, aiPreferences, view, initialProvider, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
+  renderIntake({content, toolbar, lang, aiPreferences, view, initialProvider, ...options, isCurrent: () => active, back() {}, refresh: () => {refreshes++;},
     invoke: async (name, args) => { calls.push([name, args]); return respond(name, args); }});
   function find(predicate, root = content) {
     const result = tree(root).find(predicate);
@@ -1652,4 +1652,27 @@ test("a feed listing reflects downloaded LinkedIn skills and the selected count"
   checkbox.onchange();
   assert.equal(save.disabled, true);
   assert.equal(save.children[0].textContent, " · 0");
+});
+
+test("opening a catalog link pre-fills the editable intake, with no downloads or automatic AI", async t => {
+  installDom(t);
+  for (const [source, initialUrl, command] of [
+    ["hh", "https://hh.ru/vacancy/123", "headhunter_vacancies"],
+    ["company", "https://career.habr.com/vacancies/123", "company_vacancy"],
+    ["company", "https://job-boards.eu.greenhouse.io/example/jobs/123", "company_vacancy"],
+    ["lever", "https://jobs.lever.co/example/123", "board_vacancies"],
+    ["greenhouse", "https://job-boards.greenhouse.io/example/jobs/123", "board_vacancies"],
+  ]) {
+    const ui = setup(() => { throw Error("offline"); }, {provider:"codex"}, "manual", source, "en",
+      {initialUrl, enableAnalysisByDefault:false});
+    assert.equal(ui.field("Source").value, source);
+    assert.equal(ui.find(node => node.type === "checkbox").checked, false);
+    const input = ui.field("Link to a single vacancy");
+    assert.equal(input.value, initialUrl);
+    assert.deepEqual(ui.calls, []);
+    await ui.submit();
+    assert.equal(ui.calls[0][0], command);
+    assert.equal(ui.calls[0][1].input, initialUrl);
+    assert.equal(input.value, initialUrl);
+  }
 });

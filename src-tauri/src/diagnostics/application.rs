@@ -41,6 +41,13 @@ fn section(operation: &str) -> Option<&'static str> {
         | "chat_send"
         | "chat_clear" => "ai",
         "catalog_state"
+        | "catalog_v3_status"
+        | "catalog_v3_list"
+        | "catalog_v3_import"
+        | "catalog_v3_preview"
+        | "catalog_v3_enable"
+        | "catalog_v3_disable"
+        | "catalog_v3_share"
         | "catalog_synced"
         | "catalog_list"
         | "catalog_open_login"

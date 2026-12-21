@@ -528,8 +528,9 @@ pub fn save_job_with_details(
         && let Some(id) = job.id
     {
         tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM vacancy_intake i WHERE i.vacancy_id=?1
-             AND NOT EXISTS(SELECT 1 FROM vacancy_skill WHERE vacancy_id=i.vacancy_id))",
+            "SELECT (EXISTS(SELECT 1 FROM vacancy_intake WHERE vacancy_id=?1)
+              OR EXISTS(SELECT 1 FROM catalog_vacancy WHERE vacancy_id=?1))
+             AND NOT EXISTS(SELECT 1 FROM vacancy_skill WHERE vacancy_id=?1)",
             [id],
             |row| row.get(0),
         )?

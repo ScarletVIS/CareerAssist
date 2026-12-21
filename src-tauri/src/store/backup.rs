@@ -194,11 +194,17 @@ impl Backup {
             }
         }
         let mut vacancy_ids = HashSet::new();
-        let intake_ids: HashSet<i64> = self
+        let sourced_ids: HashSet<i64> = self
             .intake_sources
             .iter()
             .flatten()
             .map(|entry| entry.vacancy_id)
+            .chain(
+                self.catalog_sources
+                    .iter()
+                    .flatten()
+                    .map(|entry| entry.vacancy_id),
+            )
             .collect();
         for vacancy in &self.vacancies {
             valid_id(vacancy.id, &mut vacancy_ids)?;
@@ -212,7 +218,7 @@ impl Backup {
                 &vacancy.title,
                 &vacancy.skill_ids,
                 &skill_ids,
-                self.version >= 4 && intake_ids.contains(&vacancy.id),
+                self.version >= 4 && sourced_ids.contains(&vacancy.id),
             )?;
         }
         if self.version < 14 && !self.publication_history.is_empty() {

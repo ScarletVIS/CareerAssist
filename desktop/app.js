@@ -3,6 +3,7 @@ import {text, localizePage} from "./i18n.mjs";
 import {renderIntake, renderLinkedInInbox} from "./components/intake.mjs";
 import {renderScheduledSources, scheduledQueryLabel} from "./components/scheduled-sources.mjs";
 import {renderCatalog} from "./components/catalog.mjs";
+import {renderCatalogV3} from "./components/catalog-v3.mjs";
 import {catalogExchange, startCatalogExchange} from "./components/catalog-exchange.mjs";
 import {renderChat} from "./components/vacancy-chat.mjs";
 import {renderDocuments} from "./components/documents.mjs";
@@ -229,7 +230,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     ? `linkedin-${activeId}` : undefined;
   if (inVacancy && !wasInVacancy) {
     vacancyOriginThread = page === "applications" ? hhThread : null;
-    vacancyOrigin = ["applications", "onboarding", "catalog"].includes(page) ? page : "vacancies";
+    vacancyOrigin = ["applications", "onboarding", "catalog", "catalog-v3"].includes(page) ? page : "vacancies";
   }
   page = next;
   activeId = id;
@@ -271,7 +272,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   let owner = page;
   if (inVacancy) owner = vacancyOrigin;
   if (["intake", "experience-gaps"].includes(owner)) owner = "vacancies";
-  if (owner === "catalog") owner = "settings";
+  if (owner === "catalog" || owner === "catalog-v3") owner = "settings";
   const onboardingIntake = page === "intake" && id === "onboarding";
   if (page === "onboarding-sample" || onboardingIntake) owner = "onboarding";
   if (["auto-apply", "gmail"].includes(owner)) owner = "applications";
@@ -303,7 +304,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   };
   const backLabelFor = origin => t({
     vacancy: "backToVacancy", applications: "backToApplications",
-    onboarding: "backToOnboarding", catalog: "backToJobAssist",
+    onboarding: "backToOnboarding", catalog: "backToJobAssist", "catalog-v3": "backToCatalogV3",
   }[origin] ?? "backToJobs");
   if (inVacancy) {
     context.back = originBack;
@@ -366,7 +367,10 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       backLabel: t("backToOnboarding"), enableAnalysisByDefault: false} : {};
     const linkedInOptions = id === "linkedin" ? {initialProvider: "linkedin",
       back: () => navigate("settings", "linkedin"), backLabel: lang === "en" ? "Back to settings" : "К настройкам"} : {};
-    renderIntake({...context, ...guideOptions, ...linkedInOptions, refresh: refreshImportedVacancies, view: "manual"});
+    const linkOptions = id?.fromCatalog ? {initialProvider: id.provider, initialUrl: id.url,
+      back: () => navigate("catalog-v3"), backLabel: t("backToCatalogV3"),
+      enableAnalysisByDefault: false} : {};
+    renderIntake({...context, ...guideOptions, ...linkedInOptions, ...linkOptions, refresh: refreshImportedVacancies, view: "manual"});
     if (onboardingIntake) {
       const title = context.toolbar.querySelector("h1");
       title.tabIndex = -1;
@@ -450,6 +454,18 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       openLinkedInInbox: id => navigate("linkedin-inbox", id)});
   } else if (page === "linkedin-inbox") {
     renderLinkedInInbox({...context, refresh, back: () => navigate("scheduled-search")}, id);
+  } else if (page === "catalog-v3") {
+    renderCatalogV3({...context, back: () => navigate("settings", "jobassist"),
+      openIntake: (provider, url) => navigate("intake", {fromCatalog:true, provider, url}),
+      async afterImport(result) {
+        if (revision !== collectionRevision) return;
+        await refreshImportedVacancies();
+        if (isCurrent()) {
+          navigate("vacancy", result.id);
+          notice(t(result.existing ? "existingJob" : "imported"));
+        }
+      },
+    }).catch(showError);
   } else if (page === "catalog") {
     renderCatalog({...context, back: () => navigate("settings", "jobassist"), async afterBatchImport() {
       await refreshImportedVacancies();
@@ -492,6 +508,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     onAnalysisChanged: () => void invoke("invalidate_search_analysis").catch(showError),
     focusAi: id === "ai", onCheckUpdates: updates.open, onBackup: backups.open,
     focusJobAssist: id === "jobassist", openJobAssist: () => navigate("catalog"),
+    openCatalogV3: () => navigate("catalog-v3"),
     focusGmail: id === "gmail", syncGmail, openGmail: () => navigate("gmail"),
     focusHh: id === "hh", registerHhRefresh, openTracker: backToApplications,
     focusLinkedIn: id === "linkedin", openLinkedInIntake: () => navigate("intake", "linkedin"),

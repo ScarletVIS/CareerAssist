@@ -806,7 +806,7 @@ export function createFeedPanel({provider, lang, invoke, isCurrent, refresh, aiP
 }
 
 export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh,aiPreferences,view,
-  backLabel, initialProvider, enableAnalysisByDefault = true}) {
+  backLabel, initialProvider, initialUrl, enableAnalysisByDefault = true}) {
   const tr = (ru,en) => lang === "en" ? en : ru;
   const manual = view === "manual";
   toolbar.replaceChildren(node("h1", tr("Добавление вакансий", "Add vacancies")));
@@ -913,6 +913,7 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
     if (id === "company" || (manual && id !== "linkedin" && id !== "himalayas")) {
       const input = field(config, tr("Ссылка на одну вакансию", "Link to a single vacancy"));
       input.type = "url";
+      if (initialUrl && id === initialProvider) input.value = initialUrl;
       input.required = true;
       input.maxLength = 4096;
       action.textContent = tr("Загрузить вакансию", "Load vacancy");

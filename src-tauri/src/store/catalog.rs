@@ -1,4 +1,5 @@
 mod exchange;
+pub(crate) mod v3;
 pub(super) use exchange::{
     backfill_exchange_keys, backfill_linked_keys, matching_posting, reindex,
 };
@@ -120,10 +121,40 @@ pub(crate) fn import_dated(
         Some(id) => id,
         None => write_job(&tx, &job, false)?,
     };
+    finish_import(
+        &tx,
+        site,
+        remote_id,
+        id,
+        Snapshot {
+            description,
+            url,
+            published,
+        },
+    )?;
+    tx.commit()?;
+    Ok(Imported {
+        id,
+        existing: existing.is_some(),
+    })
+}
+
+fn finish_import(
+    tx: &Transaction<'_>,
+    site: String,
+    remote_id: i64,
+    id: i64,
+    snapshot: Snapshot<'_>,
+) -> Result<()> {
+    let Snapshot {
+        description,
+        url,
+        published,
+    } = snapshot;
     // Preserve the first mapping on a site even if it serves the same posting
     // under another ID. Import is never an acknowledgement of a pending POST.
-    if !reserved(&tx, &site, id)? {
-        super::publications::record(&tx, id, url, published, Some((&site, remote_id)))?;
+    if !reserved(tx, &site, id)? {
+        super::publications::record(tx, id, url, published, Some((&site, remote_id)))?;
         let source = Source {
             site,
             remote_id,
@@ -132,21 +163,17 @@ pub(crate) fn import_dated(
             url: url.map(str::to_owned),
         };
         source.check()?;
-        source.insert(&tx)?;
-    } else if linked_id(&tx, &site, id)?.is_some() {
-        super::publications::record(&tx, id, url, published, Some((&site, remote_id)))?;
+        source.insert(tx)?;
+    } else if linked_id(tx, &site, id)?.is_some() {
+        super::publications::record(tx, id, url, published, Some((&site, remote_id)))?;
     }
     if let Some(url) = url {
-        super::vacancy_searches::record_pending_days(&tx, id, url)?;
+        super::vacancy_searches::record_pending_days(tx, id, url)?;
         if let Some(key) = crate::catalog_identity::url_key(url) {
-            super::telegram_channels::resolve_linked(&tx, id, &key)?;
+            super::telegram_channels::resolve_linked(tx, id, &key)?;
         }
     }
-    tx.commit()?;
-    Ok(Imported {
-        id,
-        existing: existing.is_some(),
-    })
+    Ok(())
 }
 
 pub(crate) fn reserved(conn: &Connection, site: &str, id: i64) -> Result<bool> {

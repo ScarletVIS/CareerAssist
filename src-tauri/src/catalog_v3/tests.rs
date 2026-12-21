@@ -119,6 +119,60 @@ fn empty_skills_backup_id_collisions_and_restore_guards() {
 }
 
 #[test]
+fn production_is_opt_in_and_cannot_be_used_by_the_live_test() {
+    let dev = "http://127.0.0.1:18000/api/v3";
+    let packaged = Some(PRODUCTION_API);
+    assert_eq!(configured_base(None, None), None);
+    assert_eq!(configured_base(None, Some(dev)), None);
+    assert_eq!(configured_base(None, packaged).as_deref(), packaged);
+    assert_eq!(
+        configured_base(Some(PRODUCTION_API.as_ref()), None).as_deref(),
+        packaged
+    );
+    assert_eq!(
+        configured_base(Some(dev.as_ref()), packaged).as_deref(),
+        Some(dev)
+    );
+    assert!(configured_base(Some("".as_ref()), packaged).is_none());
+    assert!(configured_base(Some("invalid".as_ref()), packaged).is_none());
+    assert!(local_base(PRODUCTION_API).is_none());
+    assert!(local_base("https://homeassistjob.com/api/v3/").is_none());
+}
+
+#[test]
+fn production_requests_and_imports_use_the_same_https_origin() {
+    let base = base_url("https://homeassistjob.com/api/v3/").unwrap();
+    let pilot = Pilot::new(Some(base));
+    let request = pilot
+        .signed(
+            &Installation::test("test".into()),
+            Method::GET,
+            "/vacancies",
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.url().as_str(),
+        "https://homeassistjob.com/api/v3/vacancies"
+    );
+    let origin = pilot.base().unwrap().strip_suffix("/api/v3").unwrap();
+    let (mut src, id) = intake(URL);
+    let card = snapshot(&mut src, id).unwrap();
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let rev = crate::browser_profiles::revision(&db).unwrap();
+    let saved = store::catalog::v3::import(&mut db, origin, 42, card.clone(), &rev).unwrap();
+    assert_eq!(
+        store::catalog::sources(&db, saved.id).unwrap()[0].site,
+        "https://homeassistjob.com"
+    );
+    let again = store::catalog::v3::import(&mut db, origin, 42, card, &rev).unwrap();
+    assert!(again.existing);
+    assert_eq!(again.id, saved.id);
+}
+
+#[test]
 fn pin_origin_and_reject_untrusted_responses() {
     let base = "http://127.0.0.1:18000/api/v3";
     assert_eq!(base_url(base).as_deref(), Some(base));
@@ -126,6 +180,14 @@ fn pin_origin_and_reject_untrusted_responses() {
         "http://127.0.0.1:18000/api/v2",
         "http://127.0.0.1:1@evil.org/api/v3",
         "https://host.example/api/v3",
+        "http://homeassistjob.com/api/v3",
+        "https://homeassistjob.com:444/api/v3",
+        "https://homeassistjob.com@host.example/api/v3",
+        "https://homeassistjob.com.example/api/v3",
+        "https://api.homeassistjob.com/api/v3",
+        "https://homeassistjob.com/api/v3?query",
+        "https://homeassistjob.com/api/v3#section",
+        "https://homeassistjob.com/api/v3//",
         "http://127.0.0.1:0/api/v3",
     ] {
         assert!(base_url(input).is_none());
@@ -254,11 +316,18 @@ async fn browser(raw: &str) -> std::result::Result<(), String> {
 #[tokio::test]
 #[ignore = "Requires a fresh local jobAssist API v3, set CAREERASSIST_CATALOG_V3_URL"]
 async fn live() {
+    // Never inherit a release URL for a test that publishes synthetic data.
+    let base = std::env::var("CAREERASSIST_CATALOG_V3_URL")
+        .ok()
+        .as_deref()
+        .and_then(local_base)
+        .expect("set CAREERASSIST_CATALOG_V3_URL to a fresh loopback test API");
+    let local = || Pilot::new(Some(base.clone()));
     let (mut conn, id) = intake(URL);
     let card = snapshot(&mut conn, id).unwrap();
     let db = Collection::new(conn);
-    let writer = Pilot::from_env();
-    let reader = Pilot::from_env();
+    let writer = local();
+    let reader = local();
     assert_eq!(writer.enable(&db, false).await, Err("consent_required"));
     assert_eq!(
         writer.share(&db, id, &card, true).await.err(),
@@ -289,7 +358,7 @@ async fn live() {
     assert!(reader.status(&second).await.unwrap().remembered);
     reader.enable(&second, true).await.unwrap();
     drop(reader);
-    let reader = Pilot::from_env();
+    let reader = local();
     let restored = reader.status(&second).await.unwrap();
     assert!(restored.connected && restored.remembered);
     assert!(!restored.enabled && !restored.automatic);
@@ -334,7 +403,7 @@ async fn live() {
     writer.list(&db, None).await.unwrap();
     writer.logout().await.unwrap();
     reader.logout().await.unwrap();
-    assert!(!Pilot::from_env().status(&second).await.unwrap().connected);
+    assert!(!local().status(&second).await.unwrap().connected);
     assert_eq!(writer.list(&db, None).await.err(), Some(UNAUTHORIZED));
     let mut conn = second.into_inner().unwrap();
     assert_eq!(

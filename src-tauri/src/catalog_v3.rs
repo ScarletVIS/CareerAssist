@@ -1,4 +1,4 @@
-//! Explicit vacancy sharing on a local API v3 pilot.
+//! Explicit vacancy sharing on the CareerAssist HTTPS service or a local test API.
 //! Neither v2 credentials nor collection IDs are part of the wire protocol.
 mod auth;
 pub(crate) mod background;
@@ -117,7 +117,26 @@ pub(crate) struct Receipt {
     id: Option<i64>,
 }
 
+const PRODUCTION_API: &str = "https://homeassistjob.com/api/v3";
+
+fn configured_base(runtime: Option<&std::ffi::OsStr>, packaged: Option<&str>) -> Option<String> {
+    // Only a missing runtime variable permits the packaged default. An empty,
+    // malformed or non-UTF8 override must never silently select production.
+    match runtime {
+        Some(value) => base_url(value.to_str()?),
+        None => base_url(packaged?).filter(|url| url == PRODUCTION_API),
+    }
+}
+
 fn base_url(input: &str) -> Option<String> {
+    let raw = input.strip_suffix('/').unwrap_or(input);
+    if raw == PRODUCTION_API {
+        return Some(raw.to_owned());
+    }
+    local_base(input)
+}
+
+fn local_base(input: &str) -> Option<String> {
     let raw = input.strip_suffix('/').unwrap_or(input);
     let port = raw
         .strip_prefix("http://127.0.0.1:")?
@@ -302,10 +321,13 @@ fn authorized(session: &mut Option<Installation>, db: &Collection) -> bool {
 
 impl Pilot {
     pub(crate) fn from_env() -> Self {
-        let base = std::env::var("CAREERASSIST_CATALOG_V3_URL")
-            .ok()
-            .as_deref()
-            .and_then(base_url);
+        Self::new(configured_base(
+            std::env::var_os("CAREERASSIST_CATALOG_V3_URL").as_deref(),
+            option_env!("CAREERASSIST_CATALOG_V3_URL"),
+        ))
+    }
+
+    fn new(base: Option<String>) -> Self {
         Self {
             base,
             pending_login: Default::default(),

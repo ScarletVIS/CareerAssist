@@ -31,7 +31,7 @@ pub(crate) struct Preview {
 
 // Himalayas permits local use but excludes redistribution to other job boards.
 // Check the original import as well as edits, even when the caller omits the URL.
-fn local_only(conn: &Connection, id: i64) -> store::Result<bool> {
+pub(crate) fn local_only(conn: &Connection, id: i64) -> store::Result<bool> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(
@@ -42,6 +42,17 @@ fn local_only(conn: &Connection, id: i64) -> store::Result<bool> {
         )",
         )?
         .query_row([id], |r| r.get(0))?)
+}
+
+// The v3 pilot is registered as a distinct loopback origin. The v2 outbox
+// already skips every catalog import. Also gate preview and direct IPC calls.
+fn from_pilot(conn: &Connection, id: i64) -> store::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_vacancy WHERE vacancy_id=?1
+            AND (site='http://127.0.0.1' OR site GLOB 'http://127.0.0.1:*'))",
+        [id],
+        |row| row.get(0),
+    )?)
 }
 
 fn draft(conn: &Connection, job: store::Job) -> store::Result<PublicDraft> {
@@ -109,7 +120,7 @@ pub(crate) fn publication_preview(db: Db<'_>, site: String) -> Result<Vec<Previe
         let mut previews = Vec::with_capacity(jobs.len());
         for job in jobs {
             if let Some(id) = job.id
-                && local_only(conn, id)?
+                && (local_only(conn, id)? || from_pilot(conn, id)?)
             {
                 continue;
             }
@@ -192,6 +203,9 @@ fn claim(
     retry: bool,
 ) -> store::Result<Claim> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if from_pilot(&tx, item.id)? {
+        return Err("Вакансия из каталога v3. / Imported from the v3 catalog.".into());
+    }
     if local_only(&tx, item.id)?
         || item.url.as_deref().is_some_and(|value| {
             reqwest::Url::parse(value).is_ok_and(|url| url.host_str() == Some("himalayas.app"))
@@ -500,6 +514,60 @@ mod tests {
                 .items
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pilot_import_on_default_port_cannot_be_relayed_to_v2() {
+        let mut conn = store::open(std::path::Path::new(":memory:")).unwrap();
+        let rev = crate::browser_profiles::revision(&conn).unwrap();
+        let card = crate::catalog_v3::card::Card {
+            title: "Data Engineer".into(),
+            source: "hh".into(),
+            url: "https://hh.ru/vacancy/543".into(),
+            description: "Build data pipelines and test operational software.".into(),
+            ..Default::default()
+        };
+        let id = store::catalog::v3::import(&mut conn, "http://127.0.0.1:80", 1, card, &rev)
+            .unwrap()
+            .id;
+        assert!(from_pilot(&conn, id).unwrap());
+        assert!(outbox(&mut conn, Some(0)).unwrap().items.is_empty());
+        let job = store::job(&mut conn, id).unwrap();
+        let item = draft(&conn, job).unwrap();
+        assert!(claim(&mut conn, "https://example.test", &item, false).is_err());
+    }
+
+    #[test]
+    fn v3_import_does_not_hide_an_unresolved_v2_post() {
+        let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+        let draft = store::intake::Draft {
+            title: "Data Engineer".into(),
+            company: "Example".into(),
+            skills: vec!["Rust".into()],
+            description: "Build data pipelines and test operational software.".into(),
+            url: "https://hh.ru/vacancy/1234".into(),
+            application_url: None,
+            published_at: None,
+            metadata: None,
+        };
+        let id = store::intake::save(&mut db, &draft).unwrap().id;
+        let job = store::job(&mut db, id).unwrap();
+        let item = super::draft(&db, job).unwrap();
+        let site = "https://example.test";
+        let Claim::Send(initial) = claim(&mut db, site, &item, false).unwrap() else {
+            panic!()
+        };
+        let rev = crate::browser_profiles::revision(&db).unwrap();
+        let card = store::catalog::v3::snapshot(&db.transaction().unwrap(), id).unwrap();
+        let result =
+            store::catalog::v3::import(&mut db, "http://127.0.0.1:12345", 5, card, &rev).unwrap();
+        assert!(result.existing);
+        assert_eq!(result.id, id);
+        assert!(!from_pilot(&db, id).unwrap());
+        let Claim::Send(retry) = claim(&mut db, site, &item, true).unwrap() else {
+            panic!()
+        };
+        assert_ne!(initial, retry);
     }
 
     #[test]

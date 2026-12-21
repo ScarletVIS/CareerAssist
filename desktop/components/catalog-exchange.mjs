@@ -90,6 +90,11 @@ export function catalogExchange(invoke) {
     },
     enable() {
       if (!state.account || state.signingOut || state.running || state.enabled) return;
+      if (state.v3Active?.()) {
+        state.error = "Сначала остановите автообмен в каталоге вакансий v3. / Stop automatic exchange in vacancy catalog v3 first.";
+        state.changed?.();
+        return;
+      }
       state.enabled = true;
       state.result = null;
       cursor = null;

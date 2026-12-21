@@ -193,7 +193,7 @@ function vacancyScore(item, t) {
   return score;
 }
 
-function vacancyFacts(item, t, lang) {
+export function vacancyFacts(item, t, lang) {
   const facts = node("dl", null, "vacancy-facts");
   const unknown = t("vacancyUnspecified");
   const pay = formatVacancyPay(item, lang);

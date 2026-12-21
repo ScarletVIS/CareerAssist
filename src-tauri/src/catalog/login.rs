@@ -18,7 +18,7 @@ const LOGIN: &str = "https://homeassistjob.com/login";
 pub(crate) const SITE: &str = "https://api.homeassistjob.com/api/v2";
 pub(crate) const CANCELLED: &str = "Вход в jobAssist отменён. / Sign-in to jobAssist cancelled.";
 const FAILED: &str = "Не удалось войти через сайт jobAssist. Попробуйте ещё раз. / Could not sign in via jobAssist. Please try again.";
-const TIMEOUT: &str =
+pub(crate) const TIMEOUT: &str =
     "Время ожидания истекло. Начните вход заново. / Sign-in timed out. Start again.";
 
 #[derive(Default)]
@@ -79,9 +79,9 @@ pub(super) fn random_value() -> Result<String, String> {
     Ok(BASE64_URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn login_url(port: u16, state: &str, verifier: &str) -> Result<Url, String> {
+fn login_url(destination: &str, port: u16, state: &str, verifier: &str) -> Result<Url, String> {
     let challenge = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = Url::parse(LOGIN).map_err(|_| FAILED)?;
+    let mut url = Url::parse(destination).map_err(|_| FAILED)?;
     url.query_pairs_mut().extend_pairs([
         ("desktop_port", port.to_string().as_str()),
         ("desktop_state", state),
@@ -191,21 +191,30 @@ fn parse_session(bytes: &[u8]) -> Result<Session, String> {
     Ok(session)
 }
 
-async fn browser_ticket(english: bool) -> Result<(String, String), String> {
+// All destinations and extra parameters are selected in Rust. The webview
+// receives neither the browser URL nor the callback ticket or PKCE verifier.
+pub(crate) async fn browser_ticket_at(
+    english: bool,
+    destination: &str,
+    extra: &[(&str, &str)],
+    launch: impl AsyncFnOnce(&str) -> Result<(), String>,
+) -> Result<(String, String), String> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| FAILED)?;
     let state = random_value()?;
     let verifier = random_value()?;
-    let url = login_url(
+    let mut url = login_url(
+        destination,
         listener.local_addr().map_err(|_| FAILED)?.port(),
         &state,
         &verifier,
     )?;
+    url.query_pairs_mut().extend_pairs(extra.iter().copied());
     let code = timeout(Duration::from_secs(300), async {
         let callback = wait_for_browser(&listener, &state, english);
         tokio::pin!(callback);
         tokio::select! {
             result = &mut callback => result,
-            launched = crate::browser_link::open(url.as_str()) => {
+            launched = launch(url.as_str()) => {
                 launched?;
                 callback.await
             }
@@ -273,7 +282,7 @@ pub(crate) async fn catalog_open_login(
         let (code, verifier) = tokio::select! {
             biased;
             _ = cancelled.changed() => return Err(CANCELLED.into()),
-            result = browser_ticket(lang == "en") => result?,
+            result = browser_ticket_at(lang == "en",LOGIN,&[],crate::browser_link::open) => result?,
         };
         let session = redeem(SITE, &code, &verifier).await?;
         let saved = pending.commit(attempt, || {
@@ -318,7 +327,7 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let state = random_value().unwrap();
         assert_eq!(state.len(), 43);
-        let url = login_url(49201, &state, verifier).unwrap();
+        let url = login_url(LOGIN, 49201, &state, verifier).unwrap();
         assert_eq!(
             url.as_str(),
             format!(

@@ -22,6 +22,89 @@ fn applicant() -> Applicant {
 }
 
 #[test]
+fn review_accepts_a_fresh_session_but_not_a_different_form_or_payload() {
+    let key = |html: &str, applicant: &Applicant| {
+        let parse::Page::Form(spec) = parse::page(&posting(), html).unwrap() else {
+            panic!()
+        };
+        Form {
+            posting: posting(),
+            page: posting(),
+            spec,
+            jar: Arc::new(Jar::default()),
+        }
+        .review_key(applicant)
+        .unwrap()
+    };
+    let saved = key(FORM, &applicant());
+    assert_eq!(
+        saved,
+        key(&FORM.replace("session-token", "fresh"), &applicant())
+    );
+    for modified in [
+        FORM.replace("/jobs/42/apply", "/jobs/43/apply"),
+        FORM.replace("candidate_cv", "other_field"),
+        FORM.replace("value=\"apply\"", "value=\"different-job\""),
+        FORM.replace("cover_letter", "other_field"),
+    ] {
+        assert_ne!(saved, key(&modified, &applicant()));
+    }
+    let mut changed = applicant();
+    changed.letter = "A different letter".into();
+    assert_ne!(saved, key(FORM, &changed));
+}
+
+#[test]
+fn reviewed_edit_preserves_the_original_form_check_and_validates_the_final_letter() {
+    let form = |html: &str| {
+        let parse::Page::Form(spec) = parse::page(&posting(), html).unwrap() else {
+            panic!()
+        };
+        Form {
+            posting: posting(),
+            page: posting(),
+            spec,
+            jar: Arc::new(Jar::default()),
+        }
+    };
+    let original = FORM.replace("maxlength=", "minlength=\"5\" maxlength=");
+    let key = form(&original).review_key(&applicant()).unwrap();
+    let fresh = form(&original.replace("session-token", "fresh"));
+    assert_eq!(fresh.letter_bounds(), Some((5, 32)));
+    let unchanged = fresh.reviewed_applicant(applicant(), &key, None).unwrap();
+    assert_eq!(unchanged.letter, applicant().letter);
+    let edit = "New letter 📝";
+    let changed = fresh
+        .reviewed_applicant(applicant(), &key, Some(edit))
+        .unwrap();
+    let fields = fresh.spec.values(&changed).unwrap();
+    assert!(fields.contains(&("cover_letter", edit, None)));
+    assert!(fields.contains(&("csrf", "fresh", None)));
+    for invalid in ["", "1234", "12345\0", &"📝".repeat(17)] {
+        assert!(
+            fresh
+                .reviewed_applicant(applicant(), &key, Some(invalid))
+                .is_err()
+        );
+    }
+    let other = form(&original.replace("/jobs/42/apply", "/other"));
+    assert!(
+        other
+            .reviewed_applicant(applicant(), &key, Some(edit))
+            .is_err()
+    );
+    let without = form(&FORM.replace("cover_letter", "other_field"));
+    let mut plain = applicant();
+    plain.letter.clear();
+    let plain_key = without.review_key(&plain).unwrap();
+    assert!(
+        without
+            .reviewed_applicant(plain, &plain_key, Some(edit))
+            .is_err()
+    );
+}
+
+#[test]
 fn text_form_uses_saved_resume_and_page_token_only() {
     let parse::Page::Form(spec) = parse::page(&posting(), FORM).unwrap() else {
         panic!()

@@ -2,7 +2,10 @@
 use super::{
     Result, apply_filters::Filters, documents, intake, scheduled_sources::Provider, vacancy_inbox,
 };
-use crate::telegram_sender::Delivery;
+use crate::{apply_letter::Candidate, telegram_sender::Delivery};
+
+mod review;
+pub(crate) use review::{approve, decline, edit_review, reviews, stage_review};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -13,37 +16,42 @@ pub(crate) struct Rule {
     pub channel_ids: Vec<i64>,
     pub resume_id: i64,
     pub daily_limit: i64,
+    #[serde(default)]
+    pub interval_minutes: i64,
+    #[serde(default)]
+    pub require_confirmation: bool,
     pub letter_provider: Option<crate::ai::Provider>,
     #[serde(default)]
     pub filters: Filters,
 }
 
 pub(crate) fn load(conn: &Connection) -> Result<Rule> {
-    let (enabled, channels, resume_id, daily_limit, letter_provider, filters) = conn.query_row(
+    let (mut rule, channels, filters) = conn.query_row(
         "SELECT enabled AND resume_id IS NOT NULL,
                 (SELECT json_group_array(channel_id ORDER BY channel_id) FROM telegram_apply_channel),
-                coalesce(resume_id,0),daily_limit,letter_provider,filters FROM telegram_apply_rule",
+                coalesce(resume_id,0),daily_limit,interval_minutes,letter_provider,filters,require_confirmation
+         FROM telegram_apply_rule",
         [],
         |row| {
             Ok((
-                row.get::<_, bool>(0)?,
+                Rule {
+                    enabled: row.get(0)?,
+                    channel_ids: vec![],
+                    resume_id: row.get(2)?,
+                    daily_limit: row.get(3)?,
+                    interval_minutes: row.get(4)?,
+                    letter_provider: row.get(5)?,
+                    filters: Filters::default(),
+                    require_confirmation: row.get(7)?,
+                },
                 row.get::<_, String>(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
             ))
         },
     )?;
-    let channel_ids: Vec<i64> = serde_json::from_str(&channels)?;
-    Ok(Rule {
-        enabled: enabled && !channel_ids.is_empty(),
-        channel_ids,
-        resume_id,
-        daily_limit,
-        letter_provider,
-        filters: serde_json::from_str(&filters)?,
-    })
+    rule.channel_ids = serde_json::from_str(&channels)?;
+    rule.filters = serde_json::from_str(&filters)?;
+    Ok(rule)
 }
 
 #[derive(PartialEq, Eq)]
@@ -70,6 +78,12 @@ pub(crate) fn save(
     if !(1..=200).contains(&rule.daily_limit) {
         return Err("Проверьте дневной лимит (1–200). / Check the daily limit (1–200).".into());
     }
+    if !(0..=10_080).contains(&rule.interval_minutes) {
+        return Err(
+            "Укажите интервал от 0 до 10 080 минут. / Enter an interval of 0 to 10,080 minutes."
+                .into(),
+        );
+    }
     if rule.enabled
         && !account_id
             .parse::<u64>()
@@ -91,8 +105,13 @@ pub(crate) fn save(
            AND (NOT ?2 OR (enabled=1 AND stopped=0))",
         params![serde_json::to_string(&rule.channel_ids)?, rule.enabled],
     )?;
-    if (rule.enabled && selected == 0) || selected != rule.channel_ids.len() {
-        return Err("Выберите активные каналы Telegram без повторов. / Select active Telegram channels without duplicates.".into());
+    let active = tx.query_row(
+        "SELECT count(*) FROM telegram_channel WHERE enabled=1 AND stopped=0",
+        [],
+        |row| row.get::<_, usize>(0),
+    )?;
+    if selected != rule.channel_ids.len() || (rule.enabled && selected != active) {
+        return Err("Проверьте расписания Telegram и откройте автоотклики заново. / Check your Telegram schedules and reopen automatic applications.".into());
     }
     let valid_resume:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM document_version WHERE id=? AND kind='resume' AND vacancy_id IS NULL)",
         [rule.resume_id], |r|r.get(0))?;
@@ -108,14 +127,17 @@ pub(crate) fn save(
     )?;
     tx.execute(
         "UPDATE telegram_apply_rule SET enabled=?1,revision=revision+1,
-        resume_id=nullif(?2,0),daily_limit=?3,message='',letter_provider=?4,account_id=?5,filters=?6",
+        resume_id=nullif(?2,0),daily_limit=?3,message='',letter_provider=?4,account_id=?5,filters=?6,
+        interval_minutes=?7,require_confirmation=?8",
         params![
             rule.enabled,
             rule.resume_id,
             rule.daily_limit,
             rule.letter_provider,
             if rule.enabled { account_id } else { "" },
-            serde_json::to_string(&rule.filters)?
+            serde_json::to_string(&rule.filters)?,
+            rule.interval_minutes,
+            rule.require_confirmation,
         ],
     )?;
     tx.commit()?;
@@ -137,13 +159,14 @@ pub(super) fn reset_collection(tx: &Transaction) -> Result<()> {
     tx.execute("DELETE FROM telegram_apply_channel", [])?;
     tx.execute(
         "UPDATE telegram_apply_rule SET enabled=0,revision=revision+1,
-        resume_id=NULL,daily_limit=5,account_id='',message='',letter_provider=NULL,filters='{}'",
+        resume_id=NULL,daily_limit=5,interval_minutes=0,require_confirmation=0,account_id='',message='',letter_provider=NULL,filters='{}'",
         [],
     )?;
     tx.execute("DELETE FROM telegram_apply_job WHERE status='queued'", [])?;
     Ok(())
 }
 
+#[derive(Serialize)]
 pub(crate) struct Work {
     pub post_url: String,
     pub title: String,
@@ -151,6 +174,7 @@ pub(crate) struct Work {
     pub resume: String,
     pub account_id: String,
     pub letter_provider: Option<crate::ai::Provider>,
+    pub require_confirmation: bool,
     include_cases: bool,
     revision: i64,
     collection: String,
@@ -173,72 +197,161 @@ impl Work {
     }
 }
 
+// Both limits apply across Telegram channels. Only the daily limit resets at midnight.
+const DELIVERY_ALLOWED: &str = "
+    (SELECT count(*) FROM telegram_apply_job WHERE status IN ('sent','uncertain','pending')
+        AND attempted_at >= unixepoch('now','localtime','start of day','utc')) < r.daily_limit
+    AND (r.interval_minutes=0 OR NOT EXISTS(
+        SELECT 1 FROM telegram_apply_job WHERE status IN ('sent','uncertain','pending')
+          AND attempted_at > unixepoch() - 60*r.interval_minutes))";
+
+const WORK: &str = "
+    SELECT j.post_url,j.title,j.description,d.body,r.account_id,r.letter_provider,r.revision,
+           cs.revision,d.id,c.id,coalesce(json_extract(r.filters,'$.includeCases'),0),r.require_confirmation,
+           j.review_id,j.review_data
+    FROM telegram_apply_rule r
+    JOIN document_version d ON d.id=r.resume_id
+    JOIN telegram_apply_job j ON j.status='queued'
+    JOIN telegram_apply_channel a ON a.channel_id=j.channel_id
+    JOIN telegram_channel c ON c.id=a.channel_id
+    CROSS JOIN collection_restore_state cs
+    WHERE r.enabled=1 AND c.enabled=1 AND c.stopped=0 AND d.kind='resume' AND d.vacancy_id IS NULL";
+
+fn read_work(r: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
+    Ok(Work {
+        post_url: r.get(0)?,
+        title: r.get(1)?,
+        description: r.get(2)?,
+        resume: r.get(3)?,
+        account_id: r.get(4)?,
+        letter_provider: r.get(5)?,
+        revision: r.get(6)?,
+        collection: r.get(7)?,
+        resume_id: r.get(8)?,
+        channel_id: r.get(9)?,
+        include_cases: r.get(10)?,
+        require_confirmation: r.get(11)?,
+    })
+}
+
 pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
-    Ok(conn.query_row(
-        "SELECT j.post_url,j.title,j.description,d.body,r.account_id,r.letter_provider,r.revision,
-                cs.revision,d.id,c.id,coalesce(json_extract(r.filters,'$.includeCases'),0)
-         FROM telegram_apply_rule r
-         JOIN document_version d ON d.id=r.resume_id
-         JOIN telegram_apply_job j ON j.status='queued'
-         JOIN telegram_apply_channel a ON a.channel_id=j.channel_id
-         JOIN telegram_channel c ON c.id=a.channel_id
-         CROSS JOIN collection_restore_state cs
-         WHERE r.enabled=1 AND c.enabled=1 AND c.stopped=0 AND d.kind='resume' AND d.vacancy_id IS NULL
-           AND (SELECT count(*) FROM telegram_apply_job WHERE status IN ('pending','sent','uncertain')
-                AND attempted_at>=unixepoch('now','localtime','start of day','utc'))<r.daily_limit
-         ORDER BY j.rowid LIMIT 1",[],|r|Ok(Work {
-            post_url:r.get(0)?,title:r.get(1)?,description:r.get(2)?,resume:r.get(3)?,
-            account_id:r.get(4)?,letter_provider:r.get(5)?,revision:r.get(6)?,collection:r.get(7)?,
-            resume_id:r.get(8)?,channel_id:r.get(9)?,include_cases:r.get(10)?,
-        })).optional()?)
+    Ok(conn
+        .query_row(
+            &format!(
+                "{WORK} AND j.review_id IS NULL AND {DELIVERY_ALLOWED}
+           AND (r.require_confirmation=0 OR (SELECT count(*) FROM telegram_apply_job q
+                 JOIN telegram_channel ch ON ch.id=q.channel_id
+                 WHERE q.review_id IS NOT NULL AND ch.enabled=1 AND ch.stopped=0)<10)
+         ORDER BY j.rowid LIMIT 1"
+            ),
+            [],
+            read_work,
+        )
+        .optional()?)
 }
 
 pub(crate) fn skip(conn: &Connection, work: &Work, reason: &str) -> Result<()> {
-    conn.execute("UPDATE telegram_apply_job SET status='skipped',message=?1,attempted_at=unixepoch()
-        WHERE post_url=?2 AND status='queued' AND EXISTS(SELECT 1 FROM telegram_apply_rule WHERE revision=?3)",
-        params![reason,work.post_url,work.revision])?;
+    dismiss(conn, work, reason, None)
+}
+
+fn dismiss(conn: &Connection, work: &Work, reason: &str, review_id: Option<&str>) -> Result<()> {
+    conn.execute(
+        "UPDATE telegram_apply_job SET status='skipped',message=?1,attempted_at=unixepoch()
+        WHERE post_url=?2 AND status='queued' AND review_id IS ?4
+          AND EXISTS(SELECT 1 FROM telegram_apply_rule WHERE revision=?3)",
+        params![reason, work.post_url, work.revision, review_id],
+    )?;
     Ok(())
 }
 
 pub(crate) fn reserve(conn: &mut Connection, work: &Work, recipient: &str) -> Result<bool> {
-    check(conn, work, recipient, true)
+    if work.require_confirmation {
+        return Ok(false);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let username = crate::telegram::channel_name(recipient)?;
+    let reserved = reserve_checked(&tx, work, &username, None)?;
+    tx.commit()?;
+    Ok(reserved)
+}
+
+fn reserve_checked(
+    tx: &Transaction,
+    work: &Work,
+    username: &str,
+    review_id: Option<&str>,
+) -> Result<bool> {
+    let Some(body_key) = eligible(tx, work, username, review_id)? else {
+        return Ok(false);
+    };
+    Ok(tx.execute("UPDATE telegram_apply_job SET status='pending',attempted_at=unixepoch(),recipient=?1,body_key=?2
+        WHERE post_url=?3 AND status='queued' AND review_id IS ?4",
+        params![username,body_key,work.post_url,review_id])? == 1)
 }
 
 pub(crate) fn prepare_letter(
     conn: &mut Connection,
     work: &Work,
     recipient: &str,
-) -> Result<crate::apply_letter::Candidate> {
-    if !check(conn, work, recipient, false)? {
+) -> Result<Candidate> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let username = crate::telegram::channel_name(recipient)?;
+    if eligible(&tx, work, &username, None)?.is_none() {
+        tx.commit()?;
         return Err("Application no longer eligible".into());
     }
-    crate::apply_letter::Candidate::read(conn, &work.draft(), work.include_cases)
+    let candidate = Candidate::read_in(&tx, &work.draft(), work.include_cases)?;
+    tx.commit()?;
+    Ok(candidate)
 }
 
-fn check(conn: &mut Connection, work: &Work, recipient: &str, reserve: bool) -> Result<bool> {
-    let username = crate::telegram::channel_name(recipient)?;
+// The same checks run before drafting, before showing a preview and again in
+// the transaction that turns an approved (or automatic) delivery into pending.
+fn eligible(
+    tx: &Transaction,
+    work: &Work,
+    username: &str,
+    review_id: Option<&str>,
+) -> Result<Option<String>> {
     let draft = work.draft();
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let filters = tx.query_row(
-        "SELECT r.filters FROM telegram_apply_rule r
-         JOIN telegram_apply_job j ON j.post_url=?2 AND j.status='queued'
+    let filters = tx
+        .query_row(
+            &format!(
+                "SELECT r.filters FROM telegram_apply_rule r
+         JOIN telegram_apply_job j ON j.post_url=?2 AND j.status='queued' AND j.review_id IS ?3
          JOIN telegram_apply_channel a ON a.channel_id=j.channel_id
          JOIN telegram_channel c ON c.id=a.channel_id
-         WHERE r.enabled=1 AND r.revision=?1 AND r.resume_id IS NOT NULL AND c.enabled=1 AND c.stopped=0
-           AND (SELECT count(*) FROM telegram_apply_job WHERE status IN ('pending','sent','uncertain')
-                AND attempted_at>=unixepoch('now','localtime','start of day','utc'))<r.daily_limit",
-        params![work.revision, work.post_url],
-        |r| r.get::<_, String>(0),
-    ).optional()?;
+         JOIN document_version d ON d.id=r.resume_id
+         WHERE r.enabled=1 AND r.revision=?1 AND c.enabled=1 AND c.stopped=0
+           AND d.id=?4 AND d.body=?5 AND d.kind='resume' AND d.vacancy_id IS NULL
+           AND r.require_confirmation=?6 AND r.account_id=?7 AND c.id=?8
+           AND j.title=?9 AND j.description=?10
+           AND (SELECT revision FROM collection_restore_state)=?11 AND {DELIVERY_ALLOWED}"
+            ),
+            params![
+                work.revision,
+                work.post_url,
+                review_id,
+                work.resume_id,
+                work.resume,
+                work.require_confirmation,
+                work.account_id,
+                work.channel_id,
+                work.title,
+                work.description,
+                work.collection
+            ],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
     let Some(filters) = filters else {
-        return Ok(false);
+        return Ok(None);
     };
-    if let Some(reason) = serde_json::from_str::<Filters>(&filters)?.rejection(&tx, &draft)? {
-        skip(&tx, work, &reason)?;
-        tx.commit()?;
-        return Ok(false);
+    if let Some(reason) = serde_json::from_str::<Filters>(&filters)?.rejection(tx, &draft)? {
+        dismiss(tx, work, &reason, review_id)?;
+        return Ok(None);
     }
-    let local = intake::find_duplicate(&tx, &draft)?;
+    let local = intake::find_duplicate(tx, &draft)?;
     let body_key = work
         .description
         .split_whitespace()
@@ -253,26 +366,27 @@ fn check(conn: &mut Connection, work: &Work, recipient: &str, reserve: bool) -> 
           OR EXISTS(SELECT 1 FROM document_version WHERE vacancy_id=?3 AND sent_at IS NOT NULL)
           OR EXISTS(SELECT 1 FROM vacancy_inbox WHERE vacancy_id=?3 AND status='hidden')
           OR NOT EXISTS(SELECT 1 FROM telegram_channel_post WHERE channel_id=?4 AND url=?5
-                       AND (dismissed=0 OR ?3 IS NOT NULL))",
-        params![username, body_key, local, work.channel_id, work.post_url],
+                       AND description=?6 AND (dismissed=0 OR ?3 IS NOT NULL))",
+        params![
+            username,
+            body_key,
+            local,
+            work.channel_id,
+            work.post_url,
+            work.description
+        ],
         |r| r.get(0),
     )?;
-    if unavailable || super::workspace::tracker_blocks_source(&tx, &work.post_url)? {
-        skip(
-            &tx,
+    if unavailable || super::workspace::tracker_blocks_source(tx, &work.post_url)? {
+        dismiss(
+            tx,
             work,
             "Вакансия уже обработана, скрыта или исключена из очереди. / Posting already handled, hidden or dismissed.",
+            review_id,
         )?;
-        tx.commit()?;
-        return Ok(false);
+        return Ok(None);
     }
-    if !reserve {
-        return Ok(true);
-    }
-    tx.execute("UPDATE telegram_apply_job SET status='pending',attempted_at=unixepoch(),recipient=?1,body_key=?2
-        WHERE post_url=?3",params![username,body_key,work.post_url])?;
-    tx.commit()?;
-    Ok(true)
+    Ok(Some(body_key))
 }
 
 pub(crate) fn finish(conn: &mut Connection, work: &Work, outcome: &Delivery) -> Result<()> {

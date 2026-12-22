@@ -23,6 +23,7 @@ pub(crate) struct Snapshot {
     rule: store::Rule,
     contacts: Option<store::Contacts>,
     history: Vec<store::Entry>,
+    reviews: Vec<crate::apply_review::Review>,
 }
 
 #[tauri::command]
@@ -32,6 +33,7 @@ pub(crate) fn external_apply_state(db: Db<'_>) -> Result<Snapshot, String> {
             rule: store::load(conn)?,
             contacts: store::contacts(conn)?,
             history: store::history(conn)?,
+            reviews: store::reviews(conn)?,
         })
     })
 }
@@ -66,6 +68,7 @@ pub(crate) async fn external_apply_tick(
     let target = match work
         .application_url
         .as_deref()
+        .filter(|_| !work.rule.require_confirmation)
         .and_then(destination::employer_url)
     {
         Some(url) => Ok((url.to_string(), None)),
@@ -133,8 +136,8 @@ pub(crate) async fn external_apply_tick(
         Ok(None) => {}
         Ok(Some(target)) => {
             let mut vacancy = work.draft.clone();
-            if let Some(full) = description {
-                vacancy.description = full;
+            if let Some(full) = &description {
+                vacancy.description.clone_from(full);
             }
             let result = apply_letter::generate(
                 &app,
@@ -167,6 +170,31 @@ pub(crate) async fn external_apply_tick(
             }
         }
     }
+    if work.rule.require_confirmation {
+        let form_key = form.review_key(&applicant)?;
+        with_db(app.state(), |conn| {
+            let candidate = match generated {
+                Some((candidate, _)) => candidate,
+                None => apply_letter::Candidate::read(conn, &work.draft, false)?,
+            };
+            store::hold(
+                conn,
+                &store::Prepared {
+                    work,
+                    target: url,
+                    posting: form.posting_url().to_owned(),
+                    form_page: form.page_url().to_owned(),
+                    description,
+                    letter: applicant.letter,
+                    letter_bounds: form.letter_bounds(),
+                    edited_letter: None,
+                    form_key,
+                    candidate_key: crate::apply_review::fingerprint(&candidate)?,
+                },
+            )
+        })?;
+        return Ok(0);
+    }
     if !with_db(app.state(), |conn| {
         if let Some((candidate, vacancy)) = generated
             && !candidate.is_current(conn, &vacancy)?
@@ -178,11 +206,62 @@ pub(crate) async fn external_apply_tick(
     })? {
         return Ok(0);
     }
-    let outcome = form.submit(&applicant).await;
-    if let Outcome::Skipped(reason) | Outcome::Uncertain(reason) = &outcome {
-        background(&app, "applications", "external_apply_submit", reason);
+    deliver(&app, &work, form, &applicant).await
+}
+
+#[tauri::command]
+pub(crate) async fn external_apply_decide(
+    app: AppHandle,
+    runner: State<'_, Runner>,
+    id: String,
+    approve: bool,
+) -> Result<usize, String> {
+    if !approve {
+        with_db(app.state(), |conn| store::decline(conn, &id))?;
+        return Ok(0);
     }
-    with_db(app.state(), |conn| store::finish(conn, &work, &outcome))?;
+    let _running = runner.0.lock().await;
+    let prepared = with_db(app.state(), |conn| store::pending_review(conn, &id))?;
+    let (target, description) = destination::lookup(&app, &prepared.work.hh_url)
+        .await
+        .map_err(|problem| match problem {
+            destination::Problem::HhOnly => destination::HH_ONLY.to_owned(),
+            destination::Problem::Skip(why) | destination::Problem::Retry(why) => why,
+        })?;
+    let stale = "Вакансия или форма изменились. Отклик не отправлен. / The vacancy or form changed. Application not sent.";
+    if target != prepared.target || description != prepared.description {
+        return Err(stale.into());
+    }
+    let form = external_form::inspect(&target)
+        .await
+        .map_err(|problem| match problem {
+            external_form::InspectError::Skip(why) | external_form::InspectError::Retry(why) => why,
+        })?;
+    if form.posting_url() != prepared.posting || form.page_url() != prepared.form_page {
+        return Err(stale.into());
+    }
+    let applicant = form.reviewed_applicant(
+        prepared.original_applicant(),
+        &prepared.form_key,
+        prepared.edited_letter.as_deref(),
+    )?;
+    if !with_db(app.state(), |conn| store::approve(conn, &id, &prepared))? {
+        return Err("Данные отклика изменились или он уже обработан. / Application details changed or the application was already processed.".into());
+    }
+    deliver(&app, &prepared.work, form, &applicant).await
+}
+
+async fn deliver(
+    app: &AppHandle,
+    work: &store::Work,
+    form: external_form::Form,
+    applicant: &Applicant,
+) -> Result<usize, String> {
+    let outcome = form.submit(applicant).await;
+    if let Outcome::Skipped(reason) | Outcome::Uncertain(reason) = &outcome {
+        background(app, "applications", "external_apply_submit", reason);
+    }
+    with_db(app.state(), |conn| store::finish(conn, work, &outcome))?;
     Ok(usize::from(matches!(outcome, Outcome::Sent)))
 }
 

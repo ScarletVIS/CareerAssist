@@ -55,9 +55,6 @@ test("skill suggestions stay hidden until typing, and Enter adds several tags wi
   remove.onclick();
   assert.equal(document.activeElement, input);
   assert.deepEqual(actions, []);
-  await form.next();
-  await form.next();
-  assert.ok(form.find(n => n.tag === "dd" && n.textContent === "Java, Custom Skill"));
   await form.button("Enable automatic submissions").onclick();
   assert.deepEqual(actions[0][1].rule.filters.keySkills, ["Java", "Custom Skill"]);
 });

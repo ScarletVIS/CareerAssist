@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import test from "node:test";
 import {openSettings, renderSettings} from "../../desktop/components/settings.mjs";
+import {catalogV3Exchange} from "../../desktop/components/catalog-v3-exchange.mjs";
 import {catalogExchange} from "../../desktop/components/catalog-exchange.mjs";
 
 class Element extends EventTarget {
@@ -33,10 +34,11 @@ function settingsScreen(t) {
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
   return (invoke, settings, {lang = "en", transcription = false, focusTranscription = false, onWhisperInstallComplete,
-    focusJobAssist = false, openJobAssist, openCatalogV3, focusAi = false, onBackup, onCheckUpdates,
+    focusJobAssist = false, openJobAssist, v3 = false, focusAi = false, onBackup, onCheckUpdates,
     focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
+      if (!v3 && command === "catalog_v3_status") return Promise.resolve({available:false});
       if (!transcription && command === "interview_whisper_get") return Promise.resolve({supported: false});
       if (!focusHh && command === "browser_state") return Promise.resolve({connected: false, automatic: false, readMessages: false});
       if (!focusLinkedIn && command === "linkedin_browser_state") return Promise.resolve({connected: false, needsLogin: false});
@@ -44,7 +46,7 @@ function settingsScreen(t) {
       return invoke(command, args);
     };
     const ready = renderSettings({toolbar: new Element("header"), content, lang, invoke: settingsInvoke,
-      focusJobAssist, openJobAssist, openCatalogV3, focusAi, onBackup, onCheckUpdates,
+      focusJobAssist, openJobAssist, focusAi, onBackup, onCheckUpdates,
       isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
       focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
     const label = [...content.walk()].find(node => node.textContent === (lang === "en" ? "Codex model" : "Модель Codex"));
@@ -289,19 +291,125 @@ test("Performance allows retry after a failed read without overwriting stored li
   assert.equal([...content.walk()].find(node => node.id === "settings-limit-fetch").value, "1");
 });
 
-test("the v3 catalog replaces the old sign-in button on the jobAssist card", async t => {
+async function exchangeCard(t, respond, lang = "en") {
   const screen = settingsScreen(t);
-  const invoke = async command => command === "catalog_v3_status" ? {available: true} : null;
+  const calls = [];
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    calls.push([command, args]);
+    return respond(command, args);
+  };
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
-  let opened = false;
-  const view = screen(invoke, settings, {openCatalogV3: () => { opened = true; }});
+  const view = screen(invoke, settings, {lang, v3:true, focusJobAssist:true});
   await view.ready;
   const card = [...view.content.walk()].find(el => el.className?.includes("settings-jobassist"));
-  const visible = [...card.walk()].filter(node => node.tagName === "button" && !node.hidden);
-  assert.deepEqual(visible.map(node => node.textContent), ["Vacancy catalog v3"]);
-  visible[0].onclick();
-  assert.ok(opened);
-  assert.ok(![...card.walk()].some(node => node.textContent === "Signed out"));
+  const legacy = [...view.content.walk()].find(el => el.className?.includes("settings-legacy-jobassist"));
+  const buttons = [...card.walk()].filter(node => node.tagName === "button");
+  assert.ok(!card.hidden);
+  assert.equal(card.querySelector("h2").textContent, "CareerAssist");
+  assert.ok(card.querySelector("h2").focused);
+  assert.equal(buttons.length, 2);
+  assert.ok(!card.querySelector("input"));
+  const state = catalogV3Exchange(view.settingsInvoke);
+  t.after(state.prepareRestore);
+  return {calls, state, legacy, v2:catalogExchange(view.settingsInvoke),
+    labels: () => buttons.map(button => button.textContent),
+    has: label => [...card.walk()].some(node => node.textContent === label),
+    access:buttons[0], toggle:buttons[1]};
+}
+
+test("CareerAssist signs in and toggles automatic exchange on the two-button Settings card", async t => {
+  let connected = false;
+  const ui = await exchangeCard(t, command => {
+    if (command === "catalog_v3_status") return {available:true,connected,remembered:connected,enabled:false};
+    if (command === "catalog_v3_login") connected = true;
+    if (command === "catalog_v3_logout") connected = false;
+    if (command === "catalog_v3_sync") return {imported:2,published:1,skipped:0};
+  }, "ru");
+  assert.ok(ui.legacy.hidden);
+  const initial = ["Авторизоваться в CareerAssist", "Включить обмен вакансиями"];
+  assert.deepEqual(ui.labels(), initial);
+  assert.ok(ui.toggle.disabled);
+  const login = ui.access.onclick();
+  assert.equal(ui.access.textContent, "Отменить вход");
+  assert.ok(ui.toggle.disabled);
+  await login;
+  assert.deepEqual(ui.labels(), ["Выйти", initial[1]]);
+  assert.equal(ui.toggle.disabled, false);
+  assert.equal(ui.toggle.attributes["aria-describedby"], "careerassist-exchange-help");
+  assert.deepEqual(ui.calls, [["catalog_v3_status",undefined], ["catalog_v3_login",{lang:"ru"}], ["catalog_v3_status",undefined]]);
+  const start = ui.toggle.onclick();
+  assert.ok(ui.toggle.disabled && ui.access.disabled);
+  await start;
+  assert.deepEqual(ui.calls.slice(3), [["catalog_v3_enable",{consent:true}],
+    ["catalog_v3_automatic",{enabled:true,consent:true}], ["catalog_v3_sync",undefined]]);
+  assert.deepEqual(ui.labels(), ["Выйти", "Отключить обмен вакансиями"]);
+  assert.ok(ui.has("Добавлено вакансий — 2, опубликовано — 1."));
+  await ui.toggle.onclick();
+  assert.equal(ui.calls.at(-1)[0], "catalog_v3_disable");
+  assert.deepEqual(ui.labels(), ["Выйти", initial[1]]);
+  await ui.access.onclick();
+  assert.equal(ui.calls.at(-1)[0], "catalog_v3_logout");
+  assert.deepEqual(ui.labels(), initial);
+  assert.ok(ui.toggle.disabled);
+});
+
+test("saved sign-in can be retried in place and session expiry disables exchange", async t => {
+  let online = false;
+  const ui = await exchangeCard(t, command => {
+    if (command === "catalog_v3_status") return {available:true,connected:online,remembered:true,enabled:false};
+    if (command === "catalog_v3_sync") throw "unauthorized";
+  });
+  assert.deepEqual(ui.labels(), ["Sign out", "Retry connection"]);
+  online = true;
+  await ui.toggle.onclick();
+  assert.deepEqual(ui.labels(), ["Sign out", "Enable vacancy exchange"]);
+  assert.deepEqual(ui.calls.map(([name]) => name), ["catalog_v3_status","catalog_v3_status"]);
+  await ui.toggle.onclick();
+  assert.ok(ui.has("Session expired. Sign in again."));
+  assert.deepEqual(ui.labels(), ["Sign in to CareerAssist", "Enable vacancy exchange"]);
+  assert.ok(ui.toggle.disabled);
+});
+
+test("a failed status check offers a retry and clears the warning on recovery", async t => {
+  let checks = 0;
+  const ui = await exchangeCard(t, command => {
+    if (command === "catalog_v3_status") {
+      if (++checks === 1) throw "connection";
+      return {available:true,connected:true,remembered:true,enabled:false};
+    }
+  });
+  assert.ok(ui.has("Could not check the connection."));
+  assert.equal(ui.access.textContent, "Retry connection");
+  assert.ok(ui.toggle.disabled);
+  await ui.access.onclick();
+  assert.ok(!ui.has("Could not check the connection."));
+  assert.deepEqual(ui.labels(), ["Sign out", "Enable vacancy exchange"]);
+  assert.deepEqual(ui.calls.map(([name]) => name), ["catalog_v3_status","catalog_v3_status"]);
+});
+
+test("restore forgets offline sign-in and warns if the saved connection could not be removed", async t => {
+  const ui = await exchangeCard(t, command => {
+    if (command === "catalog_v3_status") return {available:true,connected:false,remembered:true};
+    if (command === "catalog_v3_logout") throw "storage";
+  });
+  await ui.state.prepareRestore();
+  assert.ok(!ui.state.remembered);
+  assert.ok(ui.has("Could not remove the saved sign-in. Disconnect this app from your account on the website."));
+  assert.deepEqual(ui.calls.map(([name]) => name), ["catalog_v3_status","catalog_v3_logout"]);
+});
+
+test("a prior jobAssist connection remains accessible until sign-out", async t => {
+  const ui = await exchangeCard(t, command => {
+    if (command === "catalog_v3_status") return {available:true,connected:false};
+    if (command === "catalog_state") return {sessionId:"old",email:"old@example.test"};
+    if (command === "catalog_logout") return true;
+  });
+  await ui.v2.restore();
+  assert.equal(ui.legacy.hidden, false);
+  await ui.v2.signOut();
+  assert.equal(ui.legacy.hidden, true);
+  assert.deepEqual(ui.labels(), ["Sign in to CareerAssist", "Enable vacancy exchange"]);
 });
 
 test("only Connect jobAssist is available before sign-in and returning to Settings focuses its card", async t => {
@@ -315,7 +423,7 @@ test("only Connect jobAssist is available before sign-in and returning to Settin
   const openJobAssist = () => calls.push("open");
   const view = screen(invoke, settings, {openJobAssist});
   await view.ready;
-  const card = [...view.content.walk()].find(el => el.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(el => el.className?.includes("settings-legacy-jobassist"));
   assert.equal(card.querySelector("h2").textContent, "jobAssist");
   assert.equal(card.querySelector("button").textContent, "Connect jobAssist");
   assert.deepEqual(calls, []);
@@ -353,7 +461,7 @@ test("jobAssist website connection, consent, sync time and logout stay on the Se
   await view.ready;
   const state = catalogExchange(view.settingsInvoke);
   t.after(state.stop);
-  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-legacy-jobassist"));
   const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
   const signIn = find("Connect jobAssist").onclick();
   assert.ok(find("Cancel sign-in"));
@@ -400,7 +508,7 @@ test("jobAssist retries local session reads and failed local logout without open
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
   const view = screen(invoke, settings, {focusJobAssist: true});
   await view.ready;
-  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-legacy-jobassist"));
   const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
   const state = catalogExchange(view.settingsInvoke);
   await state.restore();
@@ -428,7 +536,7 @@ test("jobAssist shows a connected account even when the website omits its email"
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
   const view = screen(invoke, settings, {focusJobAssist: true});
   await view.ready;
-  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-legacy-jobassist"));
   await card.querySelector("button").onclick();
   assert.equal(card.querySelector("strong").textContent, "Connected");
   assert.ok([...card.walk()].some(node => node.textContent === "Open catalog" && !node.hidden));
@@ -445,7 +553,7 @@ test("jobAssist sign-in can be cancelled and retried after an error in Settings"
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
   const view = screen(invoke, settings, {focusJobAssist: true});
   await view.ready;
-  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-legacy-jobassist"));
   const find = label => [...card.walk()].find(node => node.textContent === label && !node.hidden);
   const login = find("Connect jobAssist").onclick();
   await find("Cancel sign-in").onclick();
@@ -464,7 +572,7 @@ test("An expired jobAssist session clears the account in Settings without reload
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
   const view = screen(invoke, settings, {focusJobAssist: true});
   await view.ready;
-  const card = [...view.content.walk()].find(node => node.className?.includes("settings-jobassist"));
+  const card = [...view.content.walk()].find(node => node.className?.includes("settings-legacy-jobassist"));
   const state = catalogExchange(view.settingsInvoke);
   await state.signInViaWebsite("en");
   assert.equal(card.querySelector("strong").textContent, "test@example.org");

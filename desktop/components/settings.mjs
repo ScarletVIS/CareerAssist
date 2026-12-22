@@ -7,6 +7,7 @@ import {diagnosticLogsCard} from "./diagnostic-logs.mjs";
 import {renderLinkedInSettings} from "./linkedin-account.mjs";
 import {renderHhSettings} from "./hh-sync.mjs";
 import {catalogExchange, catalogStatus} from "./catalog-exchange.mjs";
+import {catalogV3Exchange} from "./catalog-v3-exchange.mjs";
 import {text} from "../i18n.mjs";
 
 const themes = {system: "systemTheme", light: "lightTheme", dark: "darkTheme"};
@@ -431,7 +432,104 @@ function settingsTabs(content, lang, initial, {createPerformance, refreshUsage, 
   return {openLogs, ...Object.fromEntries(tabs.map(({id, panel}) => [id, panel]))};
 }
 
-function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV3}) {
+function careerAssistSettings({lang, invoke, isCurrent}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const state = catalogV3Exchange(invoke);
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const error = element("p", null, "workspace-error");
+  error.setAttribute("role", "alert");
+  const help = element("p");
+  help.id = "careerassist-exchange-help";
+  let checking = false, checkFailed = false;
+  const access = button("", () => {
+    if (state.connected || state.remembered || state.signingIn) return state.logout();
+    return checkFailed ? check() : state.login(lang);
+  });
+  const toggle = button("", () => {
+    if (state.automatic) return state.setExchange(false);
+    if (checkFailed || state.remembered && !state.connected) return check();
+    if (state.connected) return state.setExchange(true);
+  });
+  toggle.setAttribute("aria-describedby", help.id);
+  const card = section("CareerAssist", help, access, toggle, status, error);
+  card.className += " settings-jobassist";
+
+  async function check() {
+    checking = true;
+    checkFailed = false;
+    refresh();
+    try {
+      await state.refresh();
+      card.hidden = !state.available;
+    } catch {
+      checkFailed = true;
+    } finally {
+      checking = false;
+      refresh();
+      if (isCurrent()) catalogExchange(invoke).changed?.();
+    }
+  }
+
+  function refresh() {
+    if (!isCurrent()) return;
+    const {connected, signingIn, remembered, changing, automatic, running, result} = state;
+    const offline = !connected && remembered;
+    const retry = tr("Повторить проверку", "Retry connection");
+    access.disabled = checking || changing;
+    access.textContent = signingIn ? tr("Отменить вход", "Cancel sign-in")
+      : connected || remembered ? tr("Выйти", "Sign out")
+      : checkFailed ? retry : tr("Авторизоваться в CareerAssist", "Sign in to CareerAssist");
+    access.className = connected || remembered || signingIn ? "" : "primary";
+    toggle.disabled = checking || changing || signingIn || (!connected && !offline);
+    toggle.textContent = automatic ? tr("Отключить обмен вакансиями", "Disable vacancy exchange")
+      : offline || (checkFailed && connected) ? retry
+      : tr("Включить обмен вакансиями", "Enable vacancy exchange");
+    toggle.className = (connected && !automatic) || offline ? "primary" : "";
+    help.textContent = connected ? tr(
+      "Каждые 5 минут CareerAssist получает вакансии и автоматически публикует новые результаты поиска по расписанию с hh.ru, Greenhouse и Lever. Делитесь только разрешёнными объявлениями без контактов и личных данных. При закрытии приложения обмен остановится.",
+      "Every 5 minutes, CareerAssist imports new vacancies and shares new scheduled search results from hh.ru, Greenhouse and Lever without manual review. Only share listings you have permission to publish and that contain no personal data. Exchange stops when you close the app.")
+      : tr("Войдите, чтобы обмениваться вакансиями с другими пользователями.",
+        "Sign in to exchange vacancies with other users.");
+    status.textContent = checking ? tr("Проверяем подключение…", "Checking connection…")
+      : signingIn ? tr("Подтвердите вход в браузере.", "Confirm sign-in in your browser.")
+      : offline ? tr("Не удалось проверить сохранённый вход. Проверьте сеть и доступ к системному хранилищу.",
+        "Could not verify your saved sign-in. Check your connection and system keychain.")
+      : automatic && running ? tr("Идёт синхронизация…", "Syncing…")
+      : automatic && result ? tr(`Добавлено вакансий — ${result.imported}, опубликовано — ${result.published}.`,
+        `Vacancies imported — ${result.imported}, published — ${result.published}.`)
+      : connected && !remembered ? tr("Вход действует до закрытия приложения. Не удалось сохранить его на устройстве.",
+        "Sign-in lasts until you close the app. It could not be saved on this device.") : "";
+    const errors = {
+      unauthorized: tr("Сеанс истёк. Войдите снова.", "Session expired. Sign in again."),
+      login_failed: tr("Не удалось войти через сайт. Попробуйте снова.", "Website sign-in failed. Try again."),
+      login_timeout: tr("Время входа истекло. Попробуйте снова.", "Sign-in timed out. Try again."),
+      login_cancelled: tr("Вход отменён.", "Sign-in cancelled."),
+      stop_failed: tr("Автообмен остановлен на устройстве. Не удалось подтвердить отключение на сайте.",
+        "Automatic exchange stopped on this device. The site did not confirm disconnection."),
+      storage: tr("Не удалось удалить сохранённый вход. Отключите приложение в аккаунте на сайте.",
+        "Could not remove the saved sign-in. Disconnect this app from your account on the website."),
+      logout_unconfirmed: tr("Вы вышли на устройстве. Проверьте подключение в аккаунте на сайте.",
+        "Signed out locally. Check connected apps in your account on the website."),
+      consent_required: tr("Включите обмен вакансиями снова.", "Enable vacancy exchange again."),
+      v2_active: tr("Сначала остановите обмен jobAssist в настройках.", "Stop jobAssist exchange in Settings first."),
+      cursor_expired: tr("Обмен остановлен. Включите его снова.",
+        "Exchange stopped. Enable it again."),
+      rate_limited: tr("Слишком много запросов. Подождите пять минут.", "Too many requests. Wait five minutes."),
+    };
+    error.textContent = checkFailed ? tr("Не удалось проверить подключение.", "Could not check the connection.")
+      : !state.error ? "" : errors[state.error] || (state.automatic
+      ? tr("Не удалось синхронизировать. Повторим через пять минут.", "Sync failed. Retrying in five minutes.")
+      : tr("Не удалось выполнить запрос. Попробуйте снова.", "Request failed. Try again."));
+  }
+  state.changed = () => {
+    checkFailed = false;
+    refresh();
+  };
+  return {card, ready: check()};
+}
+
+function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, careerAssist}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const exchange = catalogExchange(invoke);
   const account = element("strong");
@@ -452,22 +550,9 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV
   const catalog = button(tr("Открыть каталог", "Open catalog"), openJobAssist);
   const disconnect = button(tr("Отключить jobAssist", "Disconnect jobAssist"), exchange.signOut);
   const retry = button(tr("Проверить подключение", "Retry loading connection"), () => exchange.restore());
-  const v3 = button(text(lang, "catalogV3"), openCatalogV3);
-  v3.className = "primary";
-  v3.hidden = true;
-  let checkingV3 = Boolean(openCatalogV3);
-  if (openCatalogV3) actions.append(v3);
   actions.append(connect, cancel, retry, toggle, sync, catalog, disconnect);
-  if (openCatalogV3) {
-    void invoke("catalog_v3_status").then(state => {
-      v3.hidden = !state?.available;
-    }).catch(() => { /* Keep access to existing connections. */ }).finally(() => {
-      checkingV3 = false;
-      refresh();
-    });
-  }
   const card = section("jobAssist", account, help, actions, status, error);
-  card.className += " settings-jobassist";
+  card.className += " settings-legacy-jobassist";
   function refresh() {
     if (!isCurrent()) return;
     const {connected, enabled, email} = catalogStatus(invoke);
@@ -482,12 +567,9 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV
       "При включённом обмене каждые 5 минут CareerAssist загружает вакансии из каталога и публикует на сайте новые вакансии из вашей коллекции. Название, компанию, описание и ссылку увидят все пользователи сайта.",
       "With exchange enabled, CareerAssist imports jobs every 5 minutes and shares new jobs from your collection. All site users can see the title, company, description and link.")
       : text(lang, "jobAssistHelp");
-    connect.hidden = checkingV3 || !v3.hidden || connected || waiting || Boolean(exchange.restoreError);
-    if (!v3.hidden && !connected && !waiting && !exchange.restoreError && !exchange.signingOut) {
-      account.textContent = "";
-      help.textContent = tr("Откройте каталог для входа через сайт, импорта вакансий и настройки обмена.",
-        "Open the catalog to sign in via the website, import jobs and manage sharing.");
-    }
+    // Keep existing v2 accounts manageable until sign-out.
+    card.hidden = !careerAssist.hidden && !connected && !waiting && !exchange.restoreError && !exchange.signingOut && !exchange.error;
+    connect.hidden = !careerAssist.hidden || connected || waiting || Boolean(exchange.restoreError);
     retry.hidden = !exchange.restoreError;
     connect.disabled = exchange.signingOut || exchange.restoring;
     catalog.disabled = disconnect.disabled = exchange.signingOut;
@@ -511,7 +593,7 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV
 
 export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, onAnalysisChanged,
   focusAi, onBackup, onCheckUpdates,
-  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist, openCatalogV3,
+  focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist,
   focusHh, registerHhRefresh, onHhChange, openTracker, focusLinkedIn, openLinkedInSearch, openLinkedInIntake}) {
   const t = key => text(lang, key);
   const tr = (ru, en) => lang === "en" ? en : ru;
@@ -604,9 +686,8 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const gmailTitle = gmail.querySelector("h2");
   gmailTitle.id = "settings-gmail-title";
   gmailTitle.tabIndex = -1;
-  const jobAssist = jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV3});
-  const jobAssistTitle = jobAssist.querySelector("h2");
-  jobAssistTitle.tabIndex = -1;
+  const {card: careerAssist, ready: exchangeReady} = careerAssistSettings({lang, invoke, isCurrent});
+  const jobAssist = jobAssistSettings({lang, invoke, isCurrent, openJobAssist, careerAssist});
   const platforms = section(lang === "en" ? "Job sites" : "Площадки");
   platforms.className += " settings-platforms";
   const sites = platforms.querySelector("div");
@@ -622,15 +703,22 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   linkedIn.append(linkedInTitle);
   const setup = element("div", null, "browser-setup");
   sites.append(setup, hh, linkedIn);
-  connections.append(jobAssist, gmail, platforms);
+  connections.append(careerAssist, jobAssist, gmail, platforms);
   ai.append(section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
     transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}),
     usage.card);
   renderBrowserSetup({content: setup, lang, invoke, isCurrent, openLogs});
   void renderHhSettings({content: hh, lang, invoke, isCurrent, registerHhRefresh, onHhChange, openTracker});
   void renderLinkedInSettings({content: linkedIn, lang, invoke, isCurrent, openLinkedInSearch, openLinkedInIntake});
-  if ((focusHh || focusLinkedIn || focusJobAssist) && isCurrent()) {
-    const target = focusJobAssist ? jobAssistTitle : focusLinkedIn ? linkedInTitle : hhTitle;
+  if (focusJobAssist) void exchangeReady.then(() => {
+    if (!isCurrent() || connections.hidden) return;
+    const target = (jobAssist.hidden ? careerAssist : jobAssist).querySelector("h2");
+    target.tabIndex = -1;
+    target.focus();
+    target.scrollIntoView({block: "start"});
+  });
+  if ((focusHh || focusLinkedIn) && isCurrent()) {
+    const target = focusLinkedIn ? linkedInTitle : hhTitle;
     target.focus();
     target.scrollIntoView({block: "start"});
   }

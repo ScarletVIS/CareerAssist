@@ -155,7 +155,7 @@ fn visible_vacancy(draft: &Draft, telegram: bool) -> (Cow<'_, str>, Cow<'_, str>
     (title, description)
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Serialize)]
 pub(crate) struct Candidate {
     pub profile: Profile,
     cases: Option<Vec<Story>>,
@@ -168,12 +168,22 @@ impl Candidate {
         include_cases: bool,
     ) -> store::Result<Self> {
         let tx = conn.transaction()?;
-        let profile = store::workspace::get_profile(&tx)?;
+        let candidate = Self::read_in(&tx, draft, include_cases)?;
+        tx.commit()?;
+        Ok(candidate)
+    }
+
+    pub(crate) fn read_in(
+        conn: &Connection,
+        draft: &Draft,
+        include_cases: bool,
+    ) -> store::Result<Self> {
+        let profile = store::workspace::get_profile(conn)?;
         let cases = if include_cases {
             let (title, description) =
                 visible_vacancy(draft, draft.url.starts_with("https://t.me/"));
             Some(store::letter_cases::select(
-                &tx,
+                conn,
                 &title,
                 &description,
                 &draft.skills,
@@ -182,7 +192,6 @@ impl Candidate {
         } else {
             None
         };
-        tx.commit()?;
         Ok(Self { profile, cases })
     }
 

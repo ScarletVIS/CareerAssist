@@ -19,6 +19,7 @@ pub(crate) struct Runner(Mutex<()>);
 pub(crate) struct Snapshot {
     rule: store::Rule,
     history: Vec<store::Entry>,
+    reviews: Vec<crate::apply_review::Review>,
 }
 
 #[tauri::command]
@@ -27,6 +28,7 @@ pub(crate) fn telegram_apply_state(db: Db<'_>) -> Result<Snapshot, String> {
         Ok(Snapshot {
             rule: store::load(conn)?,
             history: store::history(conn)?,
+            reviews: store::reviews(conn)?,
         })
     })
 }
@@ -70,6 +72,10 @@ fn caption(message: &str, title: &str, post: &str) -> String {
         .join("\n\n")
 }
 
+pub(crate) fn recipient_for(work: &store::Work) -> Result<String, &'static str> {
+    recipient::extract(&work.description, &work.post_url)
+}
+
 #[tauri::command]
 pub(crate) async fn telegram_apply_tick(
     app: AppHandle,
@@ -83,7 +89,7 @@ pub(crate) async fn telegram_apply_tick(
     let Some(work) = with_db(app.state(), store::next)? else {
         return Ok(0);
     };
-    let username = match recipient::extract(&work.description, &work.post_url) {
+    let username = match recipient_for(&work) {
         Ok(username) => username,
         Err(message) => {
             with_db(app.state(), |conn| store::skip(conn, &work, message))?;
@@ -122,6 +128,12 @@ pub(crate) async fn telegram_apply_tick(
     let visible = crate::telegram::details::visible_text(&work.description);
     let title = visible.lines().next().unwrap_or_default();
     let caption = caption(&message, title, &work.post_url);
+    if work.require_confirmation {
+        with_db(app.state(), |conn| {
+            store::stage_review(conn, &work, &username, &caption, &candidate)
+        })?;
+        return Ok(0);
+    }
     if !with_db(app.state(), |conn| {
         if !candidate.is_current(conn, &work.draft())? {
             store::skip(conn, &work, apply_letter::CHANGED)?;
@@ -131,15 +143,45 @@ pub(crate) async fn telegram_apply_tick(
     })? {
         return Ok(0);
     }
+    deliver(&app, &work, &username, &caption).await
+}
+
+#[tauri::command]
+pub(crate) async fn telegram_apply_decide(
+    app: AppHandle,
+    runner: State<'_, Runner>,
+    id: String,
+    approve: bool,
+) -> Result<usize, String> {
+    if !approve {
+        with_db(app.state(), |conn| store::decline(conn, &id))?;
+        return Ok(0);
+    }
+    let _running = runner.0.lock().await;
+    let ready = with_db(app.state(), |conn| store::approve(conn, &id))?;
+    deliver(&app, &ready.work, &ready.recipient, &ready.message).await
+}
+
+async fn deliver(
+    app: &AppHandle,
+    work: &store::Work,
+    username: &str,
+    caption: &str,
+) -> Result<usize, String> {
+    // The Telegram worker verifies the expected personal account and resolves
+    // the exact username again immediately before sending the saved caption.
     let result =
-        telegram_sender::send(&app, &work.account_id, &username, &caption, &work.resume).await;
+        telegram_sender::send(app, &work.account_id, username, caption, &work.resume).await;
     use telegram_sender::Delivery;
+    with_db(app.state(), |conn| store::finish(conn, work, &result))?;
     if let Delivery::Skipped(reason) | Delivery::Pause(reason) | Delivery::Uncertain(reason) =
         &result
     {
-        background(&app, "telegram", "telegram_apply_send", reason);
+        background(app, "telegram", "telegram_apply_send", reason);
+        if work.require_confirmation {
+            return Err(reason.clone());
+        }
     }
-    with_db(app.state(), |conn| store::finish(conn, &work, &result))?;
     Ok(usize::from(matches!(
         result,
         telegram_sender::Delivery::Sent

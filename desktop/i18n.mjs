@@ -110,8 +110,6 @@ const copy = {
   intake: ["Вставить текст или ссылку", "Paste text or a link"],
   scheduledSearch: ["Поиск по расписанию", "Scheduled search"],
   catalog: ["Каталог jobAssist", "jobAssist catalog"],
-  catalogV3: ["Каталог вакансий v3", "Vacancy catalog v3"],
-  backToCatalogV3: ["← К каталогу вакансий v3", "← Back to vacancy catalog v3"],
   backToJobAssist: ["← К каталогу jobAssist", "← Back to jobAssist catalog"],
   jobAssistHelp: ["Получайте вакансии из общего каталога и публикуйте свои вакансии на сайте jobAssist.",
     "Import jobs from the shared catalog and publish vacancies from your collection on jobAssist."],

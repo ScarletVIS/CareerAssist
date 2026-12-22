@@ -2,6 +2,7 @@
 mod ai;
 mod ai_preferences;
 mod apply_letter;
+mod apply_review;
 mod backup_files;
 mod boards;
 mod browser_engine;
@@ -408,7 +409,10 @@ fn main() {
             boards::board_vacancies,
             posting_page::company_vacancy,
             headhunter::headhunter_vacancies,
+            apply_review::apply_review_pending,
+            apply_review::apply_review_edit,
             external_apply::external_apply_state,
+            external_apply::external_apply_decide,
             external_apply::external_apply_save,
             external_apply::external_apply_pause,
             external_apply::external_apply_open_hh,
@@ -453,6 +457,7 @@ fn main() {
             browser_link::open_vacancy_link,
             telegram_apply::telegram_apply_account,
             telegram_apply::telegram_apply_state,
+            telegram_apply::telegram_apply_decide,
             telegram_apply::telegram_apply_save,
             telegram_apply::telegram_apply_pause,
             telegram_apply::telegram_apply_tick,

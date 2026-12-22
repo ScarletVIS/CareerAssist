@@ -109,12 +109,11 @@ When automatic analysis is active, CareerAssist sends posting text to your confi
 
 ### jobAssist catalog
 
-In **Settings → Connections**, select **Connect jobAssist**. Sign in on the jobAssist website in your browser and confirm the connection to CareerAssist. The app waits up to five minutes for confirmation. Select **Cancel sign-in** to stop waiting. Once connected, the card shows your account status and an **Open catalog** button. CareerAssist remembers your account on this device and renews access when you use jobAssist. After restarting, enable exchange again to resume automatic publishing. **Disconnect jobAssist** removes the local connection even when offline. Sign in again if the connection expires, is revoked or you restore a backup.
+Open **Settings → Connections → jobAssist → Vacancy catalog v3** and select **Sign in via website**. Sign in or register at **homeassistjob.com** in your browser and confirm the connection. Keep your recovery code safe. A v2 session cannot sign you in to v3. CareerAssist remembers your sign-in on this device when the system keychain is available.
 
-1. Choose **Enable exchange** to import shared vacancies with skills immediately and every five minutes. **New jobs you add manually or import will be public**. The site receives the title, company, description and link. Existing jobs, the search inbox, profile, résumés and applications stay local. Select **Sync now** to run a check immediately. The card shows the time of the last successful sync. Exchange stops when disabled, on sign-out, app exit, session expiry or backup restore.
-2. Select **View vacancy** to check the description, source, and required skills. Add any missing skill and select **Add to my vacancies**. For multiple pages, select **Import from all pages** and confirm your selection. Import vacancies with no recognized required skills individually. Previously imported vacancies retain local edits.
-3. To publish manually, disable automatic exchange and open **Share vacancies**, select the local records, check the titles, companies, and source URLs, then edit the descriptions and select **Publish selected**. The records become visible to users of that site's shared catalog. jobAssist may analyze the descriptions. Editing and unpublishing shared vacancies and sharing cases are planned.
-4. If the connection drops after publishing, check the catalog. You can link an existing catalog entry to your local record by its ID. If you cannot find the entry, you can explicitly confirm a retry. [Catalog sharing (in Russian)](blueprints/sharing.md)
+1. Select **Add to collection** to save the description, skills and job terms without fetching the original page again.
+2. To publish, select **Allow for this session**. Before sharing a job manually, check the card, including its description and link. Make sure you have permission to share it and it contains no personal information.
+3. Optionally select **Enable automatic exchange**. Every five minutes, CareerAssist receives new jobs and shares eligible new results from scheduled searches. Your profile, resumes, applications and notes stay on your device. After restarting, grant permission for publishing and automatic exchange again. [Sharing details in Russian](blueprints/sharing.md)
 
 ### Reposts and filters
 

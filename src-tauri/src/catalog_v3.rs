@@ -119,12 +119,12 @@ pub(crate) struct Receipt {
 
 const PRODUCTION_API: &str = "https://homeassistjob.com/api/v3";
 
-fn configured_base(runtime: Option<&std::ffi::OsStr>, packaged: Option<&str>) -> Option<String> {
+fn configured_base(runtime: Option<&std::ffi::OsStr>) -> Option<String> {
     // Only a missing runtime variable permits the packaged default. An empty,
     // malformed or non-UTF8 override must never silently select production.
     match runtime {
         Some(value) => base_url(value.to_str()?),
-        None => base_url(packaged?).filter(|url| url == PRODUCTION_API),
+        None => Some(PRODUCTION_API.to_owned()),
     }
 }
 
@@ -323,7 +323,6 @@ impl Pilot {
     pub(crate) fn from_env() -> Self {
         Self::new(configured_base(
             std::env::var_os("CAREERASSIST_CATALOG_V3_URL").as_deref(),
-            option_env!("CAREERASSIST_CATALOG_V3_URL"),
         ))
     }
 

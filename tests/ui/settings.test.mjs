@@ -33,7 +33,7 @@ function settingsScreen(t) {
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
   return (invoke, settings, {lang = "en", transcription = false, focusTranscription = false, onWhisperInstallComplete,
-    focusJobAssist = false, openJobAssist, focusAi = false, onBackup, onCheckUpdates,
+    focusJobAssist = false, openJobAssist, openCatalogV3, focusAi = false, onBackup, onCheckUpdates,
     focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
@@ -44,7 +44,7 @@ function settingsScreen(t) {
       return invoke(command, args);
     };
     const ready = renderSettings({toolbar: new Element("header"), content, lang, invoke: settingsInvoke,
-      focusJobAssist, openJobAssist, focusAi, onBackup, onCheckUpdates,
+      focusJobAssist, openJobAssist, openCatalogV3, focusAi, onBackup, onCheckUpdates,
       isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
       focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
     const label = [...content.walk()].find(node => node.textContent === (lang === "en" ? "Codex model" : "Модель Codex"));
@@ -287,6 +287,21 @@ test("Performance allows retry after a failed read without overwriting stored li
   assert.equal(find("Ошибка чтения"), undefined);
   assert.equal(attempts, 2);
   assert.equal([...content.walk()].find(node => node.id === "settings-limit-fetch").value, "1");
+});
+
+test("the v3 catalog replaces the old sign-in button on the jobAssist card", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async command => command === "catalog_v3_status" ? {available: true} : null;
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  let opened = false;
+  const view = screen(invoke, settings, {openCatalogV3: () => { opened = true; }});
+  await view.ready;
+  const card = [...view.content.walk()].find(el => el.className?.includes("settings-jobassist"));
+  const visible = [...card.walk()].filter(node => node.tagName === "button" && !node.hidden);
+  assert.deepEqual(visible.map(node => node.textContent), ["Vacancy catalog v3"]);
+  visible[0].onclick();
+  assert.ok(opened);
+  assert.ok(![...card.walk()].some(node => node.textContent === "Signed out"));
 });
 
 test("only Connect jobAssist is available before sign-in and returning to Settings focuses its card", async t => {

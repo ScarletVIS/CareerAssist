@@ -39,14 +39,11 @@ function accountSetup(tr, lang, invoke, isCurrent) {
   return section;
 }
 
-export function telegramFields(ctx, sourceForm) {
+export function telegramFields(ctx, details, delivery) {
   const {tr, lang, invoke, isCurrent} = ctx;
-  sourceForm.append(accountSetup(tr, lang, invoke, isCurrent));
-  return {
-    values: () => ({}),
-    review() {
-      return tr("С личного аккаунта Telegram уйдёт резюме в TXT, название вакансии и ссылка на пост. Получатель должен быть явно указан в публикации для откликов.",
-        "Your personal Telegram account will send the TXT résumé, job title and post link only to a contact explicitly listed for applications.");
-    },
-  };
+  details.append(accountSetup(tr, lang, invoke, isCurrent));
+  delivery.textContent = tr(
+    "Для новых вакансий CareerAssist отправит резюме и сообщение от ИИ с вашего аккаунта только по контакту для откликов из поста.",
+    "For new jobs, your Telegram account will send your résumé and an AI message only to the application contact listed in the post.");
+  return {values: () => ({})};
 }

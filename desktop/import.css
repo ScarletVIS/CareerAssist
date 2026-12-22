@@ -180,7 +180,6 @@
 .catalog-panel .workspace-form h2 { margin: 0; font-size: var(--section-title); }
 .catalog-panel .workspace-form > p { margin: 0; font-size: .92rem; }
 .catalog-panel .workspace-form > button { justify-self: start; }
-.catalog-address { margin: 0; overflow-wrap: anywhere; }
 .catalog-exchange p, .catalog-exchange small { margin: 0; color: var(--sub); }
 .catalog-exchange [role=status] { color: var(--ink); }
 .catalog-exchange [role=alert] { color: var(--error); }

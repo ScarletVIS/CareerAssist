@@ -146,6 +146,77 @@ impl Form {
         self.posting.as_str()
     }
 
+    pub(crate) fn page_url(&self) -> &str {
+        self.page.as_str()
+    }
+
+    pub(crate) fn letter_bounds(&self) -> Option<(usize, usize)> {
+        self.spec
+            .letter_limit
+            .map(|max| (self.spec.letter_minimum, max))
+    }
+
+    pub(crate) fn reviewed_applicant(
+        &self,
+        mut original: Applicant,
+        form_key: &str,
+        edited_letter: Option<&str>,
+    ) -> Result<Applicant, String> {
+        // The saved key binds the original payload to the inspected form.
+        if self.review_key(&original)? != form_key {
+            return Err(
+                "Форма изменилась. Отклик не отправлен. / The form changed. Application not sent."
+                    .into(),
+            );
+        }
+        if let Some(letter) = edited_letter {
+            let (minimum, maximum) = self.letter_bounds().ok_or(REQUIRED)?;
+            crate::apply_review::validate_message(letter, minimum, maximum)
+                .map_err(|error| error.to_string())?;
+            original.letter = letter.to_owned();
+            self.spec.values(&original)?;
+        }
+        Ok(original)
+    }
+
+    // Bind approval to the same form, including hidden job identifiers. Session
+    // tokens come from the fresh page and are never retained in the preview.
+    pub(crate) fn review_key(&self, applicant: &Applicant) -> Result<String, String> {
+        let fields = self
+            .spec
+            .values(applicant)?
+            .into_iter()
+            .map(|(name, value, file)| {
+                let value = match name.to_ascii_lowercase().as_str() {
+                    "csrf"
+                    | "_csrf"
+                    | "csrf_token"
+                    | "csrftoken"
+                    | "csrfmiddlewaretoken"
+                    | "authenticity_token"
+                    | "__requestverificationtoken" => "",
+                    _ => value,
+                };
+                let kind = match file {
+                    None => "field",
+                    Some(parse::FileType::Text) => "text",
+                    Some(parse::FileType::Docx) => "docx",
+                };
+                (name, value, kind)
+            })
+            .collect::<Vec<_>>();
+        crate::apply_review::fingerprint(&(
+            self.posting.as_str(),
+            self.page.as_str(),
+            self.spec.action.as_str(),
+            self.spec.multipart,
+            self.spec.letter_limit,
+            self.spec.letter_minimum,
+            fields,
+        ))
+        .map_err(|_| UNSUPPORTED.to_owned())
+    }
+
     pub(crate) fn letter_target(
         &self,
         applicant: &Applicant,

@@ -17,7 +17,9 @@ fn setup(db: &Connection) -> Rule {
         details='{"familyName":"Candidate","contacts":[{"kind":"email","value":"sample@example.org"}]}'"#).unwrap();
     Rule {
         enabled: true,
-        search_id: 1,
+        search_ids: vec![1],
+        interval_minutes: 0,
+        require_confirmation: false,
         resume_id: 2,
         daily_limit: 1,
         origins: vec!["https://careers.example.org/".into()],
@@ -27,6 +29,10 @@ fn setup(db: &Connection) -> Rule {
 }
 
 fn post(db: &Connection, id: i64) {
+    post_for(db, 1, id);
+}
+
+fn post_for(db: &Connection, search_id: i64, id: i64) {
     let draft = intake::Draft {
         title: format!("Engineer {id}"),
         company: "Workshop".into(),
@@ -38,10 +44,407 @@ fn post(db: &Connection, id: i64) {
         published_at: None,
     };
     db.execute(
-        "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(1,?1,?2)",
-        params![draft.url, serde_json::to_string(&draft).unwrap()],
+        "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(?1,?2,?3)",
+        params![search_id, draft.url, serde_json::to_string(&draft).unwrap()],
     )
     .unwrap();
+}
+
+fn add_search(db: &Connection, id: i64) {
+    db.execute(
+        "INSERT INTO vacancy_search(id,provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+         VALUES(?1,'hh','Search '||?1,'',60,5,1,0)",
+        [id],
+    )
+    .unwrap();
+}
+
+#[test]
+fn selected_searches_share_quota_and_keep_only_their_own_queue() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    add_search(&db, 2);
+    rule.search_ids.push(2);
+    save(&mut db, &rule).unwrap();
+    add_search(&db, 3);
+    assert!(save(&mut db, &rule).is_err());
+    assert_eq!(load(&db).unwrap().search_ids, [1, 2, 3]);
+    post_for(&db, 1, 10);
+    post_for(&db, 2, 20);
+    let first = next(&mut db).unwrap().unwrap();
+    db.execute("UPDATE vacancy_search SET enabled=0 WHERE id=1", [])
+        .unwrap();
+    assert!(!reserve(&mut db, &first, TARGET).unwrap());
+    let second = next(&mut db).unwrap().unwrap();
+    assert_eq!(second.search_id, 2);
+    assert!(reserve(&mut db, &second, TARGET).unwrap());
+    db.execute("UPDATE vacancy_search SET enabled=1 WHERE id=1", [])
+        .unwrap();
+    post(&db, 11);
+    assert!(next(&mut db).unwrap().is_none());
+    rule.daily_limit = 2;
+    rule.search_ids = vec![2, 3];
+    db.execute("UPDATE vacancy_search SET enabled=0 WHERE id=1", [])
+        .unwrap();
+    post_for(&db, 2, 21);
+    save(&mut db, &rule).unwrap();
+    assert_eq!(next(&mut db).unwrap().unwrap().search_id, 2);
+    assert!(next(&mut db).unwrap().is_none());
+    db.execute("DELETE FROM vacancy_search WHERE id=2", [])
+        .unwrap();
+    let saved = load(&db).unwrap();
+    assert!(saved.enabled);
+    assert_eq!(saved.search_ids, [3]);
+    post_for(&db, 3, 31);
+    assert_eq!(next(&mut db).unwrap().unwrap().search_id, 3);
+    db.execute("DELETE FROM vacancy_search WHERE id=3", [])
+        .unwrap();
+    assert!(load(&db).unwrap().enabled);
+    assert!(load(&db).unwrap().search_ids.is_empty());
+    rule.search_ids.clear();
+    save(&mut db, &rule).unwrap();
+    add_search(&db, 4);
+    post_for(&db, 4, 40);
+    assert_eq!(next(&mut db).unwrap().unwrap().search_id, 4);
+    db.execute("DELETE FROM vacancy_search WHERE id=4", [])
+        .unwrap();
+    assert_eq!(history(&db).unwrap()[0].status, "pending");
+}
+
+#[test]
+fn invalid_search_selection_or_interval_rolls_back_without_losing_waiting_jobs() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    add_search(&db, 2);
+    db.execute_batch(
+        "UPDATE vacancy_search SET stopped=1 WHERE id=2;
+        INSERT INTO vacancy_search(id,provider,input,interval_minutes,result_limit,enabled,next_at)
+        VALUES(3,'lever','acme',60,5,1,0);",
+    )
+    .unwrap();
+    rule.interval_minutes = 10_080;
+    save(&mut db, &rule).unwrap();
+    post(&db, 100);
+    for ids in [vec![], vec![1, 1], vec![2], vec![1, 3], vec![99]] {
+        rule.search_ids = ids;
+        assert!(save(&mut db, &rule).is_err());
+        assert_eq!(load(&db).unwrap().search_ids, [1]);
+    }
+    rule.search_ids = vec![1];
+    for minutes in [-1, 10_081] {
+        rule.interval_minutes = minutes;
+        assert!(save(&mut db, &rule).is_err());
+    }
+    let work = next(&mut db).unwrap().unwrap();
+    assert_eq!(work.rule.interval_minutes, 10_080);
+    user_pause(&mut db).unwrap();
+    assert!(!reserve(&mut db, &work, TARGET).unwrap());
+    assert_eq!(load(&db).unwrap().search_ids, [1]);
+}
+
+#[test]
+fn interval_spans_searches_and_midnight_and_is_rechecked_before_dispatch() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    add_search(&db, 2);
+    rule.search_ids.push(2);
+    rule.daily_limit = 10;
+    rule.interval_minutes = 10_080;
+    save(&mut db, &rule).unwrap();
+    post(&db, 101);
+    post_for(&db, 2, 102);
+    post_for(&db, 2, 103);
+    let first = next(&mut db).unwrap().unwrap();
+    let second = next(&mut db).unwrap().unwrap();
+    let other = "https://careers.example.org/jobs/102";
+    assert!(reserve(&mut db, &first, TARGET).unwrap());
+    assert!(!reserve(&mut db, &second, other).unwrap());
+    assert!(next(&mut db).unwrap().is_none());
+    finish(&mut db, &first, &Outcome::Uncertain("Timeout".into())).unwrap();
+    db.execute("UPDATE external_apply_job SET attempted_at=unixepoch('now','-2 days') WHERE status='uncertain'", []).unwrap();
+    assert!(quota_available(&db, 1, 0).unwrap());
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(prepare_letter(&mut db, &second, other, &second.draft).is_err());
+    db.execute(
+        "UPDATE external_apply_job SET attempted_at=unixepoch()-604800 WHERE status='uncertain'",
+        [],
+    )
+    .unwrap();
+    assert!(reserve(&mut db, &second, other).unwrap());
+    finish(&mut db, &second, &Outcome::Sent).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    rule.interval_minutes = 0;
+    save(&mut db, &rule).unwrap();
+    assert_eq!(next(&mut db).unwrap().unwrap().search_id, 2);
+}
+
+fn preview(db: &mut Connection) -> Prepared {
+    let work = next(db).unwrap().unwrap();
+    let candidate = prepare_letter(db, &work, TARGET, &work.draft).unwrap();
+    let prepared = Prepared {
+        work,
+        target: TARGET.into(),
+        posting: TARGET.into(),
+        form_page: TARGET.into(),
+        description: Some("Full vacancy".into()),
+        letter: "Prepared letter".into(),
+        form_key: "form".into(),
+        candidate_key: crate::apply_review::fingerprint(&candidate).unwrap(),
+        letter_bounds: Some((5, 32)),
+        edited_letter: None,
+    };
+    assert!(!reserve(db, &prepared.work, TARGET).unwrap());
+    assert!(hold(db, &prepared).unwrap());
+    prepared
+}
+
+#[test]
+fn confirmation_survives_restart_and_only_the_saved_message_can_be_reserved_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.db");
+    let mut db = store::open(&path).unwrap();
+    let mut rule = setup(&db);
+    rule.require_confirmation = true;
+    save(&mut db, &rule).unwrap();
+    post(&db, 400);
+    preview(&mut db);
+    db.execute("UPDATE external_apply_job SET next_at=0", [])
+        .unwrap();
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(history(&db).unwrap().is_empty());
+    assert!(quota_available(&db, 1, 60).unwrap());
+    let item = reviews(&db).unwrap().pop().unwrap();
+    assert_eq!(item.description, "Full vacancy");
+    assert_eq!(item.recipient, TARGET);
+    assert_eq!(item.resume, "Developer résumé");
+    assert_eq!(item.contacts, "Example Candidate · sample@example.org");
+    assert_eq!(item.message, "Prepared letter");
+    let mut changed = pending_review(&db, &item.id).unwrap();
+    changed.letter = "Edited after review".into();
+    assert!(!approve(&mut db, &item.id, &changed).unwrap());
+    let prepared = pending_review(&db, &item.id).unwrap();
+    assert_eq!(prepared.original_applicant().letter, item.message);
+    assert!(!approve(&mut db, "unknown", &prepared).unwrap());
+    assert!(!reserve(&mut db, &prepared.work, TARGET).unwrap());
+    assert!(approve(&mut db, &item.id, &prepared).unwrap());
+    assert!(!approve(&mut db, &item.id, &prepared).unwrap());
+    assert!(pending_review(&db, &item.id).is_err());
+    assert!(reviews(&db).unwrap().is_empty());
+    assert_eq!(history(&db).unwrap()[0].status, "pending");
+}
+
+#[test]
+fn local_letter_edit_replaces_review_id_and_retains_original_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edit.db");
+    let mut db = store::open(&path).unwrap();
+    let mut rule = setup(&db);
+    rule.require_confirmation = true;
+    save(&mut db, &rule).unwrap();
+    post(&db, 420);
+    let original = preview(&mut db);
+    let old = reviews(&db).unwrap().pop().unwrap();
+    assert_eq!((old.min_length, old.max_length), (5, 32));
+    let json = serde_json::to_value(&old).unwrap();
+    assert_eq!(json["minLength"], 5);
+    assert_eq!(json["maxLength"], 32);
+    for invalid in ["", "     ", "1234", "12345\0", &"📝".repeat(17)] {
+        assert!(edit_review(&mut db, &old.id, invalid).is_err());
+    }
+    assert_eq!(edit_review(&mut db, &old.id, &old.message).unwrap(), old.id);
+    let text = "Первая строка\nВторая строка 📝";
+    let id = edit_review(&mut db, &old.id, text).unwrap();
+    assert_ne!(id, old.id);
+    assert!(edit_review(&mut db, &old.id, "Stale edit").is_err());
+    assert!(decline(&db, &old.id).is_err());
+    assert!(!approve(&mut db, &old.id, &original).unwrap());
+    assert!(!approve(&mut db, &id, &original).unwrap());
+    assert!(quota_available(&db, 1, 60).unwrap());
+    drop(db);
+    let mut db = store::open(&path).unwrap();
+    let item = reviews(&db).unwrap().pop().unwrap();
+    assert_eq!(item.id, id);
+    assert_eq!(item.message, text);
+    let saved = pending_review(&db, &id).unwrap();
+    assert_eq!(saved.original_applicant().letter, old.message);
+    assert_eq!(saved.form_key, original.form_key);
+    assert_eq!(saved.edited_letter.as_deref(), Some(text));
+    assert!(approve(&mut db, &id, &saved).unwrap());
+    assert!(edit_review(&mut db, &id, "Too late").is_err());
+}
+
+#[test]
+fn changed_saved_edit_cannot_replace_the_reviewed_letter() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    rule.require_confirmation = true;
+    save(&mut db, &rule).unwrap();
+    post(&db, 423);
+    preview(&mut db);
+    let old = reviews(&db).unwrap().pop().unwrap();
+    let id = edit_review(&mut db, &old.id, "My reviewed letter").unwrap();
+    db.execute(
+        "UPDATE external_apply_job SET review_data=replace(review_data, 'My reviewed letter', 'Unexpected text') WHERE review_id=?1",
+        [&id],
+    ).unwrap();
+    let changed = pending_review(&db, &id).unwrap();
+    assert_eq!(changed.edited_letter.as_deref(), Some("Unexpected text"));
+    assert!(edit_review(&mut db, &id, "Another letter").is_err());
+    assert!(!approve(&mut db, &id, &changed).unwrap());
+    assert!(quota_available(&db, 1, 60).unwrap());
+}
+
+#[test]
+fn legacy_previews_without_limits_allow_edits_only_when_a_letter_exists() {
+    for with_letter in [true, false] {
+        let mut db = store::open(Path::new(":memory:")).unwrap();
+        let mut rule = setup(&db);
+        rule.require_confirmation = true;
+        save(&mut db, &rule).unwrap();
+        post(&db, 421);
+        let mut original = preview(&mut db);
+        original.letter_bounds = None;
+        if !with_letter {
+            original.letter.clear();
+        }
+        let json = serde_json::to_string(&original).unwrap();
+        assert!(!json.contains("letter_bounds") && !json.contains("edited_letter"));
+        db.execute("UPDATE external_apply_job SET review_data=?1", [json])
+            .unwrap();
+        let item = reviews(&db).unwrap().pop().unwrap();
+        let edit = edit_review(&mut db, &item.id, "New text");
+        if with_letter {
+            assert_eq!((item.min_length, item.max_length), (1, 4000));
+            let id = edit.unwrap();
+            let restored = edit_review(&mut db, &id, &item.message).unwrap();
+            assert_ne!(restored, item.id);
+            assert!(approve(&mut db, &restored, &original).unwrap());
+        } else {
+            assert_eq!((item.min_length, item.max_length), (0, 0));
+            assert!(edit.is_err());
+            assert!(approve(&mut db, &item.id, &original).unwrap());
+        }
+    }
+}
+
+#[test]
+fn waiting_reviews_recheck_limits_identity_resume_and_rule_changes() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    rule.require_confirmation = true;
+    save(&mut db, &rule).unwrap();
+    post(&db, 401);
+    let prepared = preview(&mut db);
+    let item = reviews(&db).unwrap().pop().unwrap();
+    db.execute("INSERT INTO external_apply_job(hh_url,search_id,draft,status) VALUES('other',1,'{}','pending')", []).unwrap();
+    assert!(approve(&mut db, &item.id, &prepared).is_err());
+    db.execute("DELETE FROM external_apply_job WHERE hh_url='other'", [])
+        .unwrap();
+    db.execute("UPDATE document_version SET body='Changed' WHERE id=2", [])
+        .unwrap();
+    assert!(!approve(&mut db, &item.id, &prepared).unwrap());
+    db.execute(
+        "UPDATE document_version SET body='Developer résumé' WHERE id=2",
+        [],
+    )
+    .unwrap();
+    db.execute("UPDATE profile SET role='Lead'", []).unwrap();
+    assert!(edit_review(&mut db, &item.id, "Stale profile").is_err());
+    assert_eq!(reviews(&db).unwrap()[0].id, item.id);
+    assert!(!approve(&mut db, &item.id, &prepared).unwrap());
+    assert!(reviews(&db).unwrap().is_empty());
+    post(&db, 402);
+    let prepared = preview(&mut db);
+    let item = reviews(&db).unwrap().pop().unwrap();
+    save(&mut db, &rule).unwrap();
+    assert!(!approve(&mut db, &item.id, &prepared).unwrap());
+    assert!(reviews(&db).unwrap().is_empty());
+    preview(&mut db);
+    post(&db, 403);
+    rule.require_confirmation = false;
+    save(&mut db, &rule).unwrap();
+    assert!(reviews(&db).unwrap().is_empty());
+    assert!(next(&mut db).unwrap().is_none());
+    assert!(quota_available(&db, 1, 60).unwrap());
+}
+
+#[test]
+fn review_queue_is_bounded_and_decline_or_pause_never_spends_quota() {
+    let mut db = store::open(Path::new(":memory:")).unwrap();
+    let mut rule = setup(&db);
+    rule.require_confirmation = true;
+    save(&mut db, &rule).unwrap();
+    for id in 500..510 {
+        post(&db, id);
+        preview(&mut db);
+    }
+    post(&db, 510);
+    assert!(next(&mut db).unwrap().is_none());
+    let items = reviews(&db).unwrap();
+    assert_eq!(items.len(), 10);
+    decline(&db, &items[0].id).unwrap();
+    assert!(decline(&db, &items[0].id).is_err());
+    let prepared = preview(&mut db);
+    assert_eq!(prepared.work.hh_url, "https://hh.ru/vacancy/510");
+    db.execute("UPDATE vacancy_search SET enabled=0 WHERE id=1", [])
+        .unwrap();
+    assert!(reviews(&db).unwrap().is_empty());
+    assert!(pending_review(&db, &items[1].id).is_err());
+    user_pause(&mut db).unwrap();
+    assert!(quota_available(&db, 1, 60).unwrap());
+    assert_eq!(history(&db).unwrap()[0].status, "skipped");
+}
+
+#[test]
+fn v42_preserves_only_the_selected_search_and_starts_without_extra_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v41.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    store::migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../../schema-v41.sql"))
+        .unwrap();
+    tx.commit().unwrap();
+    setup(&db);
+    add_search(&db, 2);
+    post(&db, 120);
+    db.execute_batch("INSERT INTO vacancy VALUES(1,'Developer','Example');
+        INSERT INTO story VALUES(1,'Case','Built','Ready');
+        UPDATE external_apply_rule SET enabled=1,search_id=1,resume_id=2;
+        CREATE TRIGGER remove_external_apply_search BEFORE DELETE ON vacancy_search BEGIN SELECT 1; END;").unwrap();
+    post(&db, 121);
+    let before = store::report(&mut db, 1).unwrap();
+    assert!(store::initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        41
+    );
+    db.execute_batch("DROP TRIGGER remove_external_apply_search")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = store::open(&path).unwrap();
+        assert_eq!(store::report(&mut db, 1).unwrap(), before);
+        let saved = load(&db).unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.search_ids, [1]);
+        assert_eq!(saved.interval_minutes, 0);
+        assert_eq!(
+            store::telegram_apply::load(&db).unwrap().interval_minutes,
+            0
+        );
+    }
+    let mut db = store::open(&path).unwrap();
+    post_for(&db, 2, 122);
+    assert_eq!(
+        next(&mut db).unwrap().unwrap().hh_url,
+        "https://hh.ru/vacancy/121"
+    );
+    assert!(next(&mut db).unwrap().is_none());
 }
 
 #[test]
@@ -168,7 +571,7 @@ fn changing_hh_search_filters_discards_candidates_from_the_previous_query() {
     let current = next(&mut db).unwrap().unwrap();
     hh_only(&mut db, &current, "hh.ru").unwrap();
     assert_eq!(history(&db).unwrap()[0].status, "hhOnly");
-    assert!(quota_available(&db, 1).unwrap());
+    assert!(quota_available(&db, 1, 0).unwrap());
 }
 
 #[test]
@@ -278,7 +681,7 @@ fn v27_preserves_selected_search_without_replaying_preexisting_jobs() {
     for _ in 0..2 {
         let mut db = store::open(&path).unwrap();
         assert_eq!(store::report(&mut db, 1).unwrap(), before);
-        assert_eq!(load(&db).unwrap().search_id, 1);
+        assert_eq!(load(&db).unwrap().search_ids, [1]);
         assert!(next(&mut db).unwrap().is_none());
         assert_eq!(store::vacancy_searches::inbox(&db, 1).unwrap().len(), 1);
         assert_eq!(
@@ -353,7 +756,7 @@ fn filters_persist_and_reject_before_website_lookup_without_using_quota() {
     assert_eq!(saved.filters.key_skills, ["Rust"]);
     assert!(next(&mut db).unwrap().is_none());
     assert!(history(&db).unwrap()[0].message.contains("Rust"));
-    assert!(quota_available(&db, 1).unwrap());
+    assert!(quota_available(&db, 1, 0).unwrap());
 }
 
 #[test]
@@ -378,7 +781,7 @@ fn waiting_for_ai_does_not_spend_quota_or_exhaust_retries() {
             .role,
         "Engineer"
     );
-    assert!(quota_available(&db, 1).unwrap());
+    assert!(quota_available(&db, 1, 0).unwrap());
     user_pause(&mut db).unwrap();
     assert!(prepare_letter(&mut db, &work, TARGET, &work.draft).is_err());
     assert!(!reserve(&mut db, &work, TARGET).unwrap());
@@ -415,6 +818,6 @@ fn website_uses_the_full_description_only_for_confirmed_case_sharing() {
             candidate.is_current(&mut db, &vacancy).unwrap(),
             !include_cases
         );
-        assert!(quota_available(&db, 1).unwrap());
+        assert!(quota_available(&db, 1, 0).unwrap());
     }
 }

@@ -1159,3 +1159,141 @@ fn v40_preserves_telegram_consent_and_queue_and_rolls_back_failed_migration() {
         assert_eq!(queued.letter_provider, Some(crate::ai::Provider::Ollama));
     }
 }
+
+#[test]
+fn v43_keeps_old_scope_and_enrolls_new_or_resumed_sources_without_replaying_posts() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("v42.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../schema-v41.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v42.sql")).unwrap();
+    tx.execute_batch(
+        "INSERT INTO vacancy VALUES(1,'Engineer','Example');
+         INSERT INTO story VALUES(1,'Case','Action','Result');
+         INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Example');
+         INSERT INTO vacancy_search(provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+           VALUES('hh','Existing','',60,10,1,0),('hh','Paused','',60,10,0,0);
+         INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled)
+           VALUES('old_jobs',60,'',1),('paused_jobs',60,'',0);
+         INSERT INTO external_apply_search VALUES(1);
+         INSERT INTO telegram_apply_channel VALUES(1);
+         UPDATE external_apply_rule SET enabled=1,resume_id=1;
+         UPDATE telegram_apply_rule SET enabled=1,resume_id=1;
+         INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(2,'old','{}');
+         INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description) VALUES(2,'old',1,'Old','Old');
+         CREATE TRIGGER enroll_telegram_channel AFTER INSERT ON telegram_channel BEGIN SELECT 1; END;",
+    ).unwrap();
+    tx.commit().unwrap();
+    let before = report(&mut db, 1).unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(report(&mut db, 1).unwrap(), before);
+    db.execute_batch("DROP TRIGGER enroll_telegram_channel")
+        .unwrap();
+    drop(db);
+    let db = open(&path).unwrap();
+    let hh = external_apply::load(&db).unwrap();
+    let tg = telegram_apply::load(&db).unwrap();
+    assert!(!hh.require_confirmation && !tg.require_confirmation);
+    assert_eq!(hh.search_ids, [1]);
+    assert_eq!(tg.channel_ids, [1]);
+    db.execute_batch(
+        "UPDATE external_apply_rule SET require_confirmation=1;
+         UPDATE telegram_apply_rule SET require_confirmation=1;
+         DELETE FROM vacancy_search WHERE id=1;
+         DELETE FROM telegram_channel WHERE id=1;",
+    )
+    .unwrap();
+    assert!(external_apply::load(&db).unwrap().enabled);
+    assert!(telegram_apply::load(&db).unwrap().enabled);
+    db.execute_batch(
+        "UPDATE vacancy_search SET enabled=1 WHERE id=2;
+         UPDATE telegram_channel SET enabled=1 WHERE id=2;
+         INSERT INTO vacancy_search(provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+           VALUES('hh','New','',60,10,1,0),('lever','Example',NULL,60,10,1,0),('hh','Off','',60,10,0,0);
+         INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled)
+           VALUES('new_jobs',60,'',1),('off_jobs',60,'',0);
+         INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(2,'resumed','{}'),(3,'new','{}'),(4,'other','{}');
+         INSERT INTO telegram_channel_post(channel_id,url,post_id,title,description)
+           VALUES(2,'resumed',2,'Job','Demo'),(3,'new',1,'Job','Demo'),(4,'other',1,'Job','Demo');",
+    ).unwrap();
+    drop(db);
+    let mut db = open(&path).unwrap();
+    assert_eq!(report(&mut db, 1).unwrap(), before);
+    let hh = external_apply::load(&db).unwrap();
+    let tg = telegram_apply::load(&db).unwrap();
+    assert!(hh.require_confirmation && tg.require_confirmation);
+    assert_eq!(hh.search_ids, [2, 3]);
+    assert_eq!(tg.channel_ids, [2, 3]);
+    for (table, column) in [
+        ("telegram_apply_job", "post_url"),
+        ("external_apply_job", "hh_url"),
+    ] {
+        let sql = format!(
+            "SELECT group_concat({column} ORDER BY {column}) FROM {table} WHERE status='queued'"
+        );
+        assert_eq!(
+            db.query_row(&sql, [], |r| r.get::<_, String>(0)).unwrap(),
+            "new,resumed"
+        );
+    }
+    // Turning off approval cannot release waiting or unprepared jobs for automatic sending.
+    db.execute_batch(
+        "UPDATE external_apply_job SET status='checking',review_id='hh',review_data='{}' WHERE hh_url='new';
+         UPDATE telegram_apply_job SET review_id='tg',review_data='{}' WHERE post_url='new';
+         UPDATE external_apply_rule SET require_confirmation=0;
+         UPDATE telegram_apply_rule SET require_confirmation=0;",
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy_search_post(search_id,url,draft) VALUES(2,'new','{}'),(3,'future','{}');",
+    ).unwrap();
+    for table in ["external_apply_job", "telegram_apply_job"] {
+        let sql = format!(
+            "SELECT count(*) FROM {table} WHERE status='skipped' AND review_id IS NULL AND review_data IS NULL"
+        );
+        assert_eq!(db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+    let queued: String = db
+        .query_row(
+            "SELECT group_concat(hh_url) FROM external_apply_job WHERE status='queued'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, "future");
+}
+
+#[test]
+fn v43_does_not_reactivate_rules_orphaned_before_upgrade() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../schema-v41.sql")).unwrap();
+    tx.execute_batch(
+        "INSERT INTO document_version(id,kind,body) VALUES(1,'resume','Fixture');
+         INSERT INTO vacancy_search(provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+           VALUES('hh','Old','',60,10,1,0);
+         UPDATE external_apply_rule SET enabled=1,search_id=1,resume_id=1;
+         UPDATE telegram_apply_rule SET enabled=1,resume_id=1;
+         DELETE FROM vacancy_search WHERE id=1;",
+    ).unwrap();
+    tx.commit().unwrap();
+    initialize(&mut db).unwrap();
+    db.execute_batch(
+        "INSERT INTO vacancy_search(provider,input,contact,interval_minutes,result_limit,enabled,next_at)
+           VALUES('hh','New','',60,10,1,0);
+         INSERT INTO telegram_channel(channel,interval_minutes,filter,enabled) VALUES('new_jobs',60,'',1);",
+    ).unwrap();
+    let hh = external_apply::load(&db).unwrap();
+    let tg = telegram_apply::load(&db).unwrap();
+    assert!(!hh.enabled && hh.search_ids.is_empty());
+    assert!(!tg.enabled && tg.channel_ids.is_empty());
+}

@@ -92,6 +92,7 @@ export function createAutoApplyHistory({lang, invoke, isCurrent}) {
     if (previous[channel] === key) return;
     previous[channel] = key;
     entries[channel] = items.map(entry => ({...entry, channel}));
+    filters.hidden = !entries.external.length && !entries.telegram.length;
     if (selected === "all" || selected === channel) render();
   }
   render();

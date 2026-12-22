@@ -145,37 +145,53 @@ function requiredSkills(row, label, tr, profile, saved) {
   return values;
 }
 
-export function applicationCriteria({tr, profile}, form, filters = {}) {
+export function applicationCriteria({tr, profile}, form, filters = {}, intervalMinutes = 0) {
   const group = element("fieldset", null, "apply-criteria");
-  group.append(element("legend", tr("Фильтры вакансий", "Job filters")));
+  group.append(element("legend", tr("Отбор и периодичность", "Filters and timing")));
   const matchLabel = tr("Минимальное совпадение, %", "Minimum skill match, %");
   const skillsLabel = tr("Обязательные навыки", "Required skills");
   const excludeLabel = tr("Исключить слова и фразы", "Exclude words and phrases");
   const row = element("div", null, "apply-criteria-fields");
-  const minimum = field(row, matchLabel, "input", {
+  const numbers = element("div", null, "apply-criteria-numbers");
+  const minimum = field(numbers, matchLabel, "input", {
     type: "number", min: "0", max: "100", step: "1", required: true, value: String(filters.minMatch ?? 0),
   });
+  const interval = field(numbers, tr("Интервал откликов, мин", "Time between applications, min"), "input", {
+    type: "number", min: "0", max: "10080", step: "1", required: true, value: String(intervalMinutes),
+  });
+  row.append(numbers);
   const skills = requiredSkills(row, skillsLabel, tr, profile, filters.keySkills ?? []);
   const exclude = field(row, excludeLabel, "input", {
     type: "text", placeholder: tr("Стажировка, офис", "Internship, on-site"), value: (filters.exclude ?? []).join(", "),
   });
   exclude.oninput = () => validate(exclude, phrases(exclude.value), tr);
   exclude.oninput();
-  group.append(row, element("p", tr(
-    "Нажмите Enter, чтобы добавить навык. Исключения разделяйте запятыми. Нужны все обязательные навыки. Для пропуска достаточно одного исключения.",
-    "Press Enter to add a skill. Separate exclusions with commas. All required skills must match. Any excluded phrase skips the job."
-  ), "application-summary-note"));
-  group.append(element("p", tr(
-    "Процент показывает, какую долю навыков вакансии покрывают профиль и опыт. Без списка требований учитываем только навыки из коллекции и обязательные навыки, найденные в тексте. Если ничего не найдено, при пороге выше 0% пропускаем вакансию.",
-    "The percentage measures how many job skills your profile and experience cover. Without a skills list, only skills from your collection and required skills found in the text count. If none are found, any minimum above 0% skips the job."
-  ), "application-summary-note"));
+  const hint = element("p", tr("Enter добавляет навык. Исключения разделяйте запятыми.",
+    "Enter adds a skill. Separate exclusions with commas."), "application-summary-note");
+  const help = element("details", null, "apply-criteria-help");
+  help.append(
+    element("summary", tr("Как работают фильтры и интервал", "How filters and timing work")),
+    element("p", tr(
+      "Интервал задаёт минимальную паузу между отправками по этому источнику. При 0 отклики идут без дополнительной паузы.",
+      "This is the minimum time between applications from this source. Set it to 0 for no extra delay."
+    ), "application-summary-note"),
+    element("p", tr(
+      "Вакансия должна содержать все обязательные навыки. Одного совпадения с исключением достаточно, чтобы пропустить вакансию.",
+      "The job must mention all required skills. A single excluded word or phrase skips the job."
+    ), "application-summary-note"),
+    element("p", tr(
+      "Процент показывает, какую долю навыков вакансии подтверждают ваш профиль и опыт. Порог 0% отключает эту проверку.",
+      "The percentage shows how many of the job’s skills your profile and experience cover. Set the minimum to 0% to skip this check."
+    ), "application-summary-note"),
+    element("p", tr(
+      "Если списка навыков нет, ищем в тексте навыки из коллекции и обязательные навыки. Если ничего не нашли, при пороге выше 0% пропускаем вакансию.",
+      "If the job has no skills list, we look for skills from your collection and required skills in the text. If none are found, any minimum above 0% skips the job."
+    ), "application-summary-note"),
+  );
+  group.append(row, hint, help);
   form.append(group);
   return {
+    get intervalMinutes() { return Number(interval.value); },
     values: () => ({minMatch: Number(minimum.value), keySkills: skills(), exclude: phrases(exclude.value)}),
-    review(item, add) {
-      add(matchLabel, item.minMatch ? item.minMatch + "%" : tr("Без порога", "No minimum"));
-      if (item.keySkills.length) add(skillsLabel, item.keySkills.join(", "));
-      if (item.exclude.length) add(excludeLabel, item.exclude.join(", "));
-    },
   };
 }

@@ -45,7 +45,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 41;
+const SCHEMA_VERSION: i64 = 43;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -85,6 +85,12 @@ fn initialize(conn: &mut Connection) -> Result<()> {
             }
             telegram_channels::backfill_links(&tx, Some("%himalayas.app/%"))?;
         }
+    }
+    if version < 42 {
+        tx.execute_batch(include_str!("schema-v42.sql"))?;
+    }
+    if version < 43 {
+        tx.execute_batch(include_str!("schema-v43.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -260,6 +266,36 @@ fn open_v20_fixture(path: &Path) -> Connection {
 
 #[cfg(test)]
 fn drop_v40_tables(conn: &Connection) {
+    conn.execute_batch(
+        "DROP TRIGGER clear_external_review;
+         DROP TRIGGER clear_telegram_review;
+         DROP TRIGGER reset_external_reviews;
+         DROP TRIGGER reset_telegram_reviews;
+         DROP TRIGGER enroll_external_search;
+         DROP TRIGGER resume_external_search;
+         DROP TRIGGER enroll_telegram_channel;
+         DROP TRIGGER resume_telegram_channel;
+         DROP INDEX external_review_id;
+         DROP INDEX telegram_review_id;
+         ALTER TABLE external_apply_job DROP COLUMN review_data;
+         ALTER TABLE external_apply_job DROP COLUMN review_id;
+         ALTER TABLE telegram_apply_job DROP COLUMN review_data;
+         ALTER TABLE telegram_apply_job DROP COLUMN review_id;
+         ALTER TABLE external_apply_rule DROP COLUMN require_confirmation;
+         ALTER TABLE telegram_apply_rule DROP COLUMN require_confirmation;
+         DROP TRIGGER queue_external_apply;
+         DROP TRIGGER refresh_external_apply_query;
+         DROP TRIGGER remove_external_apply_search;
+         DROP TABLE external_apply_search;
+         ALTER TABLE external_apply_rule DROP COLUMN interval_minutes;
+         ALTER TABLE telegram_apply_rule DROP COLUMN interval_minutes;",
+    )
+    .unwrap();
+    let sql = include_str!("schema-v23.sql");
+    conn.execute_batch(
+        &sql[sql.find("CREATE TRIGGER").unwrap()..sql.find("PRAGMA user_version").unwrap()],
+    )
+    .unwrap();
     conn.execute_batch(
         "DROP TRIGGER queue_telegram_apply;
          DROP TRIGGER invalidate_telegram_apply;

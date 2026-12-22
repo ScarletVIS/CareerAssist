@@ -187,7 +187,8 @@
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form>button{justify-self:start}
 .settings-section .workspace-form [role=status]:empty{display:none}
-.settings-jobassist strong,.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
+.settings-jobassist .workspace-form .workspace-error{color:var(--error)}
+.settings-legacy-jobassist strong,.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
 .settings-appearance>.workspace-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}
 @container (min-width: 46rem) {
   .settings-connections { grid-template-columns: repeat(2, minmax(0, 1fr)); }

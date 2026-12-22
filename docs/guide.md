@@ -3,7 +3,7 @@
 [Back to README](../README.md) · English · [Русский](guide.ru.md)
 
 - **First steps** · [Install and update](#install-the-desktop-app) · [First report](#get-started) · [Profile and fit](#profile-and-job-fit)
-- **Job search** · [Import](#find-and-import-vacancies) · [Schedules](#scheduled-searches) · [jobAssist](#jobassist-catalog) · [Reposts and filters](#reposts-and-filters)
+- **Job search** · [Import](#find-and-import-vacancies) · [Schedules](#scheduled-searches) · [Vacancy exchange](#vacancy-exchange) · [Reposts and filters](#reposts-and-filters)
 - **Follow-up** · [Applications](#applications) · [Interviews](#interviews)
 - **Settings and data** · [AI providers](#optional-ai-assistance) · [Backups](#backups)
 - **From the terminal** · [CLI demo](#command-line-quickstart) · [Your own data](#generate-a-report-from-your-own-data) · [Build](#build-from-source) · [Development](#development)
@@ -107,13 +107,12 @@ When a Telegram post links directly to a vacancy, CareerAssist tries to read the
 
 When automatic analysis is active, CareerAssist sends posting text to your configured AI provider, extracts skills and terms, and adds vacancies to the collection automatically. For Telegram, automatic analysis is configured per channel. If the configured AI provider returns an error, postings stay in the local queue until a later check. Existing schedules keep their settings and queues. When moving the collection through JSON backup, recreate job board schedules on the destination profile.
 
-### jobAssist catalog
+### Vacancy exchange
 
-Open **Settings → Connections → jobAssist → Vacancy catalog v3** and select **Sign in via website**. Sign in or register at **homeassistjob.com** in your browser and confirm the connection. Keep your recovery code safe. A v2 session cannot sign you in to v3. CareerAssist remembers your sign-in on this device when the system keychain is available.
+1. Open **Settings → Connections → CareerAssist** and select **Sign in to CareerAssist**. Sign in or register at **homeassistjob.com** in your browser and confirm the connection. Keep your recovery code safe. CareerAssist remembers your sign-in on this device when the system keychain is available.
+2. Select **Enable vacancy exchange**. Every five minutes, CareerAssist receives new vacancies and automatically publishes eligible new results from scheduled searches on hh.ru, Greenhouse and Lever. Enable exchange only if you have permission to share the listings and they contain no personal information or contact details. Your profile, resumes, applications and notes stay on your device.
 
-1. Select **Add to collection** to save the description, skills and job terms without fetching the original page again.
-2. To publish, select **Allow for this session**. Before sharing a job manually, check the card, including its description and link. Make sure you have permission to share it and it contains no personal information.
-3. Optionally select **Enable automatic exchange**. Every five minutes, CareerAssist receives new jobs and shares eligible new results from scheduled searches. Your profile, resumes, applications and notes stay on your device. After restarting, grant permission for publishing and automatic exchange again. [Sharing details in Russian](blueprints/sharing.md)
+To stop exchanging vacancies and stay signed in, select **Disable vacancy exchange**. **Sign out** also ends your session. After restarting the app, enable exchange again to resume sharing. [Sharing details in Russian](blueprints/sharing.md)
 
 ### Reposts and filters
 
@@ -178,20 +177,28 @@ In **Applications**, set a status, a next action, and a due date. The app keeps 
 
 ### Automatic applications
 
-After you enable submissions, CareerAssist can send your résumé without asking about each vacancy. Check the source, saved résumé, contact details and daily limit before you turn this on. You can pause submissions in **Applications → Automatic applications**.
+**CareerAssist sends your résumé automatically by default.** To review each application first, select **Wait for approval before sending** and save your settings separately for hh.ru and Telegram.
 
-In the first step, choose a minimum skill match, required skills and exclusions. Start typing a skill and use the arrow keys to choose a suggestion. Press Enter to add a tag and keep typing. To add your own text, press Escape to dismiss suggestions, then Enter. All required skills must match. A single excluded phrase skips the job. When a posting has no skills list, the percentage covers only skills from your collection and required skills recognized in the text. A minimum above 0% skips postings with no recognized skills.
+Saving a rule includes all active hh.ru searches or all active Telegram channels. You can enable a rule before creating schedules. New and resumed schedules join the active rule automatically. Updating the app preserves each rule’s previous selection.
 
-In the second step, check your AI provider. It will write a separate letter for each matching job using your profile headline, About me text, desired roles and skills, along with the job requirements. The **Match cases from Experience** checkbox lets the provider receive up to three relevant cases, including their titles, actions, results and matching skills. For previously configured automatic applications, select it and save the changes separately for each channel. If no cases match, AI uses the profile and job posting alone. Requests may incur charges. The app sends the letter automatically. If generation fails, the app skips the application and logs the reason.
+1. Open **Applications → Automatic applications**. Choose **hh.ru** or **Telegram** on the left. The combined activity log appears below the sources. Choose **Manage scheduled search** to change your schedules.
+2. On the right, set the minimum skill match, required skills and exclusions. Use the arrow keys to pick a suggestion and press Enter. To add your own text, press Escape to dismiss suggestions, then Enter. All required skills must match. A single excluded phrase skips the job. Open **How filters and timing work** to see how the app scores jobs without a skills list.
+3. Set the minimum interval between applications to 0–10,080 minutes. Zero means no extra delay. Each source has its own interval and daily limit. For example, after a submission from one Telegram channel, the interval applies to all Telegram channels.
+4. Open **Résumé and delivery**. Check your general résumé, daily limit, contact details, connections and AI provider. New rules default to your latest saved general résumé.
+5. Choose **Enable automatic submissions** or **Save changes**. Keep CareerAssist running. To pause one source, select it and choose **Pause submissions**.
 
-If the form accepts a résumé but has no cover letter field, CareerAssist sends only your résumé and contact details. It skips forms that cannot accept a résumé and Telegram posts explicitly asking for no résumé without calling AI.
+**Review before sending.** CareerAssist shows an in-app notification when an application is ready. Under **Awaiting approval**, choose **Review**. Check the recipient, résumé and job posting. Edit the cover letter or Telegram résumé caption in **Message**. If the employer’s form has no cover letter field, the employer receives only your résumé and contact details.
 
-**After updating**, review and re-enable existing rules to allow background generation. If you change providers, confirm the new provider in your automatic application settings.
+**Undo edits** restores the last saved text. To finish later, choose **Save and close** or press Esc. Your edits survive a restart. You can also choose **Send** right away to save and send the displayed text without another AI request. **Skip** removes the application from the queue without sending it.
 
-- **Employer websites.** In **Applications → Automatic applications**, choose **Employer websites**, an active hh.ru search and a saved general résumé, then set the daily limit. The form uses your profile name and primary email, falling back to the first email if none is marked primary. While the app is running, it checks employer forms linked from new postings and logs each outcome. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
-- **Telegram applications.** In **Applications → Automatic applications**, choose **Telegram** and connect your personal account. Check individual channels or filter the directory and choose **Select results**. Set the interval for new channels and choose **Connect channels** to start scheduled search with AI analysis off. Existing schedules keep their settings. All selected Telegram channels share the job filters, résumé and daily limit. Review the list before enabling submissions. While the app is running, it sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts.
+Clearing **Wait for approval before sending** and saving the changes empties the queue for that source. CareerAssist discards pending previews and unprocessed jobs without sending them. New applications go out automatically.
 
-For Telegram, save the account setup script from the app. Run `python3 telegram-account.py setup` on Linux or macOS, or `py -3 telegram-account.py setup` on Windows, from the download folder. Use Python 3.9 or later and your own [Telegram API ID and hash](https://my.telegram.org/apps). Follow the sign-in prompts in the terminal, then check the connection in CareerAssist. To sign out, run the same command with `logout` in place of `setup`.
+**How AI is used.** Your AI provider writes a separate letter for each matching job using your profile headline, About me text, desired roles, skills and the job requirements. Sharing cases is off by default. **Match cases from Experience** lets the provider receive up to three relevant cases, including their titles, actions, results and matching skills. Requests may incur charges. If you change providers, confirm the new provider in your automatic application settings. If generation fails, the app skips the application and logs the reason.
+
+- **hh.ru**. CareerAssist checks employer forms linked from new postings. It uses your profile name and primary email, falling back to the first email if none is marked primary. If there is no cover letter field, CareerAssist sends only your résumé and contact details. It skips forms that cannot accept a résumé without calling AI. For jobs that accept applications only on hh.ru, the log opens the official application page in your browser.
+- **Telegram**. Connect your personal account. CareerAssist sends the résumé as a TXT document to the personal contact explicitly listed for applications in matching posts. It skips posts asking for no résumé without calling AI.
+
+For Telegram, open **Résumé and delivery → Connect a Telegram account** and save the setup script. Run `python3 telegram-account.py setup` on Linux or macOS, or `py -3 telegram-account.py setup` on Windows, from the download folder. Use Python 3.9 or later and your own [Telegram API ID and hash](https://my.telegram.org/apps). Follow the sign-in prompts in the terminal, then check the connection in CareerAssist. To sign out, run the same command with `logout` in place of `setup`.
 
 ## Interviews
 

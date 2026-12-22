@@ -34,7 +34,7 @@ export function applicationLetter(ctx, details, telegram, includeCases) {
   if (!provider) {
     section.append(element("p", tr("Для автооткликов подключите ИИ.", "Connect AI to enable automatic submissions."), "workspace-error"),
       button(tr("Настроить ИИ", "Set up AI"), ctx.openSettings));
-    return {ready: false};
+    return {profileReady: ready};
   }
 
   const name = providerLabel(provider);
@@ -52,7 +52,7 @@ export function applicationLetter(ctx, details, telegram, includeCases) {
   const usage = provider === "ollama"
     ? tr("Запросы выполняются локально на вашем компьютере.", "Requests run locally on your computer.")
     : tr("Каждый запрос расходует лимит провайдера и может быть платным.", "Each request counts toward your provider’s usage limit and may incur charges.");
-  const failure = tr("Текст отправится автоматически. При ошибке генерации CareerAssist пропустит отклик.", "The text is sent automatically. If generation fails, CareerAssist will skip the application.");
+  const failure = tr("При ошибке генерации CareerAssist пропустит отклик.", "If generation fails, CareerAssist will skip the application.");
   const notice = element("p", null, "workspace-error");
   notice.setAttribute("role", "status");
   const terms = [disclosure, usage, failure].join(" ");
@@ -62,18 +62,12 @@ export function applicationLetter(ctx, details, telegram, includeCases) {
   section.append(choice, explanation,
     element("p", terms, "application-summary-note"), notice);
   return {
-    provider, ready,
+    provider, name, profileReady: ready,
     get includeCases() { return cases.checked; },
     update(previous) {
       notice.textContent = previous && previous !== provider
-        ? tr(`Провайдер изменился с ${providerLabel(previous)} на ${name}. Подтвердите новый выбор на следующем шаге.`,
-          `The provider changed from ${providerLabel(previous)} to ${name}. Confirm the change in the next step.`) : "";
-    },
-    review(add) {
-      add(title, description);
-      add(tr("Данные для ИИ", "Data shared with AI"), terms);
-      add(tr("Кейсы из опыта", "Experience cases"), cases.checked ? shared
-        : tr("Кейсы не передаются.", "No cases will be shared."));
+        ? tr(`Провайдер изменился с ${providerLabel(previous)} на ${name}. Сохраните настройки для смены провайдера.`,
+          `The provider changed from ${providerLabel(previous)} to ${name}. Save the settings to confirm the change.`) : "";
     },
   };
 }

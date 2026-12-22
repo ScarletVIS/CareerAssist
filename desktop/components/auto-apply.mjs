@@ -1,244 +1,250 @@
-import {telegramChannelPicker} from "./auto-apply-channel.mjs";
+import {providerIcon} from "./vacancy-cards.mjs";
 import {applicationLetter} from "./auto-apply-letter.mjs";
 import {applicationCriteria} from "./auto-apply-criteria.mjs";
 import {configuredProviderOptions, providerError} from "./ai-draft.mjs";
-import {element, button, field, choiceField, generalResumeField, resumeCatalog} from "./application-fields.mjs";
+import {element, button, field, generalResumeField, resumeCatalog} from "./application-fields.mjs";
+import {createApplyReviews} from "./auto-apply-review.mjs";
 import {createAutoApplyHistory} from "./auto-apply-history.mjs";
 import {externalFields} from "./external-apply.mjs";
 import {telegramFields} from "./telegram-apply.mjs";
+
+function mark(provider) {
+  const logo = element("span", null, "directory-logo");
+  logo.append(providerIcon(provider));
+  return logo;
+}
 
 export async function renderAutoApply(ctx) {
   const {toolbar, content, lang, invoke, isCurrent} = ctx;
   const tr = (ru, en) => lang === "en" ? en : ru;
   toolbar.append(element("h1", tr("Автоотклики", "Automatic applications")));
-  const page = element("div", null, "application-summary auto-apply");
-  const wizard = element("section", null, "card auto-apply-wizard");
-  const steps = element("ol", null, "auto-apply-steps");
-  const titles = [tr("Канал", "Channel"), tr("Резюме и лимит", "Résumé and limit"), tr("Проверка", "Review")];
-  const markers = titles.map((title, i) => element("li", (i + 1) + ". " + title));
-  steps.append(...markers);
-  const heading = element("h2");
-  heading.tabIndex = -1;
-  const choices = element("div", null, "auto-apply-choices");
-  const notice = element("p", null, "auto-apply-notice");
-  notice.setAttribute("role", "status");
+  const page = element("div", null, "application-summary source-directory auto-apply");
+  const layout = element("div", null, "directory-layout");
+  const choices = element("section", null, "card auto-apply-sources");
+  choices.append(element("h2", tr("Источник вакансий", "Job source")));
   const history = createAutoApplyHistory(ctx);
-  wizard.append(steps, heading, choices, notice);
-  page.append(wizard, history.element);
+  const views = new Map();
+  const refreshChannel = key => views.get(key)?.refresh();
+  const reviews = createApplyReviews({...ctx, tr}, refreshChannel);
+  layout.append(choices);
+  page.append(layout);
   content.append(page);
 
-  const channels = ["external", "telegram"];
-  const views = new Map();
   let selected;
-  let step = 0;
-  function show(channel, next, focus = true) {
-    selected = channel;
-    step = next;
-    notice.textContent = "";
-    markers.forEach((marker, i) => {
-      if (i === step) marker.setAttribute("aria-current", "step");
-      else marker.removeAttribute("aria-current");
-    });
-    heading.textContent = step === 0 ? tr("Куда отправлять отклики?", "Where should applications go?")
-      : step === 1 ? channel.title : tr("Проверьте настройки", "Review your settings");
-    choices.hidden = step !== 0;
-    for (const view of views.values()) {
-      view.choose.setAttribute("aria-pressed", String(view === selected));
-      view.flow.hidden = view !== selected;
-      view.panels.forEach((panel, i) => { panel.hidden = i !== step; });
-      view.error.textContent = "";
+  function show(view) {
+    selected = view;
+    for (const item of views.values()) {
+      item.choose.setAttribute("aria-pressed", String(item === view));
+      item.flow.hidden = item !== view;
     }
-    if (focus) heading.focus();
   }
 
-  show(null, 0, false);
-  const profile = Promise.resolve().then(() => invoke("get_profile")).catch(() => null);
-  const sources = Promise.resolve().then(() => invoke("scheduled_sources")).then(items => ({items}), cause => ({cause}));
-  await Promise.all(channels.map(async key => {
-    const telegram = key === "telegram";
-    const title = telegram ? "Telegram" : tr("Сайты работодателей", "Employer websites");
-    const card = element("div", null, "auto-apply-choice");
-    choices.append(card);
+  const profile = invoke("get_profile").catch(() => null);
+  const sources = invoke("scheduled_sources").then(items => ({items}), cause => ({cause}));
+  const keys = ["external", "telegram"];
+  await Promise.all(keys.map(async key => {
+    const title = key === "telegram" ? "Telegram" : "hh.ru";
+    const row = element("div");
+    choices.append(row);
     try {
       const snapshot = await invoke(key + "_apply_state");
       if (!isCurrent()) return;
       history.update(key, snapshot.history);
-      const catalog = await sources;
-      if (!isCurrent()) return;
-      const view = createChannel(key, title, snapshot, catalog.items);
+      reviews.update(key, snapshot.reviews);
+      const view = createChannel(key, title, snapshot);
       views.set(key, view);
-      view.choose.setAttribute("aria-pressed", "false");
-      card.append(view.choose, view.pause, view.pauseError);
-      wizard.append(view.flow);
+      row.append(view.choose);
+      layout.append(view.flow);
+      const catalog = await sources;
       if (!catalog.items) throw catalog.cause;
       const [documents, candidate] = await Promise.all([resumeCatalog(invoke, snapshot.rule.resumeId), profile]);
-      if (isCurrent()) view.setup(documents, candidate);
+      if (isCurrent()) view.setup(catalog.items, documents, candidate);
     } catch (cause) {
       if (!isCurrent()) return;
-      const error = element("p", providerError(cause, lang), "workspace-error");
-      error.setAttribute("role", "alert");
-      if (!views.has(key)) card.append(element("strong", title));
-      card.append(error);
+      const view = views.get(key);
+      const failure = element("p", providerError(cause, lang), "workspace-error");
+      failure.setAttribute("role", "alert");
+      if (view) view.flow.append(failure);
+      else row.append(element("strong", title), failure);
     }
   }));
   if (!isCurrent()) return;
-  return key => views.get(key)?.refresh();
+  const activity = element("div", null, "directory-left");
+  activity.append(reviews.section, history.element);
+  layout.append(activity);
+  page.append(reviews.dialog);
+  const ready = keys.map(key => views.get(key)).filter(Boolean);
+  if (!selected && ready.length) show(ready.find(view => view.enabled()) ?? ready[0]);
+  return refreshChannel;
 
-  function createChannel(key, title, {rule, contacts}, catalog) {
+  function createChannel(key, title, {rule, contacts}) {
     const telegram = key === "telegram";
-    let available = catalog?.filter(s => s.provider === (telegram ? "telegram" : "hh") && s.mode === "active");
-    const sourceTitle = telegram ? tr("Каналы с вакансиями", "Job channels") : tr("Поиск hh.ru", "Scheduled hh.ru search");
-    const flow = element("section", null, "auto-apply-flow");
+    const provider = telegram ? "telegram" : "hh";
+    const scope = telegram ? "channelIds" : "searchIds";
+    const flow = element("section", null, "card directory-detail auto-apply-editor");
     flow.id = "auto-apply-" + key;
     flow.hidden = true;
-    const choose = button(null, () => show(view, 0, false));
-    choose.disabled = true;
+    const choose = button(null, () => show(view));
+    choose.className = "directory-row";
     choose.setAttribute("aria-label", title);
     choose.setAttribute("aria-controls", flow.id);
+    choose.setAttribute("aria-pressed", "false");
     const status = element("span", null, "auto-apply-state");
     status.setAttribute("role", "status");
-    const description = element("span", null, "auto-apply-description");
     status.id = flow.id + "-status";
-    description.id = flow.id + "-summary";
-    choose.setAttribute("aria-describedby", status.id + " " + description.id);
-    choose.append(element("strong", title), status, description);
-    const pauseLabel = tr("Приостановить", "Pause submissions");
-    const pause = button(pauseLabel, () => save(false));
-    pause.setAttribute("aria-label", pauseLabel + " · " + title);
-    const pauseError = element("p", null, "workspace-error");
-    pauseError.setAttribute("role", "alert");
+    choose.setAttribute("aria-describedby", status.id);
+    choose.append(mark(provider), element("strong", title), status);
 
+    const header = element("div", null, "directory-heading");
+    const caption = element("div");
+    const count = element("small");
+    caption.append(element("h2", title), count);
+    const pauseLabel = tr("Приостановить", "Pause submissions");
+    const pause = button(pauseLabel, () => save(null));
+    pause.setAttribute("aria-label", pauseLabel + " · " + title);
+    header.append(mark(provider), caption, pause);
     const error = element("p", null, "workspace-error");
     error.setAttribute("role", "alert");
-    const view = {title, flow, choose, pause, pauseError, panels: [], error, refresh, setup};
-    let pendingRule;
+    const notice = element("p", null, "auto-apply-notice");
+    notice.setAttribute("role", "status");
+    flow.append(header, error, notice);
+
+    let ids;
     let writing = false;
     let generation = 0;
+    const view = {choose, flow, refresh, setup, enabled: () => rule.enabled};
 
-    function setup(documents, profile) {
+    function updateSources(catalog) {
+      ids = catalog.filter(s => s.provider === provider && s.mode === "active").map(s => s.id);
+    }
+    function setup(catalog, documents, profile) {
+      updateSources(catalog);
+      const configure = button(tr("Настроить поиск", "Manage scheduled search"), ctx.openSources);
+      configure.className = "directory-minor";
+      flow.append(configure);
       const context = {...ctx, tr, profile, contacts};
-      const sourceForm = element("form", null, "workspace-form");
-      const prompt = available.length ? tr("Выберите поиск", "Choose a search") : tr("Нет активного поиска hh.ru", "No active hh.ru search");
-      const source = telegram
-        ? telegramChannelPicker(context, sourceForm, catalog, rule.channelIds, () => {
-          available = source.activeSources;
-          update();
-        })
-        : choiceField(sourceForm, sourceTitle, [["", prompt], ...available.map(s => [String(s.id), s.name || s.query])],
-          {lang, required: true, value: rule.searchId});
-      const criteria = applicationCriteria(context, sourceForm, rule.filters);
-      const manage = button(tr("Настроить источники и расписание", "Manage sources and schedule"), ctx.openSources);
-      const next = element("button", tr("Далее", "Next"), "primary");
-      next.type = "submit";
-      const sourceActions = element("div", null, "actions");
-      const collapse = button(tr("Свернуть", "Collapse"), () => show(null, 0));
-      sourceActions.append(collapse, manage, next);
-
-      const details = element("form", null, "workspace-form");
-      const fields = element("div", null, "auto-apply-fields");
-      const resume = generalResumeField(fields, documents, rule.resumeId, lang, tr, ctx.openResumes);
-      const limitTitle = telegram ? tr("Общий дневной лимит", "Shared daily limit")
-        : tr("Дневной лимит отправок", "Daily submission limit");
-      const limit = field(fields, limitTitle, "input", {
+      const form = element("form", null, "workspace-form");
+      form.onsubmit = event => event.preventDefault();
+      const criteria = applicationCriteria(context, form, rule.filters, rule.intervalMinutes);
+      const check = element("input");
+      check.type = "checkbox";
+      check.checked = rule.requireConfirmation;
+      const approval = element("label", null, "intake-choice apply-confirmation");
+      approval.append(check, element("span", tr("Ждать подтверждения перед отправкой", "Wait for approval before sending")));
+      const change = element("p", null, "application-summary-note");
+      change.setAttribute("role", "status");
+      function explainChange() {
+        delivery.hidden = blocked || check.checked;
+        reviewNote.hidden = blocked || !check.checked;
+        change.hidden = !rule.enabled || rule.requireConfirmation === check.checked;
+        change.textContent = change.hidden ? "" : check.checked
+          ? tr("Сохраните изменения. До этого отклики отправляются автоматически.",
+            "Save changes to start reviewing. Until then, applications are sent automatically.")
+          : tr("После сохранения очередь очистится. Новые отклики будут отправляться без подтверждения.",
+            "Saving clears the queue. Future applications will be sent without approval.");
+      }
+      check.onchange = explainChange;
+      const advanced = element("details", null, "auto-apply-advanced");
+      const summary = element("summary");
+      const brief = element("small");
+      const label = element("span");
+      label.append(element("strong", tr("Резюме и отправка", "Résumé and delivery")), brief);
+      summary.append(label);
+      const details = element("div", null, "workspace-form");
+      advanced.append(summary, details);
+      const resume = generalResumeField(details, documents, rule.resumeId || documents.latest, lang, tr, ctx.openResumes);
+      const limit = field(details, tr("Дневной лимит", "Daily limit"), "input", {
         type: "number", min: "1", max: "200", step: "1", required: true, value: String(rule.dailyLimit),
       });
-      details.append(fields);
-      const review = element("button", tr("Проверить настройки", "Review settings"), "primary");
-      review.type = "submit";
-      const extra = telegram ? telegramFields(context, sourceForm) : externalFields(context, details, rule);
-      const letter = applicationLetter(context, details, telegram, !rule.letterProvider || !!rule.filters?.includeCases);
-      review.disabled = !resume.available || !letter.ready || (!telegram && !contacts);
-      sourceForm.append(sourceActions);
-      const back = tr("Назад", "Back");
-      const detailActions = element("div", null, "actions");
-      detailActions.append(button(back, () => show(view, 0)), review);
-      details.append(detailActions);
+      const delivery = element("p", null, "application-summary-note");
+      const extra = telegram ? telegramFields(context, details, delivery) : externalFields(context, details, rule, delivery);
+      const letter = applicationLetter(context, details, telegram, !!rule.filters?.includeCases);
+      advanced.open = Boolean(letter.provider && rule.letterProvider && rule.letterProvider !== letter.provider);
+      const missing = [
+        !resume.available && tr("Добавьте резюме", "Add a résumé"),
+        (!letter.profileReady || (!telegram && !contacts)) && tr("Заполните профиль", "Complete your profile"),
+        !letter.provider && tr("Подключите ИИ", "Set up AI"),
+      ].filter(Boolean);
+      const blocked = missing.length > 0;
+      resume.select.oninvalid = limit.oninvalid = () => { advanced.open = true; };
+      function describe() {
+        brief.textContent = blocked ? missing.join(" · ") : [resume.select.selectedOptions[0]?.textContent, tr(`до ${limit.value} в день`, `up to ${limit.value} per day`),
+          letter.name].filter(Boolean).join(" · ");
+      }
+      resume.select.onchange = limit.oninput = describe;
+      describe();
 
-      const confirmation = element("div", null, "workspace-form");
-      const summary = element("dl", null, "auto-apply-review");
-      const explanation = element("p", null, "application-summary-note");
-      const confirm = button(null, () => save(true));
+      const confirm = button(null, () => {
+        if (writing || selected !== view || blocked || !form.reportValidity() || !resume.select.value) return;
+        return save({enabled: true, [scope]: ids, requireConfirmation: check.checked, intervalMinutes: criteria.intervalMinutes,
+          resumeId: Number(resume.select.value), dailyLimit: Number(limit.value),
+          filters: {...criteria.values(), includeCases: letter.includeCases},
+          letterProvider: letter.provider, ...extra.values()});
+      });
       confirm.className = "primary";
-      const change = button(back, () => show(view, 1));
-      const actions = element("div", null, "actions");
-      actions.append(change, confirm);
-      confirmation.append(summary, explanation, error, actions);
-      view.panels = [sourceForm, details, confirmation];
-      flow.append(...view.panels);
-      choose.disabled = false;
+      const reviewNote = element("p", tr(
+        "ИИ подготовит текст заранее. Проверьте получателя, сообщение и резюме в разделе «Ждут подтверждения». Без вашего решения отклик не уйдёт.",
+        "AI prepares the text in advance. Check the recipient, message and résumé under Awaiting approval. Nothing is sent until you approve."
+      ), "application-summary-note");
+      form.append(approval, change, advanced, delivery, reviewNote, confirm);
+      flow.append(form);
+      form.oninput = () => { notice.textContent = ""; };
+      view.showSettings = () => { advanced.open = true; };
       view.updateControls = () => {
+        form.inert = writing;
+        configure.hidden = ids.length > 0;
+        explainChange();
         letter.update?.(rule.letterProvider);
-        confirm.disabled = change.disabled = writing;
-        next.disabled = writing || (telegram ? !source.ready : !available.length);
+        confirm.disabled = writing || blocked;
         confirm.textContent = rule.enabled ? tr("Сохранить изменения", "Save changes") : tr("Включить автоотклики", "Enable automatic submissions");
       };
-      view.updateControls();
-
-      sourceForm.onsubmit = event => {
-        event.preventDefault();
-        if (view === selected && step === 0 && (telegram ? source.ready : source.value) && !writing) show(view, 1);
-      };
-      details.onsubmit = event => {
-        event.preventDefault();
-        if (selected !== view || step !== 1 || !resume.select.value || review.disabled || writing) return;
-        const target = telegram ? {channelIds: source.channelIds} : {searchId: Number(source.value)};
-        pendingRule = {enabled: true, ...target, resumeId: Number(resume.select.value),
-          dailyLimit: Number(limit.value), filters: {...criteria.values(), includeCases: letter.includeCases},
-          letterProvider: letter.provider, ...extra.values()};
-        summary.replaceChildren();
-        const add = (label, value) => summary.append(element("dt", label), element("dd", value));
-        add(titles[0], title);
-        if (telegram) {
-          const channels = element("dd", source.label, "auto-apply-review-channels");
-          channels.tabIndex = 0;
-          summary.append(element("dt", sourceTitle + " · " + pendingRule.channelIds.length), channels);
-        } else add(sourceTitle, source.selectedOptions[0].textContent);
-        criteria.review(pendingRule.filters, add);
-        add(tr("Резюме", "Résumé"), resume.select.selectedOptions[0].textContent);
-        add(limitTitle, String(pendingRule.dailyLimit));
-        letter.review(add);
-        explanation.textContent = extra.review(pendingRule, add) + " " +
-          tr("Отправка работает для новых вакансий, пока CareerAssist запущен.",
-            "Only new vacancies are processed while CareerAssist is running.");
-        show(view, 2);
-      };
+      update();
     }
 
     function update() {
-      const ids = new Set(telegram ? rule.channelIds : [rule.searchId]);
-      const current = available?.filter(source => ids.has(source.id));
-      const name = current?.length > 1 ? tr(`Каналов · ${current.length}`, `Channels · ${current.length}`)
-        : current?.[0]?.name || current?.[0]?.query;
-      const provider = configuredProviderOptions(ctx.aiPreferences)?.provider;
-      const waiting = rule.enabled && (!provider || rule.letterProvider !== provider);
+      const ai = configuredProviderOptions(ctx.aiPreferences)?.provider;
+      const saved = new Set(rule[scope]);
+      const active = ids?.filter(id => saved.has(id)).length;
+      const waiting = !ai || rule.letterProvider !== ai;
       status.textContent = !rule.enabled ? tr("Выключено", "Off")
-        : waiting ? tr("Требуется настройка ИИ", "AI setup needed")
-        : name || !available ? tr("Включено", "On")
-        : tr("Ожидает запуска расписания", "Waiting for schedule");
-      status.className = "auto-apply-state" + (rule.enabled && !waiting && (name || !available) ? " is-active" : "");
-      description.textContent = name ? name + " · " + tr(`до ${rule.dailyLimit} в день`, `up to ${rule.dailyLimit} per day`)
-        : telegram ? tr("Личные сообщения по объявлениям в канале", "Direct messages for channel posts")
-        : tr("Формы по ссылкам из вакансий hh.ru", "Application forms linked from hh.ru");
+        : waiting ? tr("Настройте ИИ", "Set up AI")
+        : active === 0 ? tr("Ждём вакансии", "Waiting for jobs")
+        : rule.requireConfirmation ? tr("С проверкой", "With approval") : tr("Включено", "On");
+      status.className = "auto-apply-state" + (rule.enabled && !waiting && active !== 0 ? " is-active" : "");
+      if (ids?.length) {
+        count.textContent = telegram ? tr(`Все активные каналы · ${ids.length}`, `All active channels · ${ids.length}`)
+          : tr(`Все активные поиски · ${ids.length}`, `All active searches · ${ids.length}`);
+        count.textContent += tr(" · Новые подключатся автоматически", " · New ones included automatically");
+        if (rule.enabled && active !== ids.length) {
+          count.textContent = tr(`Сейчас активно · ${active}. После сохранения · ${ids.length}.`,
+            `Active now · ${active}. After saving · ${ids.length}.`);
+        }
+      } else if (ids) {
+        count.textContent = telegram ? tr("Новые активные каналы подключатся автоматически", "New active channels will be included automatically")
+          : tr("Новые активные поиски подключатся автоматически", "New active searches will be included automatically");
+      }
       pause.hidden = !rule.enabled;
       pause.disabled = writing;
       view.updateControls?.();
     }
-    async function save(enable) {
-      if (writing || !isCurrent() || (enable && (selected !== view || step !== 2 || !pendingRule))) return;
+    async function save(next) {
+      if (writing || !isCurrent()) return;
       writing = true;
       generation++;
-      const feedback = enable ? error : pauseError;
-      feedback.textContent = "";
+      error.textContent = notice.textContent = "";
       update();
       try {
-        if (enable) await invoke(key + "_apply_save", telegram ? {rule: pendingRule} : {rule: pendingRule, reviewedContacts: contacts});
+        if (next) await invoke(key + "_apply_save", telegram ? {rule: next} : {rule: next, reviewedContacts: contacts});
         else await invoke(key + "_apply_pause");
         if (!isCurrent()) return;
-        rule = enable ? pendingRule : {...rule, enabled: false};
-        if (enable) show(null, 0);
-        notice.textContent = title + " · " + (enable ? tr("Настройки сохранены", "Settings saved") : tr("Отправка приостановлена", "Submissions paused"));
+        rule = next ?? {...rule, enabled: false};
+        reviews.update(key, []);
+        notice.textContent = next ? tr("Настройки сохранены", "Settings saved") : tr("Отправка приостановлена", "Submissions paused");
       } catch (cause) {
-        if (isCurrent()) feedback.textContent = providerError(cause, lang);
+        if (isCurrent()) {
+          error.textContent = providerError(cause, lang);
+          if (next) view.showSettings();
+        }
       } finally {
         writing = false;
         if (isCurrent()) update();
@@ -247,11 +253,13 @@ export async function renderAutoApply(ctx) {
     async function refresh() {
       if (writing || !isCurrent()) return;
       const read = ++generation;
-      const snapshot = await invoke(key + "_apply_state");
+      const [snapshot, catalog] = await Promise.all([invoke(key + "_apply_state"), invoke("scheduled_sources").catch(() => null)]);
       if (writing || !isCurrent() || read !== generation) return;
+      if (catalog) updateSources(catalog);
       rule = snapshot.rule;
       update();
       history.update(key, snapshot.history);
+      reviews.update(key, snapshot.reviews);
     }
     update();
     return view;

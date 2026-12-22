@@ -25,12 +25,11 @@ export function catalogV3Exchange(invoke) {
       state.connected = true;
       state.remembered = Boolean(status.remembered);
       state.enabled = status.enabled;
-      const resume = state.enabled && status.automatic;
-      if (!resume) stopTimer();
-      else if (v2.enabled || v2.running) {
-        stopTimer();
-        await invoke("catalog_v3_automatic", {enabled:false, consent:false});
-        state.error = "v2_active";
+      if (!state.enabled) stopTimer();
+      else if (!status.automatic || v2.enabled || v2.running) {
+        // A publishing-only grant has no independent control in Settings.
+        state.signingIn = false;
+        await transition(() => disable(status.automatic ? "v2_active" : null));
       } else if (!state.automatic) {
         state.automatic = true;
         void state.sync();
@@ -62,33 +61,31 @@ export function catalogV3Exchange(invoke) {
         await Promise.all([cancelledLogin, pending]);
       });
     },
-    permission(enabled) {
-      if (!state.connected) return;
+    setExchange(enabled) {
+      if (!state.connected || state.signingIn || state.automatic === enabled) return;
       return transition(async () => {
-        if (enabled) await invoke("catalog_v3_enable", {consent:true});
-        else {
-          stopTimer();
-          await invoke("catalog_v3_disable");
+        if (!enabled) {
+          await disable();
           await pending;
+          return;
         }
-        state.enabled = enabled;
-      });
-    },
-    automaticMode(enabled) {
-      if (!state.connected || !state.enabled || state.automatic === enabled) return;
-      return transition(async () => {
-        if (enabled && Date.now() < state.retryAt) {
+        if (Date.now() < state.retryAt) {
           state.error = "rate_limited";
           return;
         }
-        if (enabled && (v2.enabled || v2.running)) {
+        if (v2.enabled || v2.running) {
           state.error = "v2_active";
           return;
         }
-        if (!enabled) stopTimer();
-        await invoke("catalog_v3_automatic", {enabled, consent:enabled});
-        if (!enabled) await pending;
-        state.automatic = enabled;
+        await invoke("catalog_v3_enable", {consent:true});
+        state.enabled = true;
+        try {
+          await invoke("catalog_v3_automatic", {enabled:true, consent:true});
+        } catch (error) {
+          await disable();
+          throw error;
+        }
+        state.automatic = true;
         state.result = null;
       });
     },
@@ -112,10 +109,8 @@ export function catalogV3Exchange(invoke) {
         else if (state.automatic) {
           state.error = code;
           if (code === "rate_limited") state.retryAt = Date.now() + interval;
-          if (code === "cursor_expired") stopTimer();
-          if (code === "consent_required") {
-            stopTimer();
-            state.enabled = false;
+          if (code === "cursor_expired" || code === "consent_required") {
+            return transition(() => disable(code));
           }
         }
       }).finally(() => {
@@ -132,6 +127,8 @@ export function catalogV3Exchange(invoke) {
     },
     async prepareRestore() {
       await change;
+      // A status read from the old collection can still be in flight at startup.
+      ++statusRequest;
       if (state.connected || state.remembered || state.signingIn) await state.logout();
       await pending;
     },
@@ -143,6 +140,13 @@ export function catalogV3Exchange(invoke) {
   function stopTimer() {
     clearTimeout(timer);
     state.automatic = false;
+  }
+  async function disable(reason = null) {
+    stopTimer();
+    state.result = null;
+    await invoke("catalog_v3_disable");
+    state.enabled = false;
+    if (state.connected) state.error = reason;
   }
   function clearSession(reason) {
     stopTimer();
@@ -161,8 +165,8 @@ export function catalogV3Exchange(invoke) {
       else {
         state.error = String(error);
         if (state.error === "rate_limited") state.retryAt = Date.now() + interval;
-        // Never resume the timer after a stop or disable request failed.
-        if (wasAutomatic && state.connected) {
+        // If revoking publication failed (including rollback), drop the session.
+        if (state.enabled && state.connected) {
           clearSession("stop_failed");
           return invoke("catalog_v3_logout").catch(() => {});
         }

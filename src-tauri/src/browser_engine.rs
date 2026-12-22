@@ -425,9 +425,11 @@ pub(crate) async fn install(root: &Path) -> Result<&'static str, String> {
     }
     // Only a sandbox failure can select the system browser. Never disable sandboxing.
     if cfg!(target_os = "linux") && matches!(check, Err(Diagnostic::Sandbox)) {
-        Diagnostic::Sandbox.log(root, "probe", channel, "BrowserType.launch");
         channel = Channel::Chrome;
         check = probe(root, &dir, channel).await;
+        if check.is_err() {
+            Diagnostic::Sandbox.log(root, "probe", Channel::Chromium, "BrowserType.launch");
+        }
     }
     if let Err(error) = check {
         error.log(root, "probe", channel, "BrowserType.launch");
@@ -439,6 +441,9 @@ pub(crate) async fn install(root: &Path) -> Result<&'static str, String> {
         VERSION
     };
     fs::write(ready, marker).map_err(storage_error)?;
+    if channel == Channel::Chrome {
+        Diagnostic::chrome_fallback(root);
+    }
     Ok(channel.name())
 }
 
@@ -751,6 +756,17 @@ mod tests {
         assert_eq!(install(root.path()).await.unwrap(), "chrome");
         assert_eq!(Channel::installed(&dir), Some(Channel::Chrome));
         let log = fs::read_to_string(root.path().join("diagnostics.json")).unwrap();
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&log).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["level"], "warning");
+        assert_eq!(entries[0]["stage"], "probe");
+        assert!(
+            entries[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Google Chrome")
+        );
+        assert!(log.contains("fallback=chrome"));
         assert!(log.contains("Chromium sandboxing failed!"));
         assert!(!log.contains("private"));
         assert_eq!(install(root.path()).await.unwrap(), "chrome_ready");
@@ -779,6 +795,13 @@ mod tests {
                 .contains("Google Chrome")
         );
         assert!(Channel::installed(&dir).is_none());
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(root.path().join("diagnostics.json")).unwrap())
+                .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0]["level"], "error");
+        assert_eq!(entries[1]["level"], "error");
+        assert_eq!(entries[2]["level"], "warning");
     }
 
     #[cfg(unix)]

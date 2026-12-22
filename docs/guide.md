@@ -124,13 +124,13 @@ Open a vacancy to see **Publication history**. A recognized repost adds evidence
 
 ### Application logs
 
-Open **Settings → Logs**. Choose a **Section** or enter part of a message, operation name or error code in **Search logs**. Expand an entry to view and copy its details. Select **Refresh** to see new errors.
+Open **Settings → Logs**. Choose a **Section** or enter part of a message, operation name or error code in **Search logs**. Expand an entry to view and copy its details. Select **Refresh** to see new entries.
 
-CareerAssist keeps the last 100 errors on this device, including failures in background searches, AI, connections and updates. If a message may contain personal data, the log shows a safe description. Once confirmed, **Clear logs** deletes entries from every section, even when a filter is active.
+CareerAssist keeps the last 100 log entries on this device, including errors and warnings. If a message may contain personal data, the log shows a safe description. Once confirmed, **Clear logs** deletes entries from every section, even when a filter is active.
 
-For browser setup failures, go to **Settings → Connections → Job sites** and select **View in logs** next to the setup result.
+To review a browser setup error or warning, go to **Settings → Connections → Job sites** and select **View in logs** next to the setup result.
 
-If Linux blocks the Chromium sandbox, setup also checks for an existing Google Chrome installation. If Chrome starts successfully, CareerAssist uses it with sandboxing enabled and separate profiles for each job site. Your personal Chrome profile stays untouched.
+If Linux blocks the Chromium sandbox, setup also checks for an existing Google Chrome installation. If the switch succeeds, CareerAssist logs a single warning and uses Chrome with sandboxing enabled and separate profiles for each job site. Your personal Chrome profile stays untouched.
 
 ### Sign in to LinkedIn and browse jobs
 

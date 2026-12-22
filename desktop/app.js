@@ -17,6 +17,7 @@ import {renderAutoApply} from "./components/auto-apply.mjs";
 import {renderExperienceGaps} from "./components/experience-gaps.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
 import {appliedBadge, createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
+import {vacancySourceLine, vacancyText} from "./components/vacancy-links.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
 import {createVacancyAnalysis, vacancyAnalysisOptions} from "./components/vacancy-analysis.mjs";
 import {refreshApplicationAgenda, renderWorkspace, stopApplicationAgenda} from "./components/workspace.mjs";
@@ -837,7 +838,8 @@ async function showReport({content, toolbar, back, backLabel, isCurrent, lang}, 
   if (!isCurrent()) return;
   for (const source of sources.filter(s => s.description || s.url)) {
     const original = node("details", null, "card report-source");
-    original.append(node("summary", t("vacancyOriginal")), node("p", source.description), node("small", source.url || source.site));
+    original.append(node("summary", t("vacancyOriginal")), vacancyText("p", source.description, {invoke, lang}),
+      vacancySourceLine(source, {invoke, lang}));
     content.append(original);
   }
   await renderFit({content, invoke, lang, id, isCurrent});

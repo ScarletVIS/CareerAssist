@@ -393,6 +393,10 @@ button.vacancy-skill-chip[data-matched]:hover,
 .vacancy-card-full .vacancy-skills-heading h2, .vacancy-full-description h2 { font-size: 1rem; }
 .vacancy-full-description p { margin-top: .35rem; white-space: pre-wrap; }
 .vacancy-full-description small { display: block; margin-top: .35rem; }
+.vacancy-link { overflow-wrap: anywhere; }
+.vacancy-link:hover { text-decoration-thickness: 2px; }
+.vacancy-link[aria-busy] { cursor: progress; }
+.vacancy-link + [role=alert] { display: block; }
 .vacancy-analysis-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
 .vacancy-analysis [role=status]:empty { display: none; }
 .vacancy-analysis-result { display: grid; gap: .75rem; margin-top: .75rem; }

@@ -8,11 +8,18 @@ class Element extends EventTarget {
   children = [];
   attributes = {};
   classList = {add: value => { this.className += ` ${value}`; }};
+  style = {setProperty() {}};
   constructor(tag) { super(); this.tagName = tag; }
   append(...nodes) {
+    nodes = nodes.map(node => typeof node === "string" ? Object.assign(new Element("#text"), {textContent: node}) : node);
     for (const node of nodes) node.parentElement = this;
     this.children.push(...nodes);
   }
+  after(node) {
+    node.parentElement = this.parentElement;
+    this.parentElement.children.splice(this.parentElement.children.indexOf(this) + 1, 0, node);
+  }
+  remove() { this.parentElement.children.splice(this.parentElement.children.indexOf(this), 1); }
   add(option) { this.append(option); }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   createTHead() { const head = new Element("thead"); this.append(head); return head; }
@@ -23,6 +30,8 @@ class Element extends EventTarget {
   close() { this.open = false; }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
+  hasAttribute(name) { return Object.hasOwn(this.attributes, name); }
+  querySelector(tag) { return this.descendants().find(el => el.tagName === tag); }
   removeAttribute(name) { delete this.attributes[name]; }
   before(node) {
     node.parentElement = this.parentElement;
@@ -563,6 +572,63 @@ test("full cards show every skill, both descriptions and saved analysis", () => 
     assert.ok(!copy.includes("+2"));
   } finally {
     delete globalThis.document;
+  }
+});
+
+test("vacancy links open only on activation, preserve the text and work in the reader", async t => {
+  globalThis.document = {createElement: tag => new Element(tag), body: new Element("body")};
+  t.after(() => { delete globalThis.document; });
+  const calls = [];
+  const url = "https://hh.ru/vacancy/42?from=search&area=1#apply";
+  const inline = "https://example.org/role_(PHP)?a=1&b=2#team";
+  const description = `Вакансия (${inline}).\nКонтакт «t.me/example_jobs/1», www.example.org/jobs!`;
+  const card = vacancyDetail({id: 7, skills: [], customDescription: "Портфолио http://example.org/cv"},
+    [{description, url}], "ru", null, async (...args) => {
+      calls.push(args);
+      if (calls.length === 1) throw new Error("Нет браузера / Browser unavailable");
+    });
+  const links = root => root.descendants().filter(el => el.tagName === "a");
+  const targets = [inline, "https://t.me/example_jobs/1", "https://www.example.org/jobs", url];
+  assert.deepEqual(links(card).map(el => el.href), ["http://example.org/cv", ...targets]);
+  const paragraph = links(card)[1].parentElement;
+  assert.equal(paragraph.children.map(el => el.textContent).join(""), description);
+  card.descendants().find(el => el.attributes["aria-label"] === "Читать · Исходное описание").onclick();
+  assert.deepEqual(links(document.body).map(el => el.href), targets);
+  assert.deepEqual(calls, []);
+  const source = links(card).at(-1);
+  const click = new Event("click", {cancelable: true});
+  await Promise.all([source.onclick(click), source.onclick(click)]);
+  assert.equal(click.defaultPrevented, true);
+  assert.deepEqual(calls, [["open_vacancy_link", {url}]]);
+  const error = () => card.descendants().find(el => el.attributes.role === "alert");
+  assert.equal(error().textContent, "Нет браузера");
+  await source.onclick(click);
+  assert.equal(error(), undefined);
+  await links(document.body)[0].onclick(click);
+  assert.deepEqual(calls.slice(1), [["open_vacancy_link", {url}], ["open_vacancy_link", {url: inline}]]);
+});
+
+test("malformed URLs, credentials, HTML and non-web schemes remain inert in vacancy descriptions", t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { delete globalThis.document; });
+  const description = "Node.js/Express ASP.NET/C# www., <script>alert(1)</script> file:///tmp/test javascript:alert(1) ftp://example.org/jobs " +
+    "https://user:pass@example.org/ https://@example.org/ https:///example.org https://bad\\path https://example.org:bad";
+  const card = vacancyDetail({id: 2, skills: []}, [{description, url: "file:///tmp/test"}, {site: "jobAssist"}],
+    "en", null, () => assert.fail("unexpected command"));
+  assert.ok(card.descendants().some(el => el.textContent === description));
+  assert.ok(card.descendants().some(el => el.textContent === "jobAssist"));
+  assert.ok(!card.descendants().some(el => ["a", "script"].includes(el.tagName)));
+});
+
+test("the reader preserves URL commas in skill lists and separates adjacent web addresses", t => {
+  globalThis.document = {createElement: tag => new Element(tag), body: new Element("body")};
+  t.after(() => { delete globalThis.document; });
+  const description = "Stack: Rust, •https://example.org/jobs?tags=rust,sql,https://example.org/apply.";
+  const card = vacancyDetail({id: 1, skills: [], customDescription: description}, [], "en", null, () => {});
+  card.descendants().find(el => el.textContent === "Read").onclick();
+  for (const root of [card, document.body]) {
+    assert.deepEqual(root.descendants().filter(el => el.tagName === "a").map(el => el.href),
+      ["https://example.org/jobs?tags=rust,sql", "https://example.org/apply"]);
   }
 });
 

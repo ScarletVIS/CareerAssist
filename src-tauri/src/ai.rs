@@ -150,7 +150,47 @@ fn straight_punctuation(character: char) -> char {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProseStyle {
+    Rewrite,
+    Chat,
+}
+
 fn normalize_rewrite_punctuation(text: &str) -> String {
+    normalize_prose(text, ProseStyle::Rewrite)
+}
+
+pub(crate) fn normalize_chat_reply(text: &str) -> String {
+    // The user can ask for structured output without Markdown fences.
+    if text.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+    {
+        return text.to_owned();
+    }
+    normalize_prose(text, ProseStyle::Chat)
+}
+
+fn append_chat_prose(out: &mut String, text: &str, opening_quote: &mut Option<usize>) {
+    for (i, ch) in text.char_indices() {
+        let mut mark = straight_punctuation(ch);
+        if mark == '\'' {
+            // Only convert paired quotes. Keep apostrophes in don't, Alice's and '90s.
+            let before = text[..i].ends_with(char::is_alphanumeric);
+            let rest = &text[i + ch.len_utf8()..];
+            if !rest.starts_with(char::is_alphanumeric)
+                && let Some(start) = opening_quote.take()
+            {
+                out.replace_range(start..start + 1, "\"");
+                mark = '"';
+            } else if !before && !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                *opening_quote = Some(out.len());
+            }
+        }
+        out.push(mark);
+    }
+}
+
+fn normalize_prose(text: &str, style: ProseStyle) -> String {
     let mut normalized = String::with_capacity(text.len());
     let mut fence = None;
     for line in text.split_inclusive('\n') {
@@ -175,10 +215,16 @@ fn normalize_rewrite_punctuation(text: &str) -> String {
             continue;
         }
 
+        let line_start = normalized.len();
+        let mut opening_quote = None;
+        let mut append_prose = |out: &mut String, text: &str| match style {
+            ProseStyle::Rewrite => out.extend(text.chars().map(straight_punctuation)),
+            ProseStyle::Chat => append_chat_prose(out, text, &mut opening_quote),
+        };
         // Inline backtick runs keep exact literals and commands intact.
         let mut prose = line;
         while let Some(start) = prose.find('`') {
-            normalized.extend(prose[..start].chars().map(straight_punctuation));
+            append_prose(&mut normalized, &prose[..start]);
             let span = &prose[start..];
             let width = span.bytes().take_while(|&byte| byte == b'`').count();
             let after_open = &span[width..];
@@ -190,7 +236,14 @@ fn normalize_rewrite_punctuation(text: &str) -> String {
             normalized.push_str(&span[..end]);
             prose = &span[end..];
         }
-        normalized.extend(prose.chars().map(straight_punctuation));
+        append_prose(&mut normalized, prose);
+        if style == ProseStyle::Chat {
+            let body = normalized[line_start..].trim_end().trim_end_matches('"');
+            let content = body.trim_end_matches('.');
+            if content.len() < body.len() && !content.trim().is_empty() {
+                normalized.replace_range(line_start + content.len()..line_start + body.len(), "");
+            }
+        }
     }
     normalized
 }
@@ -516,6 +569,38 @@ mod tests {
         assert!(rewrite_prompt(&"я".repeat(MAX_DRAFT + 1), "ru", false).is_err());
         assert!(rewrite_prompt(&"я".repeat(MAX_DRAFT), "ru", false).is_ok());
         assert!(rewrite_prompt(draft, "de", false).is_err());
+    }
+
+    #[test]
+    fn free_chat_preserves_structured_replies_and_quotes_technical_names() {
+        let json = r#"{"skill":"«PHP» — ORM"}"#;
+        assert_eq!(normalize_chat_reply(json), json);
+        assert_eq!(
+            normalize_chat_reply("Использовал ‘.NET’."),
+            "Использовал \".NET\""
+        );
+    }
+
+    #[test]
+    fn free_chat_formats_prose_without_changing_code_or_sentence_boundaries() {
+        let input = concat!(
+            "С Doctrine не работал. Мой опыт — «Laravel» и PHP 8.3.  \r\n\n",
+            "• ‘ORM’ – `db.query(“—”)`.\n",
+            "“I don't use 'Doctrine'.”\n",
+            "Alice’s project from the '90s.\n",
+            "~~~text\n«Данные» — 1.\n~~~\n",
+            "Продолжить?\nДа!\nГотов.",
+        );
+        let expected = concat!(
+            "С Doctrine не работал. Мой опыт - \"Laravel\" и PHP 8.3  \r\n\n",
+            "• \"ORM\" - `db.query(“—”)`\n",
+            "\"I don't use \"Doctrine\"\"\n",
+            "Alice's project from the '90s\n",
+            "~~~text\n«Данные» — 1.\n~~~\n",
+            "Продолжить?\nДа!\nГотов",
+        );
+        assert_eq!(normalize_chat_reply(input), expected);
+        assert_eq!(normalize_chat_reply(expected), expected);
     }
 
     #[test]

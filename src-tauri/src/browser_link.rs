@@ -1,4 +1,5 @@
 //! Callers construct a canonical URL before opening the system browser.
+use reqwest::Url;
 use std::{
     hash::{BuildHasher, RandomState},
     process::Stdio,
@@ -37,7 +38,7 @@ fn hh_open_delay(sample: u64) -> Duration {
     Duration::from_millis(1_000 + sample % 2_001)
 }
 
-// Tracker and application history both launch hh.ru via the system browser.
+// All hh.ru links share the same delay and lock across views.
 // Reject repeated clicks while opening instead of queueing unwanted windows.
 pub(crate) async fn open_hh(url: &str) -> Result<(), String> {
     static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -48,9 +49,74 @@ pub(crate) async fn open_hh(url: &str) -> Result<(), String> {
     open(url).await
 }
 
+fn vacancy_link(input: &str) -> Option<Url> {
+    if input
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return None;
+    }
+    // URL parsing can repair missing slashes and discard empty credentials.
+    let (scheme, rest) = input.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || authority.contains('@')
+    {
+        return None;
+    }
+    let url = Url::parse(input).ok()?;
+    url.host_str()?;
+    Some(url)
+}
+
+#[tauri::command]
+pub(crate) async fn open_vacancy_link(url: String) -> Result<(), String> {
+    let url = vacancy_link(&url).ok_or("Некорректная ссылка. / Invalid web link.")?;
+    if url
+        .domain()
+        .is_some_and(|host| host == "hh.ru" || host.ends_with(".hh.ru"))
+    {
+        open_hh(url.as_str()).await
+    } else {
+        open(url.as_str()).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vacancy_links_keep_the_full_destination() {
+        for link in [
+            "https://hh.ru/vacancy/42?from=search&area=1#apply",
+            "http://jobs.example.org:8080/@team/jobs?q=rust%20sql",
+        ] {
+            assert_eq!(vacancy_link(link).unwrap().as_str(), link);
+        }
+    }
+
+    #[test]
+    fn vacancy_links_reject_non_web_or_ambiguous_inputs() {
+        for link in [
+            "jobs.example.org",
+            "file:///etc/hosts",
+            "javascript:alert(1)",
+            "ftp://example.org",
+            "https:example.org",
+            "https:///example.org",
+            "https://example.org:abc",
+            "https://user:pass@example.org",
+            "https://@example.org",
+            "https://example.org\\job",
+            "https://example.org/a b",
+            "https://example.org/\njob",
+            "https://example.org/\0",
+        ] {
+            assert!(vacancy_link(link).is_none(), "{link:?}");
+        }
+    }
 
     #[test]
     fn hh_open_delay_includes_both_endpoints() {

@@ -71,11 +71,11 @@ function sizeControls(root, en) {
   return group;
 }
 
-function renderPart(part, first, kind) {
+function renderPart(part, first, {kind, renderText = (tag, text) => element(tag, "", text)}) {
   const block = element("section", "reading-part");
   block.tabIndex = -1;
   if (part.heading) {
-    block.append(element(part.level === 2 ? "h4" : "h3", "", part.title));
+    block.append(renderText(part.level === 2 ? "h4" : "h3", part.title));
   }
   if (first && kind === "resume" && !part.heading) {
     const [name, ...rest] = part.body.split("\n");
@@ -86,19 +86,20 @@ function renderPart(part, first, kind) {
       return block;
     }
   }
-  if (part.heading && /^(навыки|skills|стек|stack):?$/iu.test(part.title) && part.body) {
+  if (!part.body) return block;
+  const paragraph = renderText("p", part.body);
+  // A comma can be part of a vacancy URL. Keep such paragraphs intact.
+  if (part.heading && /^(навыки|skills|стек|stack):?$/iu.test(part.title) && !paragraph.querySelector("a")) {
     const skills = element("div", "reading-skills");
     for (const skill of part.body.split(/,\s*/u)) skills.append(element("span", "", skill));
     block.append(skills);
-  } else if (part.body) {
-    block.append(element("p", "", part.body));
-  }
+  } else block.append(paragraph);
   return block;
 }
 
 // The reader owns only its DOM. The editor and the stored document keep the original string.
 export function readingView(text, options, actions = []) {
-  const {lang, title, kind} = options;
+  const {lang, title} = options;
   const en = lang === "en";
   const parts = readingSections(text, options);
   const root = element("div", "reading-view");
@@ -110,8 +111,9 @@ export function readingView(text, options, actions = []) {
   page.setAttribute("aria-label", title);
   page.tabIndex = 0;
   const prose = element("div", "reading-prose");
-  const blocks = parts.map((part, i) => renderPart(part, i === 0, kind));
+  const blocks = parts.map((part, i) => renderPart(part, i === 0, options));
   prose.append(...blocks);
+  if (options.footer) prose.append(options.footer());
   if (!parts.length) prose.append(element("p", "", en ? "No text yet." : "Текста пока нет."));
   page.append(prose);
   stage.append(page);

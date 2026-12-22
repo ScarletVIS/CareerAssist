@@ -1,4 +1,5 @@
 import {text} from "../i18n.mjs";
+import {vacancyText} from "./vacancy-links.mjs";
 
 const words = {
   ru: {
@@ -438,7 +439,7 @@ export async function renderFit({content, invoke, lang, isCurrent, id}) {
   if (data.description) {
     const description = el("section");
     description.className = "card vacancy-report-description";
-    description.append(el("h2", t.description), el("p", data.description));
+    description.append(el("h2", t.description), vacancyText("p", data.description, {invoke, lang}));
     const reportSummary = content.querySelector(".summary") ?? content.querySelector("h1");
     if (reportSummary) reportSummary.after(description);
     else content.prepend(description);

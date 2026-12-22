@@ -13,9 +13,20 @@ const FILE: &str = "diagnostics.json";
 const LIMIT: usize = 100;
 const STORAGE: &str = "Не удалось открыть журнал приложения. / Could not open the application log.";
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Level {
+    #[default]
+    Error,
+    Warning,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Entry {
     timestamp: u64,
+    // Earlier versions only recorded errors.
+    #[serde(default)]
+    level: Level,
     stage: String,
     message: String,
     details: String,
@@ -69,7 +80,16 @@ fn update(dir: &Path, entry: Option<Entry>) -> io::Result<()> {
 }
 
 pub(crate) fn record(dir: &Path, stage: &'static str, message: &str, details: String) {
+    append(dir, Level::Error, stage, message, details);
+}
+
+pub(crate) fn warning(dir: &Path, stage: &'static str, message: &str, details: String) {
+    append(dir, Level::Warning, stage, message, details);
+}
+
+fn append(dir: &Path, level: Level, stage: &'static str, message: &str, details: String) {
     let entry = Entry {
+        level,
         timestamp: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -113,6 +133,22 @@ pub(crate) async fn clear_diagnostic_logs(app: AppHandle) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warnings_preserve_legacy_errors_when_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(FILE),
+            r#"[{"timestamp":1,"stage":"probe","message":"Old error","details":"sandbox"}]"#,
+        )
+        .unwrap();
+        warning(dir.path(), "probe", "Switched", String::new());
+        let logs = read(dir.path()).unwrap();
+        assert_eq!(logs.len(), 2);
+        assert!(matches!(logs[0].level, Level::Warning));
+        assert!(matches!(logs[1].level, Level::Error));
+        assert_eq!(logs[1].message, "Old error");
+    }
 
     #[test]
     fn a_busy_log_never_overwrites_existing_entries() {

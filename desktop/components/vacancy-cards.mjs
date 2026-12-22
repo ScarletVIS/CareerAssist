@@ -3,6 +3,7 @@ import {appendHimalayasLink} from "./himalayas-view.mjs";
 import {directoryIcon} from "./directory-icon.mjs";
 import {publicationHistory} from "./publication-history.mjs";
 import {readingButton} from "./document-reading.mjs";
+import {vacancySourceLine, vacancyText} from "./vacancy-links.mjs";
 import {text} from "../i18n.mjs";
 import {formatEmploymentType, formatPayBasis, formatRemoteScope, formatVacancyPay, formatWorkArrangement,
   formatWorkLocation, vacancyRequirementFacts} from "./fit.mjs";
@@ -366,15 +367,19 @@ export function vacancyList(items, options) {
 
 export function vacancyDetail(item, sources, lang, analysisPanel, invoke) {
   const t = key => text(lang, key);
-  function descriptionBlock(label, body, kind = "vacancy") {
+  function descriptionBlock(label, body, kind = "vacancy", source) {
     const section = node("section", null, "vacancy-full-description");
+    const renderText = kind === "vacancy" ? (tag, text) => vacancyText(tag, text, {invoke, lang}) : node;
     const heading = node("div", null, "vacancy-card-top");
     heading.append(node("h2", label));
     if (body?.trim()) {
-      heading.append(readingButton(() => body, {kind, lang, title: [label, item.title].filter(Boolean).join(" · ")}));
+      heading.append(readingButton(() => body, {kind, lang, renderText,
+        footer: source?.url ? () => vacancySourceLine(source, {invoke, lang}) : null,
+        title: [label, item.title].filter(Boolean).join(" · ")}));
     }
     section.append(heading);
-    if (body) section.append(node("p", body));
+    if (body) section.append(renderText("p", body));
+    if (source?.url || source?.site) section.append(vacancySourceLine(source, {invoke, lang}));
     return section;
   }
   const card = node("article", null, "vacancy-card vacancy-card-full");
@@ -402,8 +407,7 @@ export function vacancyDetail(item, sources, lang, analysisPanel, invoke) {
       narrative.append(descriptionBlock(t("vacancyAnalysis"), source.analysis, "text"));
     }
     if (source.description || source.url || source.site) {
-      const original = descriptionBlock(t("vacancyOriginal"), source.description);
-      if (source.url || source.site) original.append(node("small", source.url || source.site));
+      const original = descriptionBlock(t("vacancyOriginal"), source.description, "vacancy", source);
       const posting = linkedInPostingUrl(source.url);
       if (posting && invoke) original.append(linkedInViewer({invoke, lang, input: posting}));
       appendHimalayasLink(original, {url: source.url, lang, invoke});

@@ -94,6 +94,7 @@ fn section(operation: &str) -> Option<&'static str> {
         | "vacancy_analysis"
         | "save_vacancy_analysis"
         | "vacancy_sources"
+        | "open_vacancy_link"
         | "vacancy_cards"
         | "vacancy_choices"
         | "vacancy_job"

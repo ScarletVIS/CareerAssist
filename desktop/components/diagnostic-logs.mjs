@@ -45,7 +45,7 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
   });
   const clear = button(tr("Очистить логи", "Clear logs"), confirm.ask);
   clear.disabled = true;
-  heading.append(element("h2", tr("Ошибки приложения", "Application errors")), reload, clear);
+  heading.append(element("h2", tr("Логи приложения", "Application logs")), reload, clear);
   const filters = element("div", null, "workspace-form diagnostic-filters");
   filters.hidden = true;
   const section = field(filters, tr("Раздел", "Section"), "select", {});
@@ -56,8 +56,8 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
   const status = element("p");
   status.setAttribute("role", "status");
   const entries = element("div");
-  card.append(heading, element("p", tr("На этом устройстве хранятся последние 100 ошибок CareerAssist.",
-    "This device stores the last 100 CareerAssist errors.")), filters, status, entries, confirm.dialog);
+  card.append(heading, element("p", tr("CareerAssist хранит на этом устройстве последние 100 записей журнала.",
+    "CareerAssist stores the last 100 log entries on this device.")), filters, status, entries, confirm.dialog);
 
   let rows = [];
   function filter() {
@@ -73,7 +73,7 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
       ? tr(`Показано ${visible.length} из ${rows.length}`, `Showing ${visible.length} of ${rows.length}`) : "";
   }
 
-  function entry({timestamp, stage, message, details}) {
+  function entry({timestamp, stage, level, message, details}) {
     const row = element("details");
     const summary = element("summary");
     const heading = element("span");
@@ -83,14 +83,17 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
     const group = browser ? "browser" : Object.hasOwn(sections, stage) ? stage : "app";
     const title = browser ? browserStages[stage] : sections[group];
     const description = providerError(localizeError(lang, message), lang);
-    heading.append(time, element("strong", title), element("span", description));
+    const warning = level === "warning";
+    const label = warning ? tr("Предупреждение", "Warning") : tr("Ошибка", "Error");
+    heading.append(time, element("b", label, warning ? "warning" : "error"),
+      element("strong", title), element("span", description));
     summary.append(heading);
     const actions = element("div", null, "actions");
     const copied = element("span");
     copied.setAttribute("role", "status");
     const copy = button(tr("Скопировать подробности", "Copy details"), async () => {
       try {
-        await navigator.clipboard.writeText([time.dateTime, title, description, details].join("\n"));
+        await navigator.clipboard.writeText([time.dateTime, label, title, description, details].join("\n"));
         copied.textContent = tr("Скопировано", "Copied");
       } catch {
         copied.textContent = tr("Не удалось скопировать. Выделите текст и скопируйте вручную.",
@@ -99,8 +102,8 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
     });
     actions.append(copy, copied);
     row.append(summary, element("pre", details), actions);
-    const keywords = [sections[group], title, description, details, time.textContent].join("\n").toLowerCase();
-    return {row, group, keywords, description, stage};
+    const keywords = [sections[group], label, title, description, details, time.textContent].join("\n").toLowerCase();
+    return {row, group, keywords, description, stage, warning};
   }
 
   let request = 0;
@@ -126,7 +129,7 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
       if (errorMessage != null) {
         // Successful Chrome fallback supplies an empty message. Never expand an unrelated error.
         const index = rows.findIndex(item => item.group === "browser" && (errorMessage
-          ? item.description === errorMessage : item.stage === "probe"));
+          ? !item.warning && item.description === errorMessage : item.warning && item.stage === "probe"));
         if (index >= 0) {
           rows[index].row.open = true;
           if (index > 0 && !card.parentElement?.hidden) rows[index].row.scrollIntoView({block: "nearest"});

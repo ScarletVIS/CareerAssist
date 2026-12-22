@@ -119,22 +119,23 @@ fn empty_skills_backup_id_collisions_and_restore_guards() {
 }
 
 #[test]
-fn production_is_opt_in_and_cannot_be_used_by_the_live_test() {
+fn production_is_the_default_unless_overridden_at_runtime() {
     let dev = "http://127.0.0.1:18000/api/v3";
-    let packaged = Some(PRODUCTION_API);
-    assert_eq!(configured_base(None, None), None);
-    assert_eq!(configured_base(None, Some(dev)), None);
-    assert_eq!(configured_base(None, packaged).as_deref(), packaged);
     assert_eq!(
-        configured_base(Some(PRODUCTION_API.as_ref()), None).as_deref(),
-        packaged
+        configured_base(None).as_deref(),
+        Some("https://homeassistjob.com/api/v3")
     );
     assert_eq!(
-        configured_base(Some(dev.as_ref()), packaged).as_deref(),
-        Some(dev)
+        configured_base(Some(PRODUCTION_API.as_ref())).as_deref(),
+        Some(PRODUCTION_API)
     );
-    assert!(configured_base(Some("".as_ref()), packaged).is_none());
-    assert!(configured_base(Some("invalid".as_ref()), packaged).is_none());
+    assert_eq!(configured_base(Some(dev.as_ref())).as_deref(), Some(dev));
+    assert!(configured_base(Some("".as_ref())).is_none());
+    assert!(configured_base(Some("invalid".as_ref())).is_none());
+}
+
+#[test]
+fn live_test_rejects_production() {
     assert!(local_base(PRODUCTION_API).is_none());
     assert!(local_base("https://homeassistjob.com/api/v3/").is_none());
 }

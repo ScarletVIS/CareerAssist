@@ -452,12 +452,19 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV
   const catalog = button(tr("Открыть каталог", "Open catalog"), openJobAssist);
   const disconnect = button(tr("Отключить jobAssist", "Disconnect jobAssist"), exchange.signOut);
   const retry = button(tr("Проверить подключение", "Retry loading connection"), () => exchange.restore());
+  const v3 = button(text(lang, "catalogV3"), openCatalogV3);
+  v3.className = "primary";
+  v3.hidden = true;
+  let checkingV3 = Boolean(openCatalogV3);
+  if (openCatalogV3) actions.append(v3);
   actions.append(connect, cancel, retry, toggle, sync, catalog, disconnect);
   if (openCatalogV3) {
     void invoke("catalog_v3_status").then(state => {
-      if (!state?.available || !isCurrent()) return;
-      actions.append(button(text(lang, "catalogV3"), openCatalogV3));
-    }).catch(() => { /* The optional pilot is independent of the website account. */ });
+      v3.hidden = !state?.available;
+    }).catch(() => { /* Keep access to existing connections. */ }).finally(() => {
+      checkingV3 = false;
+      refresh();
+    });
   }
   const card = section("jobAssist", account, help, actions, status, error);
   card.className += " settings-jobassist";
@@ -475,7 +482,12 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, openCatalogV
       "При включённом обмене каждые 5 минут CareerAssist загружает вакансии из каталога и публикует на сайте новые вакансии из вашей коллекции. Название, компанию, описание и ссылку увидят все пользователи сайта.",
       "With exchange enabled, CareerAssist imports jobs every 5 minutes and shares new jobs from your collection. All site users can see the title, company, description and link.")
       : text(lang, "jobAssistHelp");
-    connect.hidden = connected || waiting || Boolean(exchange.restoreError);
+    connect.hidden = checkingV3 || !v3.hidden || connected || waiting || Boolean(exchange.restoreError);
+    if (!v3.hidden && !connected && !waiting && !exchange.restoreError && !exchange.signingOut) {
+      account.textContent = "";
+      help.textContent = tr("Откройте каталог для входа через сайт, импорта вакансий и настройки обмена.",
+        "Open the catalog to sign in via the website, import jobs and manage sharing.");
+    }
     retry.hidden = !exchange.restoreError;
     connect.disabled = exchange.signingOut || exchange.restoring;
     catalog.disabled = disconnect.disabled = exchange.signingOut;

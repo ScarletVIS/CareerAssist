@@ -450,6 +450,7 @@ fn main() {
             intake::vacancy_analysis,
             intake::save_vacancy_analysis,
             intake::vacancy_sources,
+            browser_link::open_vacancy_link,
             telegram_apply::telegram_apply_account,
             telegram_apply::telegram_apply_state,
             telegram_apply::telegram_apply_save,

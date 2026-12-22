@@ -1,6 +1,6 @@
 //! Only fixed launch errors and a validated library name may leave the worker.
 use super::{Channel, VERSION};
-use crate::diagnostics::record;
+use crate::diagnostics;
 use serde::Deserialize;
 use std::{
     env::consts::{ARCH, OS},
@@ -60,7 +60,7 @@ impl Diagnostic {
         }
     }
 
-    pub(super) fn log(&self, root: &Path, stage: &'static str, channel: Channel, context: &str) {
+    fn technical_details(&self, channel: Channel, context: &str) -> String {
         let reason = match self {
             Self::Sandbox => "Chromium sandboxing failed!",
             Self::MissingLibrary { library } => {
@@ -80,10 +80,28 @@ impl Diagnostic {
             Self::Dependency => "dependency",
             Self::Unknown => "unknown",
         };
-        let info = details(&format!(
+        details(&format!(
             "{context}\nchannel={}\nsandbox=true\n{reason}",
             channel.name()
-        ));
-        record(root, stage, self.message(channel), info);
+        ))
+    }
+
+    pub(super) fn log(&self, root: &Path, stage: &'static str, channel: Channel, context: &str) {
+        diagnostics::record(
+            root,
+            stage,
+            self.message(channel),
+            self.technical_details(channel, context),
+        );
+    }
+
+    pub(super) fn chrome_fallback(root: &Path) {
+        let info = Self::Sandbox.technical_details(Channel::Chromium, "BrowserType.launch");
+        diagnostics::warning(
+            root,
+            "probe",
+            "Система заблокировала песочницу Chromium. CareerAssist успешно переключился на Google Chrome с отдельным профилем. / The system blocked the Chromium sandbox. CareerAssist successfully switched to Google Chrome with a separate profile.",
+            format!("{info}\nfallback=chrome"),
+        );
     }
 }

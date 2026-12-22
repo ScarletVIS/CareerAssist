@@ -33,7 +33,7 @@ function settingsScreen(t) {
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
   return (invoke, settings, {lang = "en", transcription = false, focusTranscription = false, onWhisperInstallComplete,
-    focusJobAssist = false, openJobAssist, focusAi = false, onBackup, onCheckUpdates,
+    focusJobAssist = false, openJobAssist, openCatalogV3, focusAi = false, onBackup, onCheckUpdates,
     focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
@@ -44,7 +44,7 @@ function settingsScreen(t) {
       return invoke(command, args);
     };
     const ready = renderSettings({toolbar: new Element("header"), content, lang, invoke: settingsInvoke,
-      focusJobAssist, openJobAssist, focusAi, onBackup, onCheckUpdates,
+      focusJobAssist, openJobAssist, openCatalogV3, focusAi, onBackup, onCheckUpdates,
       isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
       focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
     const label = [...content.walk()].find(node => node.textContent === (lang === "en" ? "Codex model" : "Модель Codex"));
@@ -287,6 +287,21 @@ test("Performance allows retry after a failed read without overwriting stored li
   assert.equal(find("Ошибка чтения"), undefined);
   assert.equal(attempts, 2);
   assert.equal([...content.walk()].find(node => node.id === "settings-limit-fetch").value, "1");
+});
+
+test("the v3 catalog replaces the old sign-in button on the jobAssist card", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async command => command === "catalog_v3_status" ? {available: true} : null;
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  let opened = false;
+  const view = screen(invoke, settings, {openCatalogV3: () => { opened = true; }});
+  await view.ready;
+  const card = [...view.content.walk()].find(el => el.className?.includes("settings-jobassist"));
+  const visible = [...card.walk()].filter(node => node.tagName === "button" && !node.hidden);
+  assert.deepEqual(visible.map(node => node.textContent), ["Vacancy catalog v3"]);
+  visible[0].onclick();
+  assert.ok(opened);
+  assert.ok(![...card.walk()].some(node => node.textContent === "Signed out"));
 });
 
 test("only Connect jobAssist is available before sign-in and returning to Settings focuses its card", async t => {
@@ -923,8 +938,10 @@ test("browser installation links to the matching local log, including when Chrom
   const screen = settingsScreen(t);
   const calls = [];
   let browser;
-  const probe = {timestamp: 1736400000000, stage: "probe", message: "Ошибка проверки. / Launch check failed.",
+  const probe = {timestamp: 1736400000000, stage: "probe", level: "error", message: "Ошибка проверки. / Launch check failed.",
     details: "sandbox: Operation not permitted\n<chrome>"};
+  const fallback = {...probe, timestamp: probe.timestamp - 500, level: "warning",
+    message: "CareerAssist перешёл на Google Chrome. / CareerAssist switched to Google Chrome."};
   const worker = {...probe, timestamp: probe.timestamp + 500, stage: "worker",
     message: "Браузер завершил работу. / Browser exited.", details: "SIGTERM"};
   const invoke = async command => {
@@ -936,7 +953,7 @@ test("browser installation links to the matching local log, including when Chrom
       return browser;
     }
     assert.equal(command, "diagnostic_logs");
-    return [{...probe, stage: "ai", details: "ai_test_connection"}, worker, probe];
+    return [{...probe, stage: "ai", details: "ai_test_connection"}, worker, probe, fallback];
   };
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
   const {content, ready} = screen(invoke, settings, {lang: "ru"});
@@ -962,7 +979,9 @@ test("browser installation links to the matching local log, including when Chrom
   assert.equal(logs.hidden, false);
   assert.ok(id("settings-tab-logs").focused);
   const rows = () => [...logs.walk()].filter(node => node.tagName === "details");
-  assert.deepEqual(rows().map(row => !!row.open), [false, false, true]);
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, true, false]);
+  assert.ok(find(logs, "Логи приложения"));
+  assert.ok(find(rows()[2], "Ошибка"));
   assert.ok(find(rows()[2], "Проверка запуска браузера"));
   assert.equal(rows()[2].querySelector("pre").textContent, probe.details);
   assert.equal(rows()[2].querySelector("time").dateTime, new Date(probe.timestamp).toISOString());
@@ -973,7 +992,7 @@ test("browser installation links to the matching local log, including when Chrom
     value: {clipboard: {writeText: async value => { clipboard = value; }}}});
   t.after(() => previous ? Object.defineProperty(globalThis, "navigator", previous) : delete globalThis.navigator);
   await find(rows()[2], "Скопировать подробности").onclick();
-  assert.equal(clipboard, [new Date(probe.timestamp).toISOString(), "Проверка запуска браузера",
+  assert.equal(clipboard, [new Date(probe.timestamp).toISOString(), "Ошибка", "Проверка запуска браузера",
     "Ошибка проверки.", probe.details].join("\n"));
   assert.ok(find(rows()[2], "Скопировано"));
 
@@ -981,14 +1000,14 @@ test("browser installation links to the matching local log, including when Chrom
   await install();
   link.onclick();
   await Promise.resolve();
-  assert.deepEqual(rows().map(row => !!row.open), [false, false, false]);
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, false, false]);
   const section = logs.querySelector("select");
   const search = logs.querySelector("input");
   section.value = "ai";
   section.onchange();
   search.value = "AI_test";
   search.oninput();
-  assert.ok(find(logs, "Показано 1 из 3"));
+  assert.ok(find(logs, "Показано 1 из 4"));
   assert.ok(find(rows()[0], "ИИ"));
   browser = "chrome";
   await install();
@@ -998,7 +1017,15 @@ test("browser installation links to the matching local log, including when Chrom
   await Promise.resolve();
   assert.equal(section.value, "");
   assert.equal(search.value, "");
-  assert.deepEqual(rows().map(row => !!row.open), [false, false, true]);
+  assert.deepEqual(rows().map(row => !!row.open), [false, false, false, true]);
+  search.value = "предупреждение";
+  search.oninput();
+  assert.equal(rows().length, 1);
+  assert.ok(find(rows()[0], "Предупреждение"));
+  assert.ok(find(rows()[0], "CareerAssist перешёл на Google Chrome."));
+  await find(rows()[0], "Скопировать подробности").onclick();
+  assert.equal(clipboard, [new Date(fallback.timestamp).toISOString(), "Предупреждение", "Проверка запуска браузера",
+    "CareerAssist перешёл на Google Chrome.", fallback.details].join("\n"));
   browser = "chrome_ready";
   await install();
   assert.ok(link.hidden);
@@ -1038,6 +1065,7 @@ test("logs refresh on entry, ignore stale reads and keep entries on cancelled or
   finish([]);
   await new Promise(setImmediate);
   assert.ok(find("Install failed."));
+  assert.ok(find("Error"));
   assert.ok(find("Chromium installation"));
   await find("Refresh").onclick();
   assert.ok(find("Read failed."));
@@ -1092,7 +1120,9 @@ test("application logs filter by section and search localized messages and techn
     assert.equal(command, "diagnostic_logs");
     reads++;
     return stages.map((stage, i) => ({stage, timestamp: 1736400000000 - i,
-      message: stage === "vacancies" ? "Введите название вакансии." : "Ошибка подключения. / Connection failed.",
+      level: stage === "probe" ? "warning" : "error",
+      message: stage === "vacancies" ? "Введите название вакансии." : stage === "probe"
+        ? "Выбран Google Chrome. / Google Chrome selected." : "Ошибка подключения. / Connection failed.",
       details: "command=" + stage}));
   };
   const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
@@ -1104,7 +1134,7 @@ test("application logs filter by section and search localized messages and techn
   const rows = () => [...panel.walk()].filter(node => node.tagName === "details");
   id("settings-tab-logs").onclick();
   await Promise.resolve();
-  assert.ok(find("Application errors"));
+  assert.ok(find("Application logs"));
   assert.ok(find("Enter a vacancy title."));
   assert.equal(find("Введите название вакансии."), undefined);
   assert.equal(rows().length, stages.length);
@@ -1120,6 +1150,8 @@ test("application logs filter by section and search localized messages and techn
   search.oninput();
   assert.equal(rows().length, 1);
   assert.ok(find("Browser launch check"));
+  assert.ok(find("Warning"));
+  assert.ok(find("Google Chrome selected."));
   section.value = "backup";
   section.onchange();
   assert.equal(rows().length, 0);

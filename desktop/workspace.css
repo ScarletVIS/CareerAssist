@@ -108,6 +108,8 @@
 .diagnostic-logs details { border-top: 1px solid var(--line); margin-top: .85rem; padding-top: .85rem; }
 .diagnostic-logs summary > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .8rem; }
 .diagnostic-logs time { font-size: .85rem; font-variant-numeric: tabular-nums; }
+.diagnostic-logs .warning { color: var(--warning); }
+.diagnostic-logs .error { color: var(--error); }
 .diagnostic-logs strong { color: var(--ink); }
 .diagnostic-logs summary span span { flex-basis: 100%; font-weight: 400; }
 .diagnostic-logs pre {

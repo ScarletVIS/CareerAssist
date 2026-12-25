@@ -26,8 +26,6 @@
   text-wrap: balance;
 }
 
-.onboarding-hero h1:focus-visible { outline: 2px solid #aee6cc; outline-offset: 4px; }
-
 .onboarding-intro {
   margin-block: .9rem 1.15rem;
   max-inline-size: 43ch;
@@ -50,7 +48,6 @@
 }
 
 .onboarding-hero .onboarding-demo-button:hover { background: #d4f2e2; border-color: #d4f2e2; }
-.onboarding-hero button:focus-visible { outline-color: #aee6cc; }
 .onboarding-demo-button span { font-size: 1rem; line-height: 1; }
 .onboarding-hero .onboarding-dismiss {
   min-block-size: 2.6rem;
@@ -62,6 +59,7 @@
   text-underline-offset: .22rem;
 }
 .onboarding-hero .onboarding-dismiss:hover { color: #fff; }
+.onboarding-hero .onboarding-dismiss:focus-visible { text-decoration-thickness: 2px; }
 .onboarding-demo-note { margin-block-start: .45rem; color: #d2e6dd; font-size: .8rem; }
 
 .onboarding-preview {
@@ -217,7 +215,6 @@
   border-radius: var(--radius-inset);
   background: var(--inset);
 }
-.onboarding-sample-evidence article:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 @container (max-width: 34rem) {
   .onboarding-hero { grid-template-columns: minmax(0, 1fr); }

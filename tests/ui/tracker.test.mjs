@@ -196,9 +196,9 @@ test("agenda keeps its selected inspector, open history and keyboard focus after
       return [{id: 31, vacancyId: 2, sentAt: 100, kind: "resume"}];
     }});
   const inspector = ui.find(node => node.id === "application-inspector");
-  assert.equal(ui.find(node => node.tagName === "h2", inspector).textContent, "Support engineer");
+  assert.equal(ui.button("Support engineer", inspector).parentElement.tagName, "h2");
   ui.button("Résumé · #31", inspector).onclick();
-  ui.button("Open vacancy", inspector).onclick();
+  ui.button("Support engineer", inspector).onclick();
   assert.deepEqual(opened, [[2, 31], 2]);
 
   const history = ui.find(node => node.tagName === "details", inspector);
@@ -245,6 +245,51 @@ function setupTracker(t, items, options = {}) {
     contentWith: text => ui.find(node => node.textContent === text)};
 }
 
+test("local rows open interviews, with independent job, company and detail controls", async t => {
+  const opened = [];
+  const ui = setupTracker(t, [observation(8)], {
+    library: {vacancies: [{id: 1, title: "Engineer"}, {id: 2, title: "Designer", company: "Example"}]},
+    openVacancy: id => opened.push(["job", id]),
+    openCompany: name => opened.push(["company", name]),
+    openInterview: id => opened.push(["interview", id]),
+    openDocuments: id => opened.push(["documents", id]),
+    setReply() {},
+  });
+  ui.tasks.push({vacancyId: 1, status: "applied"}, {vacancyId: 2, status: "applied", nextAction: "Confirm time"});
+  await ui.show();
+  const second = ui.choices()[1];
+  assert.equal(second.tagName, "button");
+  assert.match(second.attributes["aria-label"], /Interview.*Designer.*Confirm time/);
+  second.onclick();
+  assert.deepEqual(opened, [["interview", 2]]);
+  await ui.show();
+  const inspector = ui.find(node => node.id === "application-inspector");
+  assert.equal(ui.view.id, 2);
+  const row = ui.choices()[1].parentElement.parentElement;
+  const details = entry => ui.find(node => node.className === "application-details", entry);
+  assert.equal(details(row).attributes["aria-pressed"], "true");
+  for (const area of [row, inspector]) {
+    ui.button("Designer", area).onclick();
+    ui.button("Example", area).onclick();
+    assert.deepEqual(opened.splice(1), [["job", 2], ["company", "Example"]]);
+  }
+  for (const button of ui.tree(ui.content).filter(node => node.tagName === "button")) {
+    assert.ok(!ui.tree(button).slice(1).some(node => node.tagName === "button"));
+  }
+  assert.ok(!ui.button("Interview", inspector));
+  assert.ok(ui.button("Edit", inspector));
+  assert.ok(ui.button("Record employer reply", inspector));
+  ui.button("Documents", ui.find(node => node.tagName === "details", inspector)).onclick();
+  details(ui.content).onclick();
+  assert.equal(ui.view.id, 1);
+  assert.equal(details(row).attributes["aria-pressed"], "false");
+  assert.ok(ui.button("Engineer", inspector));
+  ui.choices()[2].onclick();
+  assert.equal(ui.view.id, "topic:8");
+  assert.ok(ui.contentWith("Hi 8"));
+  assert.deepEqual(opened, [["interview", 2], ["documents", 2]]);
+});
+
 test("tracker attaches each matching conversation to one local task and preserves its manual status", async t => {
   const ui = setupTracker(t, [observation(4, 1), observation(5, 1), observation(6)]);
   ui.tasks.push({vacancyId: 1, status: "offer", nextAction: "Read contract"});
@@ -273,12 +318,12 @@ test("tracker shows site-only entries without a local vacancy and returns to the
   assert.equal(ui.view.id, "topic:22");
   assert.equal(ui.choices().length, 4);
   assert.ok(ui.contentWith("Hi 22"));
-  ui.button("Open vacancy").onclick();
+  ui.button("Remote 22").onclick();
   assert.deepEqual(ui.calls.at(-1), [1, "topic:22"]);
   ui.button("Previous").onclick();
   assert.equal(ui.view.id, "topic:0");
   assert.ok(ui.contentWith("Hi 0"));
-  assert.ok(!ui.button("Open vacancy"));
+  assert.ok(!ui.button("Remote 0"));
   assert.equal(ui.choices().length, 20);
   ui.button("Next").onclick();
   assert.equal(ui.view.id, "topic:20");

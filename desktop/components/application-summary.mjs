@@ -1,3 +1,4 @@
+import {vacancyContext} from "./vacancy-navigation.mjs";
 import {vacancySource} from "./vacancy-cards.mjs";
 import {deadlineStatus} from "./workspace.mjs";
 
@@ -199,7 +200,7 @@ function renderOverview(context, {applications, schedules}, tr) {
 }
 
 export async function renderApplicationSummary(context) {
-  const {content, toolbar, lang, invoke, isCurrent, openApplication} = context;
+  const {content, toolbar, lang, invoke, isCurrent, openInterview} = context;
   const tr = (ru, en) => lang === "en" ? en : ru;
   const title = element("h1", tr("Главная", "Home"));
   toolbar.replaceChildren(title);
@@ -275,9 +276,9 @@ export async function renderApplicationSummary(context) {
     const list = element("ul", null, "application-summary-list");
     for (const row of rows) {
       const item = element("li");
-      const label = [row.job.title, row.job.company].filter(Boolean).join(" · ");
-      const open = button(label, () => openApplication(row.vacancyId), "application-summary-link");
-      item.append(open, element("small", meta(row)));
+      const open = button(meta(row), () => openInterview(row.vacancyId), "application-summary-interview");
+      open.setAttribute("aria-label", [tr("Собеседование", "Interview"), row.job.title, open.textContent].join(" · "));
+      item.append(vacancyContext({...row.job, id: row.vacancyId}, context), open);
       list.append(item);
     }
     card.append(list);

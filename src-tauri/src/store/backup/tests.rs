@@ -73,20 +73,35 @@ fn interview_backup_preserves_answers_and_invalidates_old_revisions() {
     restore(&mut db, &example().to_string()).unwrap();
     let mut old: Value = serde_json::from_str(&export(&mut db).unwrap()).unwrap();
     old["version"] = json!(10);
-    let questions = vec![interview::Question {
-        question: "What did you measure?".into(),
-        case_ids: vec![8, 999],
-        answer: "I compared time before and after the migration.".into(),
-        follow_up: None,
-        clarifications: vec![interview::Clarification {
-            question: "What did you compare?".into(),
-            answer: "Time per operation.".into(),
-        }],
-    }];
+    let questions = vec![
+        interview::Question {
+            question: "What did you measure?".into(),
+            case_ids: vec![8, 999],
+            answer: "I compared time before and after the migration.".into(),
+            follow_up: None,
+            clarifications: vec![interview::Clarification {
+                question: "What did you compare?".into(),
+                answer: "Time per operation.".into(),
+            }],
+            ..Default::default()
+        },
+        interview::Question {
+            kind: interview::QuestionKind::Technical,
+            topic: "Transactions".into(),
+            question: "What is a dirty read?".into(),
+            answer: "Reading uncommitted changes.".into(),
+            reference_answer: "The other transaction could still roll back.".into(),
+            ..Default::default()
+        },
+    ];
     let original = interview::save(&mut db, 7, None, questions.clone()).unwrap();
     let snapshot = export(&mut db).unwrap();
     let json: Value = serde_json::from_str(&snapshot).unwrap();
     assert_eq!(json["interviewPreparations"][0]["vacancyId"], 7);
+    let stored = &json["interviewPreparations"][0]["questions"];
+    assert!(stored[0].get("kind").is_none());
+    assert_eq!(stored[1]["kind"], "technical");
+    assert_eq!(stored[1]["referenceAnswer"], questions[1].reference_answer);
     assert!(json["interviewPreparations"][0].get("revision").is_none());
 
     restore(&mut db, &snapshot).unwrap();

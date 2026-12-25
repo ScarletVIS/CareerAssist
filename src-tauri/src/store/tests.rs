@@ -480,8 +480,7 @@ fn v19_preserves_existing_preparation_and_reopens_saved_screening() {
             question: "How did you migrate the queue?".into(),
             case_ids: Vec::new(),
             answer: "I moved the events.".into(),
-            follow_up: None,
-            clarifications: Vec::new(),
+            ..Default::default()
         }],
     )
     .unwrap();
@@ -1296,4 +1295,159 @@ fn v43_does_not_reactivate_rules_orphaned_before_upgrade() {
     let tg = telegram_apply::load(&db).unwrap();
     assert!(!hh.enabled && hh.search_ids.is_empty());
     assert!(!tg.enabled && tg.channel_ids.is_empty());
+}
+
+#[test]
+fn v44_preserves_v43_report_and_rolls_back_a_partial_rehearsal_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v43.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../schema-v41.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v42.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v43.sql")).unwrap();
+    tx.commit().unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    db.execute_batch("CREATE TABLE rehearsal_audio(conflict)")
+        .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        43
+    );
+    assert!(db.prepare("SELECT id FROM rehearsal_session").is_err());
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    db.execute_batch("DROP TABLE rehearsal_audio").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        assert!(rehearsal::list(&db, id).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn v45_preserves_v44_reports_and_preparation_and_rolls_back_partial_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v44.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../schema-v41.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v42.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v43.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v44.sql")).unwrap();
+    tx.commit().unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    let case_id = save_story(&mut db, story()).unwrap();
+    let plan = interview::save(
+        &mut db,
+        id,
+        None,
+        vec![interview::Question {
+            question: "What was the goal?".into(),
+            answer: "Reduce lag.".into(),
+            case_ids: vec![case_id],
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let before = report(&mut db, id).unwrap();
+    db.execute_batch("CREATE INDEX interview_take_history ON vacancy(title)")
+        .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        44
+    );
+    assert!(db.prepare("SELECT id FROM interview_take").is_err());
+    assert_eq!(report(&mut db, id).unwrap(), before);
+    db.execute_batch("DROP INDEX interview_take_history")
+        .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        assert_eq!(interview::get(&db, id).unwrap().as_ref(), Some(&plan));
+        assert!(interview::takes::list(&db, id).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn v46_preserves_v45_recordings_and_reports_and_reopens_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v45.sqlite");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let tx = db.transaction().unwrap();
+    migrate_through_v40(&tx, 0).unwrap();
+    tx.execute_batch(include_str!("../schema-v41.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v42.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v43.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v44.sql")).unwrap();
+    tx.execute_batch(include_str!("../schema-v45.sql")).unwrap();
+    tx.commit().unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    let case_id = save_story(&mut db, story()).unwrap();
+    let plan = interview::save(
+        &mut db,
+        id,
+        None,
+        vec![interview::Question {
+            question: "What did you improve?".into(),
+            answer: "I reduced latency.".into(),
+            case_ids: vec![case_id],
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let wav = [1_u8; 46];
+    db.execute(
+        "INSERT INTO interview_take(vacancy_id,question_index,path,transcript,wav)
+         VALUES (?1,0,'[]','Well, I reduced latency.',?2)",
+        rusqlite::params![id, &wav[..]],
+    )
+    .unwrap();
+    let recording_id = db.last_insert_rowid();
+    let before = report(&mut db, id).unwrap();
+    drop(db);
+
+    let delivery = serde_json::json!({"metrics":{"words":4},"feedback":{"pace":"Keep this pace."}});
+    for reopen in [false, true] {
+        let mut db = open(&path).unwrap();
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        assert_eq!(interview::get(&db, id).unwrap().as_ref(), Some(&plan));
+        assert_eq!(
+            interview::takes::speech_input(&db, id, recording_id).unwrap(),
+            (wav.to_vec(), "Well, I reduced latency.".into())
+        );
+        let rows = interview::takes::list(&db, id).unwrap();
+        let row = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(row.get("delivery"), reopen.then_some(&delivery));
+        if !reopen {
+            interview::takes::save_delivery(&db, id, recording_id, &delivery).unwrap();
+        }
+    }
 }

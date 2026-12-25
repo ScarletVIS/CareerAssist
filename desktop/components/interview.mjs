@@ -1,3 +1,9 @@
+import {vacancyContext} from "./vacancy-navigation.mjs";
+import {createEditorView} from "./interview-editor.mjs";
+import {createAnswerTakes} from "./interview-takes.mjs";
+import {createDictation} from "./interview-dictation.mjs";
+import {createRehearsal} from "./rehearsal.mjs";
+import {createAnswerReview, createDiscussion} from "./interview-review.mjs";
 import {providerError, providerNames} from "./ai-draft.mjs";
 import {vacancyAnalysisOptions} from "./vacancy-analysis.mjs";
 
@@ -14,7 +20,7 @@ export function createInterviewGeneration({invoke, makeChannel, onComplete}) {
     const existing = tasks.get(id);
     if (existing) return existing;
 
-    const task = {phase: "starting", onProgress: null};
+    const task = {phase: "starting", kind: args.kind, topics: args.topics, onProgress: null};
     tasks.set(id, task);
     async function generate() {
       const onProgress = makeChannel();
@@ -27,7 +33,7 @@ export function createInterviewGeneration({invoke, makeChannel, onComplete}) {
     }
     function finish(failed, value) {
       task.phase = null;
-      if (tasks.get(id) === task) onComplete?.({id, failed, vacancyTitle, company});
+      if (tasks.get(id) === task) onComplete?.({id, kind: task.kind, failed, vacancyTitle, company});
       return {failed, value};
     }
     task.promise = generate().then(value => finish(false, value), error => finish(true, error));
@@ -67,7 +73,7 @@ function textField(labelText, rows) {
   return {label, input};
 }
 
-function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy, openSettings,
+function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy, openSettings, openRecordingSettings,
   onPending, onTranscript, onRecordingSaved, onTranscriptionComplete}) {
   const section = element("section", null, "interview-recording");
   const heading = element("h4", tr("Запись звонка", "Record the call"));
@@ -92,9 +98,11 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
   settings.setAttribute("aria-describedby", setup.id);
   const start = action(tr("Начать запись", "Start recording"), startRecording);
   start.setAttribute("aria-describedby", help.id);
+  const recordingSettings = action(tr("Настроить запись", "Set up recording"), () => openRecordingSettings?.());
+  recordingSettings.setAttribute("aria-describedby", error.id);
   const stop = action("", stopRecording, "primary");
   const discard = action(tr("Удалить текущую запись", "Discard current recording"), () => askDelete(null));
-  actions.append(settings, start, stop, discard);
+  actions.append(settings, start, recordingSettings, stop, discard);
   const retry = action(tr("Повторить проверку записи", "Retry recording setup check"), load);
 
   const list = element("ul", null, "interview-recording-list");
@@ -127,7 +135,7 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
     delete: tr("Удаляем запись…", "Deleting the recording…"),
   };
   let state, operation = "", pending = false, timer, generation = 0;
-  let loadFailed = false, message = "", deleteTarget, rowActions = [];
+  let loadFailed = false, startFailed = false, message = "", deleteTarget, rowActions = [];
   const phase = () => state?.phase ?? "idle";
   const recordings = () => state?.recordings ?? [];
 
@@ -183,6 +191,8 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
     setup.hidden = !needsSetup;
     start.hidden = !idle;
     start.disabled = disabled || !supported;
+    recordingSettings.hidden = !startFailed || !idle || !supported || !openRecordingSettings;
+    recordingSettings.disabled = disabled;
     stop.hidden = !capturing && !ready;
     stop.disabled = disabled || stop.hidden;
     stop.textContent = ready ? tr("Сохранить запись", "Save recording")
@@ -264,6 +274,7 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
     if (operation || interviewBusy() || !isCurrent()) return;
     generation++;
     operation = name;
+    startFailed = false;
     message = "";
     error.textContent = "";
     refresh();
@@ -271,6 +282,7 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
       await work();
     } catch (cause) {
       if (!isCurrent()) return;
+      startFailed = name === "start";
       error.textContent = providerError(cause, lang);
       await readState().catch(() => {});
     } finally {
@@ -348,29 +360,22 @@ function createScreeningRecorder({id, lang, tr, invoke, isCurrent, interviewBusy
     });
   }
 
-  return {section, load, sync};
+  return {section, load, sync, supported: () => Boolean(state?.supported), transcriberReady: () => Boolean(state?.transcriberReady)};
 }
 
-export async function renderInterview({content, toolbar, lang, invoke, isCurrent, id, exampleKey, back, backLabel,
-  getAiPreferences, openSettings, openTranscriptionSettings, onSaved, openApplication, setDraftPending,
-  setScreeningWritePending, setRecordingPending, loadExamples, interviewGeneration, onScreeningTaskComplete}) {
+export async function renderInterview({content, toolbar, lang, invoke, isCurrent, id, exampleKey, initialSection, back, backLabel,
+  getAiPreferences, openSettings, openTranscriptionSettings, openRecordingSettings, onSaved, openApplication, openVacancy, openCompany, setDraftPending,
+  setInterviewWritePending, setRecordingPending, registerInterviewClose, loadExamples, interviewGeneration, onScreeningTaskComplete}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const heading = element("h1", tr("Собеседование", "Interview"));
   if (!isCurrent()) return;
   const page = element("section", null, "interview-preparation");
-  const vacancy = element("p", null, "page-context");
-  vacancy.hidden = true;
 
   const interviewActions = element("div", null, "actions page-actions interview-actions");
-  const application = action(tr("Открыть отклик", "Open application"), () => openApplication(id));
-  const jumpToPreparation = action(tr("К подготовке", "Go to preparation"), () => {
-    preparationTitle.focus();
-    preparationTitle.scrollIntoView?.({block: "start"});
-  });
-  jumpToPreparation.id = "interview-jump-to-preparation";
-  interviewActions.append(jumpToPreparation, application);
+  const application = action(tr("В трекер", "View in tracker"), () => openApplication(id));
+  interviewActions.append(application);
   const header = element("div");
-  header.append(heading, vacancy);
+  header.append(heading);
   interviewActions.hidden = true;
   toolbar.replaceChildren(action(backLabel ?? tr("К вакансии", "Back to vacancy"), back, "section-back"),
     header, interviewActions);
@@ -418,7 +423,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     "Текст изменился. Запустите анализ, чтобы получить результат для новой версии.",
     "The transcript has changed. Run the analysis for the new version."
   ));
-  const recorder = createScreeningRecorder({id, lang, tr, invoke, isCurrent,
+  const recorder = createScreeningRecorder({id, lang, tr, invoke, isCurrent, openRecordingSettings,
     openSettings: openTranscriptionSettings ?? openSettings,
     interviewBusy: () => Boolean(operation),
     onPending(pending) {
@@ -442,55 +447,199 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     screeningApplicationHint, screeningStatus, screeningError, staleResult, screeningResult);
   screening.hidden = true;
 
-  const preparationTitle = element("h3", tr("Подготовка к собеседованию", "Interview preparation"));
-  preparationTitle.tabIndex = -1;
-  preparationTitle.hidden = true;
+  const navigation = element("nav", null, "view-switch interview-navigation");
+  navigation.setAttribute("aria-label", heading.textContent);
+  navigation.hidden = true;
+  const sections = new Map();
+  function addSection(key, title) {
+    const button = action(title, () => {
+      if (button.disabled || section === key) return;
+      return switchSection(key);
+    });
+    button.id = `interview-section-${key}`;
+    sections.set(key, button);
+    navigation.append(button);
+  }
+  addSection("rehearsal", tr("Репетиция", "Rehearsal"));
+  addSection("experience", tr("Опыт", "Experience"));
+  addSection("technical", tr("Стек и архитектура", "Stack and architecture"));
+  addSection("screening", screeningTitle.textContent);
+
   const start = element("section", null, "card interview-start");
-  const generate = action(tr("Подобрать вопросы с ИИ", "Generate questions with AI"), generateQuestions, "primary");
-  generate.setAttribute("aria-describedby", "interview-ai-disclosure");
-  start.append(element("p", tr(
-    "ИИ подберёт вопросы по вакансии, найдёт подходящие кейсы и подготовит черновики ответов из ваших фактов.",
-    "AI will suggest questions for this vacancy, find relevant cases and draft answers using your saved facts."
-  )), generate);
-  start.hidden = true;
+  const startTitle = element("h3");
+  const intro = element("p");
+  const topics = textField(tr("На чём сделать акцент (необязательно)", "Topics to focus on (optional)"), 2);
+  topics.input.maxLength = 300;
+  topics.input.oninput = () => { error.textContent = ""; };
+  topics.input.placeholder = tr("Например, индексы, целостность данных, транзакции, блокировки, Laravel, архитектура",
+    "For example, indexes, data integrity, transactions, locking, Laravel, architecture");
+  const generate = action("", generateQuestions, "primary");
+  generate.setAttribute("aria-describedby", "interview-ai-disclosure interview-save-hint");
+  const applicationHint = element("small");
+  applicationHint.id = "interview-save-hint";
+  start.append(startTitle, intro, topics.label, generate, applicationHint);
 
   const workspace = element("div", null, "interview-workspace");
+  const practice = element("div", null, "interview-practice");
   const questions = element("ol", null, "interview-questions");
   questions.setAttribute("role", "list");
   questions.setAttribute("aria-label", tr("Вопросы собеседования", "Interview questions"));
-  const editor = element("section", null, "card interview-editor");
-  workspace.append(questions, editor);
-  workspace.hidden = true;
+  const editor = element("section", null, "interview-editor");
+  practice.append(editor);
+  workspace.append(questions, practice);
 
   const connection = element("div", null, "interview-connection");
   const disclosure = element("small");
   disclosure.id = "interview-ai-disclosure";
   const settings = action(tr("Открыть настройки ИИ", "Open AI settings"), openSettings);
   connection.append(disclosure, settings);
-  connection.hidden = true;
 
   const footer = element("footer", null, "interview-footer");
-  const applicationHint = element("small");
-  const save = action(tr("Сохранить в отклике", "Save to application"), savePreparation, "primary");
-  footer.append(save, applicationHint);
-  footer.hidden = true;
+  const saveState = element("small");
+  saveState.setAttribute("aria-live", "polite");
+  const save = action(tr("Сохранить ответы", "Save answers"), savePreparation, "primary");
+  footer.append(saveState, save);
   const preparation = element("section", null, "interview-plan");
-  preparation.append(preparationTitle, start, workspace, connection, footer);
-  const columns = element("div", null, "interview-columns");
-  columns.append(screening, preparation);
-  page.append(status, error, retry, columns);
+  preparation.hidden = true;
+  preparation.append(start, workspace, connection);
+  page.append(navigation, status, error, retry, preparation, screening);
   content.replaceChildren(page);
 
   let current, savedScreening = null, items = [], savedItems = [], selected = 0, operation = "", recordingPending = false;
-  let questionHeading, answerField, detailField, refine;
+  let questionHeading, answerField, detailField, refine, examples, reviewPanel;
+  let section = initialSection;
+  let rehearsal, rehearsalBusy = false, rehearsalDraft = false;
+  let dictating = false;
+  const takes = createAnswerTakes({id, lang, tr, invoke, isCurrent, options, openSettings,
+    onDelete(recordingId) {
+      current.answerRecordings = current.answerRecordings.filter(row => row.recordingId !== recordingId);
+      dictation.reset();
+    },
+    onBusy(deleting) {
+      operation = deleting ? "delete-take" : "";
+      setInterviewWritePending?.(deleting);
+      sync();
+    },
+  });
+  function bindTakes() {
+    const rows = (current.answerRecordings ?? []).filter(row => row.index === selected);
+    takes.bind(rows, discussion.recordingPath);
+  }
+  const dictation = createDictation({id, lang, tr, element, action, invoke, isCurrent, openRecordingSettings,
+    openTranscriptionSettings, supported: recorder.supported, transcriberReady: recorder.transcriberReady,
+    onPending(pending) {
+      dictating = pending;
+      setRecordingPending?.(pending);
+      sync();
+    },
+    async saveTake({audio, transcript}) {
+      // The recording and verbatim transcript are independent of later edits to the draft.
+      const saved = await invoke("interview_take_save", {id, revision: current.revision, index: selected,
+        path: discussion.recordingPath, audio, transcript});
+      if (!isCurrent()) return;
+      current.answerRecordings = [saved, ...(current.answerRecordings ?? [])];
+      bindTakes();
+    },
+    onText(text) {
+      const {input} = answerField;
+      input.value += (input.value.trim() ? "\n\n" : "") + text;
+      input.oninput();
+      input.focus({preventScroll: true});
+      input.setSelectionRange(input.value.length, input.value.length);
+      input.scrollTop = input.scrollHeight;
+    },
+  });
+  const view = createEditorView({page, workspace, questions, tr, lang, dictation});
+  registerInterviewClose?.(() => {
+    dictation.close();
+    takes.close();
+    rehearsal?.close();
+  });
+
+  function openRehearsal() {
+    if (!rehearsal) {
+      rehearsal = createRehearsal({id, lang, tr, element, action, invoke, options, isCurrent,
+        openSettings, openRecordingSettings, openTranscriptionSettings, supported: recorder.supported, transcriberReady: recorder.transcriberReady,
+        onState({busy, recording, draft}) {
+          if (!isCurrent()) return;
+          rehearsalBusy = busy || recording;
+          rehearsalDraft = draft;
+          setInterviewWritePending?.(busy || operation === "review" || operation === "screening");
+          setRecordingPending?.(recordingPending || recording);
+          sync();
+        },
+      });
+      page.append(rehearsal.root);
+    }
+    rehearsal.root.hidden = false;
+    return rehearsal.load();
+  }
+  const kindOf = item => item.kind ?? "experience";
+  const positions = new Map();
   const details = new Map();
+  const activeFollowUps = new Map();
+  const replyDrafts = new Map();
+  let discussion;
+  function otherDraft() {
+    for (const [key, draft] of replyDrafts) {
+      if (workspace.hidden || (key !== discussion?.key && (discussion?.prompt || draft.index !== selected))) return draft;
+    }
+  }
+
+  function goToDraft({index, prompt}) {
+    const kind = kindOf(items[index]);
+    activeFollowUps.set(index, prompt);
+    positions.set(kind, index);
+    switchSection(kind);
+    answerField.input.focus();
+  }
+  const resumeDraft = action(tr("К черновику", "Resume draft"), () => goToDraft(otherDraft()));
+  footer.append(resumeDraft);
+
+  function switchSection(key) {
+    if (dictating) return;
+    if (section !== key) {
+      takes.stop();
+      view.reset();
+    }
+    section = key;
+    error.textContent = status.textContent = "";
+    for (const [name, button] of sections) button.setAttribute("aria-pressed", String(name === key));
+    screening.hidden = key !== "screening";
+    if (examples) examples.hidden = key !== "examples";
+    preparation.hidden = key !== "experience" && key !== "technical";
+    if (key === "rehearsal") return openRehearsal();
+    if (rehearsal) {
+      rehearsal.close();
+      rehearsal.root.hidden = true;
+    }
+    if (preparation.hidden) return;
+    selected = positions.get(key) ?? items.findIndex(item => kindOf(item) === key);
+    const technical = key === "technical";
+    start.hidden = selected !== -1;
+    workspace.hidden = !start.hidden;
+    (start.hidden ? practice : start).append(footer);
+    if (start.hidden) {
+      showQuestion();
+      return;
+    }
+    startTitle.textContent = technical ? tr("Разберите технологии из вакансии", "Practice the vacancy’s tech stack")
+      : tr("Подготовьте рассказ о своей работе", "Practice discussing your experience");
+    intro.textContent = technical ? tr(
+      "ИИ подберёт 6–8 вопросов по требованиям вакансии. Попробуйте ответить сами, затем откройте подсказку для самопроверки.",
+      "AI will prepare 6–8 questions based on the job requirements. Try answering first, then reveal a suggested answer."
+    ) : tr(
+      "ИИ подберёт 3–5 вопросов по вакансии и составит ответы по вашим кейсам. Если фактов не хватит, можно будет добавить детали.",
+      "AI will prepare 3–5 questions for this vacancy and draft answers from your cases. You can fill in missing details."
+    );
+    topics.label.hidden = !technical;
+    generate.textContent = technical ? tr("Подобрать вопросы по стеку", "Generate technical questions")
+      : tr("Подобрать вопросы с ИИ", "Generate questions with AI");
+    sync();
+  }
 
   function options() {
     return vacancyAnalysisOptions(getAiPreferences());
-  }
-
-  function hasChanges() {
-    return JSON.stringify(items) !== JSON.stringify(savedItems);
   }
 
   function hasUnsentDetails() {
@@ -525,22 +674,68 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
 
   function sync() {
     const configured = options();
-    const busy = Boolean(operation);
-    const disabled = busy || recordingPending;
+    const busy = Boolean(operation) || rehearsalBusy;
+    const disabled = busy || recordingPending || dictating;
+    takes.sync(disabled);
     const detail = details.get(selected);
-    const changed = hasChanges();
-    generate.disabled = disabled || !configured;
+    const changes = items.map((item, index) => item !== savedItems[index]
+      && JSON.stringify(item) !== JSON.stringify(savedItems[index]));
+    const changed = changes.some(Boolean);
+    const unsent = hasUnsentDetails();
+    for (const [key, button] of sections) button.disabled = busy || dictating || (recordingPending && key !== "screening");
+    generate.disabled = disabled || !configured || changed;
+    topics.input.readOnly = busy;
     settings.disabled = disabled;
     save.disabled = disabled || !changed;
+    save.hidden = !changed;
+    const hasReplies = replyDrafts.size > 0;
+    footer.hidden = !changed && !hasReplies && workspace.hidden;
+    resumeDraft.hidden = !otherDraft();
+    resumeDraft.disabled = disabled;
+    const resetsThread = savedItems.some((item, index) => item.turns?.length && !items[index].turns?.length);
+    saveState.textContent = resetsThread
+      ? tr("При сохранении удалятся уточнения к изменённым ответам.", "Saving will remove the follow-ups for edited answers.")
+      : changed ? (workspace.hidden
+      ? tr("Сохраните правки перед подбором новых вопросов.", "Save your edits before generating more questions.")
+      : tr("Есть несохранённые ответы", "Unsaved answers"))
+      : hasReplies ? tr("Ответ на уточняющий вопрос ещё не отправлен.", "A follow-up answer has not been submitted.")
+      : unsent ? tr("Уточнение ещё не учтено и не сохранено.", "The new detail has not been applied or saved.")
+      : tr("Сохранено в отклике", "Saved to application");
     application.disabled = disabled;
     application.hidden = !current?.hasApplication || !openApplication;
-    applicationHint.textContent = current?.hasApplication ? "" : tr(
-      "Первое сохранение добавит отклик со статусом «Запланирован».",
-      "Saving for the first time will create a planned application."
-    );
-    if (refine) refine.disabled = disabled || !configured || !detail?.trim();
-    workspace.inert = busy;
+    applicationHint.textContent = current?.hasApplication
+      ? tr("Вопросы сохранятся в отклике автоматически.", "Questions are saved to the application automatically.")
+      : tr("Вопросы сохранятся автоматически. В трекере появится отклик со статусом «Запланирован».",
+        "Questions are saved automatically. A planned application will be added to the tracker.");
+    if (refine) refine.disabled = disabled || !configured || !detail?.trim() || answerField.input.readOnly;
+    // Keep review progress and errors available to assistive technology.
+    const reviewing = operation === "review";
+    workspace.inert = busy && !reviewing;
+    questions.inert = reviewing || dictating;
+    for (const child of editor.children) {
+      child.inert = reviewing ? child !== reviewPanel?.section
+        : dictating && child !== answerField?.label && child.className !== "interview-input-tools";
+    }
     const provider = providerNames[configured?.provider];
+    if (reviewPanel && items[selected]) {
+      reviewPanel.sync(items[selected], provider, disabled);
+      view.sync(busy || recordingPending);
+      const recorded = new Set(current.answerRecordings?.map(take => take.index));
+      for (const row of questions.children) {
+        const entry = items[row.questionIndex];
+        const dirty = changes[row.questionIndex];
+        const state = dirty ? tr("Черновик", "Draft")
+          : entry.review ? tr("Проверено", "Reviewed")
+          : entry.answer.trim() ? tr("Есть ответ", "Answered") : "";
+        row.answerStatus.textContent = recorded.has(row.questionIndex)
+          ? [state, tr("Есть запись", "Recorded")].filter(Boolean).join(" · ")
+          : state || tr("Без ответа", "Unanswered");
+      }
+      if (!discussion.prompt) {
+        reviewPanel.resetNotice.hidden = !(savedItems[selected].turns?.length && !items[selected].turns?.length);
+        if (answerField.input.readOnly) reviewPanel.check.disabled = true;
+      }
+    }
     const draft = transcript.input.value.trim();
     const transcriptChanged = draft !== (savedScreening?.transcript ?? "");
     const oversized = length(draft) > transcriptLimit;
@@ -561,55 +756,170 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       `When you request analysis, ${provider} receives the transcript, job title, and company.`
     ) : tr("Сохранение текста работает локально. Для анализа подключите провайдера ИИ.",
       "The transcript is saved locally. Set up an AI provider to analyze it.");
-    disclosure.textContent = configured ? tr(
-      `При запросе ${provider} обработает данные вакансии и подходящих кейсов. При уточнении — также ваш ответ и добавленные детали.`,
-      `On request, ${provider} processes the vacancy and relevant cases. When you clarify, it also receives your answer and new details.`
-    ) : tr("Подключите провайдера ИИ, чтобы подобрать вопросы или уточнить ответ.",
-      "Set up an AI provider to generate questions or clarify an answer.");
+    connection.hidden = start.hidden && !refine && Boolean(configured);
+    disclosure.textContent = !configured
+      ? tr("Подключите ИИ для подбора вопросов, проверки и уточнения ответов.",
+        "Set up AI to generate questions, review answers and apply clarifications.")
+      : section === "technical" ? tr(
+        `При подборе ${provider} получит вакансию и указанные темы. Ваши кейсы останутся на устройстве.`,
+        `For technical questions, ${provider} receives the vacancy and the topics you enter. Your cases stay on this device.`
+      ) : tr(
+        `При запросе ${provider} обработает данные вакансии и подходящих кейсов. При уточнении — также ваш ответ и добавленные детали.`,
+        `On request, ${provider} processes the vacancy and relevant cases. When you clarify, it also receives your answer and new details.`
+      );
     settings.hidden = !openSettings || Boolean(configured);
     recorder.sync();
-    setDraftPending?.(changed || hasUnsentDetails() || transcriptChanged);
+    setDraftPending?.(changed || unsent || hasReplies || transcriptChanged || rehearsalDraft);
   }
 
-  function showQuestion({focus = false} = {}) {
+  function showQuestion({focus = false, showReview = false} = {}) {
     const item = items[selected];
-    questionHeading = element("h3", item.question);
+    function open(prompt) {
+      if (operation || dictating) return;
+      if (prompt) activeFollowUps.set(selected, {parent: prompt.parent, question: prompt.question});
+      else activeFollowUps.delete(selected);
+      error.textContent = status.textContent = "";
+      showQuestion({focus: true});
+    }
+    discussion = createDiscussion({tr, item: savedItems[selected], index: selected, active: activeFollowUps, drafts: replyDrafts, open});
+    bindTakes();
+    questionHeading = element("h3", discussion.prompt?.question ?? item.question);
     questionHeading.id = "interview-active-question";
     questionHeading.tabIndex = -1;
     editor.setAttribute("aria-labelledby", questionHeading.id);
-    questions.replaceChildren(...items.map((entry, index) => {
+    const indices = items.flatMap((entry, index) => kindOf(entry) === section ? [index] : []);
+    const position = indices.indexOf(selected);
+    function select(index) {
+      if (operation || dictating || index == null) return;
+      if (selected === index) {
+        if (discussion.prompt) open(null);
+        return;
+      }
+      selected = index;
+      positions.set(section, index);
+      error.textContent = status.textContent = "";
+      showQuestion({focus: true});
+    }
+    questions.replaceChildren(...indices.map((index, at) => {
+      const entry = items[index];
       const row = element("li");
-      const button = action(entry.question, () => {
-        if (operation || selected === index) return;
-        selected = index;
-        error.textContent = "";
-        status.textContent = "";
-        showQuestion({focus: true});
-      });
+      const button = action("", () => select(index));
+      row.questionIndex = index;
+      row.answerStatus = element("small");
+      button.append(element("span", entry.topic || entry.question), row.answerStatus);
+      button.title = entry.question;
+      button.setAttribute("aria-label", `${at + 1}. ${entry.question}`);
       button.setAttribute("aria-current", index === selected ? "step" : "false");
       row.append(button);
       return row;
     }));
 
-    const evidence = element("div", null, "interview-evidence");
-    evidence.append(element("h4", tr("Кейсы из опыта", "Cases from your experience")));
+    const controls = element("div", null, "interview-steps");
+    const previous = action(tr("Назад", "Previous"), () => select(indices[position - 1]));
+    const next = action(tr("Далее", "Next"), () => select(indices[position + 1]));
+    previous.disabled = position === 0;
+    next.disabled = position === indices.length - 1;
+    controls.append(element("span", tr(`Вопрос ${position + 1} из ${indices.length}`, `Question ${position + 1} of ${indices.length}`)),
+      previous, next);
+    const bindField = steps => view.bind({steps, field: answerField, review: reviewPanel,
+      pick: at => select(indices[at]), showReview});
+    editor.replaceChildren(controls);
+    if (discussion.prompt) {
+      refine = detailField = null;
+      const path = discussion.navigation();
+      editor.replaceChildren(...path, questionHeading);
+      answerField = textField(tr("Ответ на уточняющий вопрос", "Follow-up answer"), 4);
+      answerField.input.value = discussion.turn?.answer ?? discussion.draft;
+      answerField.input.readOnly = Boolean(discussion.turn);
+      answerField.input.placeholder = tr("Продолжите ответ с учётом предыдущего вопроса…", "Build on your previous answer…");
+      reviewPanel = createAnswerReview({tr, input: answerField.input, submit: reviewAnswer, discussion, limit: detailLimit});
+      reviewPanel.render(discussion.turn?.review);
+      const clearDraft = action(tr("Очистить черновик", "Clear draft"), () => {
+        answerField.input.value = "";
+        answerField.input.oninput();
+        answerField.input.focus();
+      }, "interview-draft-action");
+      clearDraft.hidden = !discussion.draft;
+      answerField.input.oninput = () => {
+        discussion.updateDraft(answerField.input.value);
+        clearDraft.hidden = !answerField.input.value;
+        status.textContent = error.textContent = reviewPanel.error.textContent = "";
+        sync();
+      };
+      editor.append(bindField(path[0]), answerField.label, takes.root, reviewPanel.section, clearDraft);
+      sync();
+      if (focus) {
+        (discussion.turn ? questionHeading : answerField.input).focus({preventScroll: true});
+        editor.scrollIntoView({block: "start"});
+      }
+      return;
+    }
+    if (item.topic) editor.append(element("strong", item.topic, "interview-topic"));
+    editor.append(questionHeading);
     if (item.caseIds.length) {
       const titles = new Map(current.cases.map(entry => [entry.id, entry.title]));
       const list = element("ul", null, "interview-cases");
       for (const caseId of item.caseIds) list.append(element("li", titles.get(caseId) ??
         tr(`Кейс №${caseId} недоступен`, `Case #${caseId} unavailable`)));
-      evidence.append(list);
-    } else evidence.append(element("p", tr("Подходящий кейс не найден.", "No matching case found."), "company"));
+      list.setAttribute("aria-label", tr("Кейсы из опыта", "Cases from your experience"));
+      editor.append(list);
+    }
 
-    answerField = textField(tr("Ответ для собеседования", "Interview answer"), 6);
+    answerField = textField(tr("Ответ для собеседования", "Interview answer"), 5);
+    answerField.input.placeholder = section === "technical"
+      ? tr("Объясните решение своими словами…", "Explain the solution in your own words…")
+      : tr("Что вы сделали и к какому результату это привело?", "What did you do and what was the outcome?");
     answerField.input.value = item.answer;
+    const pendingReply = [...replyDrafts.values()].find(draft => draft.index === selected);
+    answerField.input.readOnly = Boolean(pendingReply);
+    if (pendingReply) {
+      editor.append(element("small", tr("Чтобы изменить основной ответ, сначала отправьте или очистите черновик уточнения.",
+        "Submit or clear your follow-up draft before editing the main answer.")),
+        action(tr("Вернуться к черновику", "Open draft"), () => goToDraft(pendingReply), "interview-draft-action"));
+    }
+    reviewPanel = createAnswerReview({tr, input: answerField.input, submit: reviewAnswer, discussion, limit: answerLimit});
+    reviewPanel.render(item.review);
+    const resetNotice = element("div", null, "interview-review-actions");
+    resetNotice.append(element("small", tr("Сохранение или проверка нового ответа удалит прежний разбор и всю ветку уточнений.",
+      "Saving or reviewing this edit will remove the previous review and all its follow-ups.")),
+      action(tr("Отменить правку", "Undo answer edit"), () => {
+        items = items.map((entry, at) => at === selected ? savedItems[at] : entry);
+        showQuestion({focus: true});
+      }));
+    reviewPanel.resetNotice = resetNotice;
     answerField.input.oninput = () => {
-      items = items.map((entry, index) => index === selected ? {...entry, answer: answerField.input.value} : entry);
-      status.textContent = "";
-      error.textContent = "";
+      let updated = {...item, answer: answerField.input.value};
+      const saved = savedItems[selected];
+      delete updated.review;
+      delete updated.turns;
+      if (saved.review && saved.answer === updated.answer
+          && JSON.stringify(saved.clarifications) === JSON.stringify(item.clarifications)) {
+        updated = saved;
+      }
+      if (updated.review !== items[selected].review) {
+        // Keep feedback readable alongside edits without offering obsolete follow-ups.
+        const stale = !updated.review && view.isReviewing();
+        reviewPanel.render(stale ? saved.review : updated.review, stale);
+      }
+      items = items.map((entry, index) => index === selected ? updated : entry);
+      status.textContent = error.textContent = reviewPanel.error.textContent = "";
       sync();
     };
-    editor.replaceChildren(questionHeading, evidence, answerField.label);
+    editor.append(bindField(controls), answerField.label, takes.root, resetNotice, reviewPanel.section);
+    if (item.referenceAnswer) {
+      const reference = element("div", null, "interview-reference");
+      reference.id = "interview-reference";
+      reference.hidden = true;
+      reference.append(element("p", item.referenceAnswer),
+        element("small", tr("Подготовлено ИИ. Проверьте детали.", "AI-generated. Check the details.")));
+      const toggle = action(tr("Подсказка для самопроверки", "Suggested answer"), () => {
+        reference.hidden = !reference.hidden;
+        toggle.setAttribute("aria-expanded", String(!reference.hidden));
+      }, "interview-reveal");
+      toggle.setAttribute("aria-controls", reference.id);
+      toggle.setAttribute("aria-expanded", "false");
+      editor.append(toggle, reference);
+    }
 
     if (item.clarifications?.length) {
       const history = element("dl", null, "interview-clarifications");
@@ -622,12 +932,12 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     refine = detailField = null;
     if (item.followUp) {
       const followUp = element("section", null, "interview-follow-up");
-      followUp.append(element("h4", tr("Уточнение", "Follow-up")));
+      followUp.append(element("h4", tr("Уточнение по опыту", "Clarify your experience")));
       detailField = textField(item.followUp, 3);
       detailField.input.value = details.get(selected) ?? "";
       detailField.input.oninput = () => {
         details.set(selected, detailField.input.value);
-        error.textContent = "";
+        status.textContent = error.textContent = "";
         sync();
       };
       refine = action(tr("Учесть уточнение с ИИ", "Refine with AI"), refineAnswer);
@@ -639,22 +949,19 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     if (focus) questionHeading.focus();
   }
 
-  function display(next, saved) {
+  function display(next, key = section) {
     current = next;
-    items = next.questions;
-    if (saved) savedItems = next.questions;
-    vacancy.textContent = [current.vacancyTitle, current.company].filter(Boolean).join(" · ");
-    vacancy.hidden = interviewActions.hidden = screening.hidden = preparationTitle.hidden = false;
-    connection.hidden = false;
-    start.hidden = items.length > 0;
-    workspace.hidden = footer.hidden = !items.length;
-    if (items.length) showQuestion();
-    else sync();
+    items = savedItems = next.questions;
+    header.replaceChildren(heading, vacancyContext({id, title: current.vacancyTitle, company: current.company}, {openVacancy, openCompany}));
+    interviewActions.hidden = navigation.hidden = false;
+    switchSection(key ?? (items.length ? kindOf(items[0]) : "experience"));
   }
 
   async function run(action, progress, work, message = status, failure = error) {
-    if (operation || recordingPending || !isCurrent()) return;
+    if (operation || recordingPending || dictating || !isCurrent()) return;
     operation = action;
+    const writing = action === "screening" || action === "review";
+    if (writing) setInterviewWritePending?.(true);
     message.textContent = progress;
     failure.textContent = "";
     sync();
@@ -668,6 +975,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
         if (action === "load") retry.hidden = false;
       }
     } finally {
+      if (writing) setInterviewWritePending?.(false);
       operation = "";
       if (isCurrent()) sync();
     }
@@ -679,16 +987,21 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       const next = await invoke("interview_get", {id});
       if (!isCurrent()) return;
       showScreening(next.screening ?? null);
-      display(next, true);
-      status.textContent = "";
+      const task = interviewGeneration.get(id);
+      if (task?.topics) topics.input.value = task.topics;
+      display(next, task?.kind ?? section);
     });
     if (!completed) return;
     const task = interviewGeneration.get(id);
     if (task) {
-      if (items.length) interviewGeneration.consume(id, task);
+      if (items.some(item => kindOf(item) === task.kind)) interviewGeneration.consume(id, task);
       else void showGeneration(task);
     }
     await recorder.load();
+    if (isCurrent()) {
+      rehearsal?.sync();
+      sync();
+    }
   }
 
   function screeningTaskComplete(kind, succeeded) {
@@ -704,15 +1017,12 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     const progress = withAi ? tr("Анализируем скрининг…", "Analyzing the screening…")
       : tr("Сохраняем текст…", "Saving the transcript…");
     return run("screening", progress, async () => {
-      setScreeningWritePending?.(true);
       let next;
       try {
         next = await invoke(command, args);
       } catch (cause) {
         if (withAi) screeningTaskComplete("analysis", false);
         throw cause;
-      } finally {
-        setScreeningWritePending?.(false);
       }
       if (withAi) screeningTaskComplete("analysis", true);
       if (!isCurrent()) return;
@@ -727,7 +1037,9 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
 
   function generateQuestions() {
     if (generate.disabled || !isCurrent()) return;
-    const task = interviewGeneration.start({id, ...options(), language: lang}, current);
+    const args = {id, ...options(), language: lang, kind: section, revision: current.revision};
+    if (section === "technical") args.topics = topics.input.value.trim();
+    const task = interviewGeneration.start(args, current);
     return showGeneration(task, {focus: true});
   }
 
@@ -735,7 +1047,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     const progress = {
       starting: tr("Подготавливаем запрос…", "Preparing the request…"),
       waiting: tr("ИИ занят. Подбор начнётся автоматически.", "AI is busy. Question generation will start automatically."),
-      generating: tr("Подбираем вопросы и кейсы…", "Finding questions and relevant cases…"),
+      generating: tr("Подбираем вопросы…", "Finding questions…"),
     };
     const updateProgress = phase => {
       if (isCurrent()) status.textContent = progress[phase];
@@ -750,8 +1062,7 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
           return;
         }
         if (failed) throw value;
-        display(value, false);
-        status.textContent = tr("Проверьте черновики ответов перед сохранением.", "Review your draft answers before saving.");
+        display(value, task.kind);
       } finally {
         if (task.onProgress === updateProgress) task.onProgress = null;
       }
@@ -759,12 +1070,41 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     if (completed && focus) questionHeading?.focus();
   }
 
+  async function reviewAnswer() {
+    const configured = options();
+    if (reviewPanel.check.disabled || !configured) return;
+    const index = selected;
+    const reply = discussion.prompt;
+    const item = {...items[index]};
+    delete item.review;
+    delete item.turns;
+    const command = reply ? "interview_review_follow_up" : "interview_review";
+    const payload = reply ? discussion.submission(answerField.input.value) : {item};
+    const completed = await run("review", tr("Проверяем ответ…", "Reviewing answer…"), async () => {
+      const next = await invoke(command, {
+        id, revision: current.revision, index, ...payload, ...configured, language: lang,
+      });
+      if (!isCurrent()) return;
+      if (reply) discussion.updateDraft("");
+      // Only this question was committed. Keep local drafts on the other questions.
+      current = next;
+      savedItems = next.questions;
+      items = items.map((entry, at) => at === index ? savedItems[at] : entry);
+      showQuestion({showReview: true});
+    }, reviewPanel.progress, reviewPanel.error);
+    if (completed) {
+      view.reveal();
+    } else if (isCurrent() && reviewPanel.error.textContent) {
+      reviewPanel.error.focus();
+    }
+  }
+
   async function refineAnswer() {
     const configured = options();
     const index = selected;
     const item = items[index];
     const detail = details.get(index)?.trim();
-    if (!configured || !item.followUp || !detail) return;
+    if (!configured || refine.disabled || !item.followUp || !detail) return;
     if (length(detail) > detailLimit || length(item.answer) > answerLimit) {
       error.textContent = length(detail) > detailLimit
         ? tr("Сократите уточнение до 2 000 символов.", "Keep the new detail under 2,000 characters.")
@@ -786,8 +1126,9 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     if (save.disabled) return;
     const oversized = items.findIndex(item => length(item.answer) > answerLimit);
     if (oversized !== -1) {
-      selected = oversized;
-      showQuestion();
+      const kind = kindOf(items[oversized]);
+      positions.set(kind, oversized);
+      switchSection(kind);
       answerField.input.focus();
       error.textContent = tr("Сократите ответ до 6 000 символов.", "Keep the interview answer under 6,000 characters.");
       return;
@@ -795,27 +1136,33 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     return run("save", tr("Сохраняем в отклике…", "Saving to the application…"), async () => {
       const next = await invoke("interview_save", {id, revision: current.revision, questions: items});
       if (!isCurrent()) return;
-      display(next, true);
-      status.textContent = hasUnsentDetails()
+      display(next);
+      status.textContent = replyDrafts.size
+        ? tr("Основные ответы сохранены. Черновики уточнений останутся в этом окне до проверки.", "Main answers saved. Follow-up drafts stay in this window until reviewed.")
+        : hasUnsentDetails()
         ? tr("Вопросы и ответы сохранены. Введённое уточнение ещё не учтено.", "Questions and answers saved. The new detail has not been applied.")
         : tr("Вопросы и ответы сохранены в отклике.", "Questions and answers saved to the application.");
       await onSaved?.();
     });
   }
 
-  const [, examples] = await Promise.all([load(), loadExamples()]);
+  const [, reportExamples] = await Promise.all([load(), loadExamples()]);
+  examples = reportExamples;
   if (!isCurrent()) return;
   examples.className = "card interview-examples";
-  const examplesTitle = examples.querySelector("h2");
+
   function reveal(target) {
     target.tabIndex = -1;
     target.focus({preventScroll: true});
     target.scrollIntoView({block: "start"});
   }
+  examples.hidden = true;
   page.append(examples);
-  interviewActions.append(action(tr("К примерам", "Go to examples"), () => reveal(examplesTitle)));
-  if (exampleKey) {
+  addSection("examples", tr("Примеры", "Examples"));
+  sync();
+  if (exampleKey && current) {
+    switchSection("examples");
     const target = [...examples.querySelectorAll("article")].find(article => article.dataset.exampleKey === exampleKey);
-    reveal(target ?? examplesTitle);
+    reveal(target ?? examples.querySelector("h2"));
   }
 }

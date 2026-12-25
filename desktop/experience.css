@@ -90,7 +90,6 @@
   gap: .45rem .7rem;
 }
 .experience-case-inspector-heading h3 { min-width: 0; font-size: 1.18rem; }
-.experience-case-inspector-heading h3:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
 .experience-case-inspector-heading button { flex: none; }
 .experience-case-detail { display: grid; gap: .62rem; }
 .experience-case-detail p, .experience-case-detail .tags { margin: 0; }

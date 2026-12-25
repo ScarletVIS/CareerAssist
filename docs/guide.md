@@ -142,7 +142,13 @@ If Linux blocks the Chromium sandbox, setup also checks for an existing Google C
 
 CareerAssist keeps one LinkedIn profile on this device. **Disconnect LinkedIn** removes the local profile. Saved jobs, scheduled searches and your hh.ru connection stay intact.
 
+## Companies
+
+Open **Companies** in the sidebar or select a company name under a job title. The directory includes saved vacancies, even archived ones. Search by company name, then by job title within a company. Select a job title to open the vacancy overview. Use **…** to edit or delete the vacancy.
+
 ## Applications
+
+Select an application row to open interview preparation. The job title opens the vacancy overview and the company name opens its vacancies. Use **…** in the row to update the status or view the history. From an interview, select **View in tracker** to see application details.
 
 ### hh.ru status and messages
 
@@ -202,9 +208,40 @@ For Telegram, open **Résumé and delivery → Connect a Telegram account** and 
 
 ## Interviews
 
-Open **Interview** on a vacancy or application. With an [AI provider](#optional-ai-assistance) connected, choose **Generate questions with AI** to draft answers based on the vacancy and your cases. Review the facts, edit your answers and select **Save to application**.
+Open **Interview → Rehearsal** on a vacancy or application. Pick a mode and choose **Start rehearsal** or send your own message. In strict mode, choose **Final review** when you finish. Each vacancy has its own chat history. The AI provider receives the vacancy and conversation text. Select **Profile and experience** to include your profile, search preferences, work history and cases.
+
+On Linux, select **Record** to use the microphone with `ffmpeg`, `pactl` and PulseAudio or PipeWire-Pulse. Pause and resume as needed. Choose **Done**, listen back, correct the transcript and select **Send**. Local Whisper transcribes up to 10 minutes of speech. Without Whisper, type the transcript yourself. Audio stays on your device.
+
+Select **Save to map** below a review. Open **Answer map** to search topics, switch between short and detailed answers or retry a question. Chats and maps remain available after restarting and transfer with your backup. Restoring the collection deletes voice recordings.
+
+Open **Interview** on a vacancy or application. With an [AI provider](#optional-ai-assistance) connected, you can prepare two sets of questions in either order.
+
+- Under **Experience**, choose **Generate questions with AI**. Review the drafts based on your cases and the vacancy, and fill in any missing details.
+- Under **Stack and architecture**, enter optional topics such as indexing, data integrity, transactions, locking and Laravel. Choose **Generate technical questions**. The provider receives the vacancy and your topics. Try answering in your own words before opening **Suggested answer**.
+
+Each completed set is saved automatically. If there is no application yet, a planned one will appear in the tracker. Select **Save answers** after editing your answers or applying a clarification. You can reopen saved questions and suggestions after restarting the app without an AI connection.
+
+The list shows each question and its answer status. Select **Focus mode** for a larger editor. Choose **All questions** to switch questions or press **Esc** to go back. The speaking time estimate assumes 125 words per minute.
+
+On Linux with local Whisper configured, select the **microphone** to record your answer. The same button changes to **Stop**. When you stop or reach ten minutes, Whisper transcribes your speech. CareerAssist automatically saves the audio and original transcript on your device and appends the text to your draft. Select **Save answers** to keep edits to the draft.
+
+Below the answer, select a take, play it and use the slider to seek. **Transcript** shows the original words even after you edit the answer. Deleting a recording leaves your draft and other takes intact. If transcription or saving fails, you can play the clip and retry before leaving the editor.
+
+Open **Speech delivery** on a take. The app locally estimates average pace, counts pauses of at least half a second within the answer and highlights potential fillers in the original transcript. Select a timestamp to hear the transition between phrases. Up to five of the longest pauses are available. Timing estimates may be unavailable for short or noisy clips.
+
+Choose **Analyze delivery with AI** for advice on your next take. Your selected provider receives speech metrics and the original transcript (up to 20,000 characters). Audio stays on your device. Transcription may miss repetitions, so check the suggestions against the recording. The latest successful analysis is saved with the take and deleted with it.
+
+In either section, select **Review answer with AI**. The provider receives the vacancy, the selected question and your answer. For experience questions, it also receives linked cases and applied clarifications. **Answer review** shows mistakes with explanations, missing details and likely follow-up questions. Select a highlighted quote to find it in your answer.
+
+A successful review automatically saves the current answer and feedback. Edits to other answers remain drafts. Feedback opens next to the answer or below it in narrow windows. When you edit the answer, the open review stays visible and is marked as covering the previous version. Select **Show review** to reopen saved feedback. Request another review for the new version.
+
+Under **Likely follow-up questions**, select a question, enter up to 2,000 characters and choose **Review answer with AI**. The model sees the earlier questions and answers in that branch, reviews your latest reply and suggests more questions on the topic. Choose **Back one step** to explore another branch or **Previous questions and answers** to read the conversation.
+
+Each main question supports up to 32 replies across all branches. Reviewed replies are read-only and you can continue the conversation after restarting. Unsubmitted drafts stay in the current window until reviewed. Reviewing an unchanged main answer preserves completed branches. Saving or reviewing an edited main answer removes those branches.
 
 Open **Interview → HR screening** from a vacancy or application. Type notes or paste a transcript and choose **Save transcript** to keep it locally. **Analyze with AI** sends the text, vacancy title, and company to the configured provider for a summary, questions, agreements, feedback on your answers, and next steps.
+
+Open **Settings → AI and transcription → Call recording** on Linux, or select **Set up recording** if you cannot start a recording. CareerAssist checks the recording tools and audio devices automatically. On Ubuntu and Debian with `pkexec`, select **Install recording tools** to install the missing packages. Your system may ask for an administrator password. If the installer is unavailable, use the system package manager and select **Check again**.
 
 On Linux, **Record the call** in HR screening uses `ffmpeg` and `pactl` (from `pulseaudio-utils` on Ubuntu and Debian). It captures the microphone and all audio sent to the default output through PulseAudio or PipeWire's PulseAudio service. Tell the other participants before starting. **Stop and save recording** keeps the WAV in the application. You can transcribe or export it after restarting CareerAssist.
 
@@ -237,7 +274,7 @@ CareerAssist stores its SQLite database in your operating system’s user data d
 
 Use **Settings → General → Manage backups → Save a backup** to export a portable JSON file. Keep it with your private documents. It includes your profile, preferences, applications, history, document versions, vacancy chats and catalog links. Export call recordings separately with **Save WAV…**.
 
-> **Restoring a backup replaces the entire local collection and deletes saved call recordings.** Save a current backup and export your audio first. Select **Choose a backup to restore** and check the record counts before confirming. To add selected records to your collection, use [jobAssist JSON import](#import-experience).
+> **Restoring a backup replaces the entire local collection and deletes call recordings, rehearsal voice messages and recorded answers with their original transcripts.** Save a current backup and export your audio first. Select **Choose a backup to restore** and check the record counts before confirming. To add selected records to your collection, use [jobAssist JSON import](#import-experience).
 
 ## Command-line quickstart
 

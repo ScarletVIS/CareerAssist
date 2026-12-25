@@ -1,3 +1,4 @@
+import {vacancyContext} from "./vacancy-navigation.mjs";
 import {createAiDraft, createRewriteState, providerError} from "./ai-draft.mjs";
 import {readingView, readingButton} from "./document-reading.mjs";
 import {applicationMessage, mentionsSkill} from "./application-message.mjs";
@@ -162,7 +163,7 @@ export async function renderDocuments(vacancyId, ctx) {
   const canCreate = ctx.library.cases.length > 0 || (general && hasProfile);
   const header = el("div");
   header.append(el("h1", general ? t.general : t.documents));
-  if (job) header.append(el("p", [job.title, job.company].filter(Boolean).join(" · "), "page-context"));
+  if (job) header.append(vacancyContext({...job, id: vacancyId}, ctx));
   const back = button(ctx.backLabel ?? (general ? t.backProfile : t.back), ctx.back, "section-back");
   const choices = el("div", null, "actions page-actions");
   choices.append(button(general ? t.generalAction : t.tailoredAction, () => start("resume"), "primary"));

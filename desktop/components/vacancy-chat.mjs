@@ -1,3 +1,4 @@
+import {vacancyContext} from "./vacancy-navigation.mjs";
 import {bindProvider, createProviderFields, providerError} from "./ai-draft.mjs";
 import {readingButton} from "./document-reading.mjs";
 
@@ -14,13 +15,13 @@ function button(text, handler, cls) {
   return node;
 }
 
-export async function renderChat({id, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences, onReply}) {
+export async function renderChat({id, openVacancy, openCompany, library, lang, content, toolbar, invoke, isCurrent, back, backLabel, aiPreferences, onReply}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const job = library.vacancies.find(row => row.id === id) ?? await invoke("vacancy_job", {id});
   if (!job || !isCurrent()) return;
   const heading = tr("Чат по вакансии", "Vacancy chat");
   const header = el("div");
-  header.append(el("h1", heading), el("p", [job.title, job.company].filter(Boolean).join(" · "), "page-context"));
+  header.append(el("h1", heading), vacancyContext({...job, id}, {openVacancy, openCompany}));
   toolbar.replaceChildren(button(backLabel ?? tr("К вакансиям", "Back to vacancies"), back, "section-back"), header);
   const provider = createProviderFields(lang);
   const history = el("section", null, "vacancy-chat-history");

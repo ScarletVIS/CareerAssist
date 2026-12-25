@@ -120,7 +120,7 @@
   overflow-wrap: anywhere;
   user-select: text;
 }
-.token-usage { grid-column: 1 / -1; }
+.token-usage, .settings-recording { grid-column: 1 / -1; }
 .token-usage .actions { justify-content: space-between; }
 .token-usage .actions h2 { margin: 0; }
 .token-usage p { margin: .75rem 0 0; font-size: .88rem; color: var(--sub); }
@@ -187,16 +187,18 @@
 .settings-section .workspace-form p{margin:0;color:var(--sub);font-size:.9rem}
 .settings-section .workspace-form>button{justify-self:start}
 .settings-section .workspace-form [role=status]:empty{display:none}
-.settings-jobassist .workspace-form .workspace-error{color:var(--error)}
+.settings-jobassist .workspace-form .workspace-error,.settings-recording .workspace-form .workspace-error{color:var(--error)}
 .settings-legacy-jobassist strong,.settings-section .workspace-form .codex-account,.gmail-account{overflow-wrap:anywhere}
 .settings-appearance>.workspace-form{grid-template-columns:repeat(2,minmax(0,1fr));gap:.8rem 1rem}
 @container (min-width: 46rem) {
   .settings-connections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-platforms { grid-column: 1 / -1; }
   .settings-platforms > .workspace-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .settings-ai:has(> .settings-section:nth-child(2):not([hidden])) {
+  .settings-ai:has(> .settings-section:not([hidden]) #settings-whisper-title) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .settings-recording .workspace-form { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .settings-recording .workspace-error { grid-column: 1 / -1; }
   .settings-appearance {
     display: grid;
     grid-template-columns: minmax(10rem, 1fr) minmax(0, 2fr);

@@ -1,14 +1,14 @@
 use super::{
     MAX_SAFE_ID, Result, application_replies, catalog, chat, documents, experience, fit, intake,
     interview::{self, screening},
-    telegram_channels, vacancy_analysis, vacancy_inbox,
+    rehearsal, telegram_channels, vacancy_analysis, vacancy_inbox,
     workspace::{self, Application, Profile},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +49,8 @@ struct Backup {
         skip_serializing_if = "Vec::is_empty"
     )]
     interview_screenings: Vec<screening::Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rehearsals: Vec<rehearsal::Snapshot>,
     documents: Vec<documents::Document>,
     tracker: workspace::TrackerDetails,
     fit: fit::BackupFit,
@@ -159,6 +161,7 @@ impl Backup {
                 vacancy_inbox: None,
                 interview_preparations: Vec::new(),
                 interview_screenings: Vec::new(),
+                rehearsals: Vec::new(),
                 documents: Vec::new(),
                 tracker: Default::default(),
                 fit: Default::default(),
@@ -256,6 +259,10 @@ impl Backup {
             return Err("Ошибка структуры резервной копии: interviewScreenings.".into());
         }
         screening::validate_snapshot(&self.interview_screenings, &tracked)?;
+        if self.version < 16 && !self.rehearsals.is_empty() {
+            return Err("Ошибка структуры резервной копии: rehearsals.".into());
+        }
+        rehearsal::validate_snapshot(&self.rehearsals, &vacancy_ids)?;
         if self.version < 12
             && (!self.application_replies.is_empty() || self.vacancy_inbox.is_some())
         {
@@ -364,6 +371,7 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
     let applications = workspace::list_applications(&tx)?;
     let interview_preparations = interview::snapshot(&tx)?;
     let interview_screenings = screening::snapshot(&tx)?;
+    let rehearsals = rehearsal::snapshot(&tx)?;
     let application_replies = application_replies::list(&tx)?;
     let inbox = vacancy_inbox::snapshot(&tx)?;
     let vacancy_inbox = (!inbox.is_empty()).then_some(inbox);
@@ -429,6 +437,7 @@ pub(crate) fn export(conn: &mut Connection) -> Result<String> {
         vacancy_inbox,
         interview_preparations,
         interview_screenings,
+        rehearsals,
         documents,
         tracker,
         fit,
@@ -509,6 +518,7 @@ pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     }
     interview::restore(&tx, &backup.interview_preparations)?;
     screening::restore(&tx, &backup.interview_screenings)?;
+    rehearsal::restore(&tx, &backup.rehearsals)?;
     application_replies::restore(&tx, &backup.application_replies)?;
     if let Some(inbox) = &backup.vacancy_inbox {
         vacancy_inbox::restore(&tx, inbox)?;

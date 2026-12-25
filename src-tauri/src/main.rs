@@ -281,6 +281,12 @@ fn main() {
                 && window.label() == "main"
             {
                 api.prevent_close();
+                if window
+                    .state::<interview::recording::Recordings>()
+                    .voice_active()
+                {
+                    return;
+                }
                 if !tray::hide_window(window) {
                     window.app_handle().exit(0);
                 }
@@ -388,12 +394,34 @@ fn main() {
             vacancy_chat::chat_send,
             vacancy_chat::chat_clear,
             interview::interview_get,
+            interview::takes::interview_take_save,
+            interview::takes::interview_take_audio,
+            interview::takes::interview_take_delete,
+            interview::delivery::interview_take_metrics,
+            interview::delivery::interview_take_analyze,
+            interview::rehearsal::rehearsal_list,
+            interview::rehearsal::rehearsal_get,
+            interview::rehearsal::rehearsal_send,
+            interview::rehearsal::rehearsal_bookmark,
+            interview::rehearsal::rehearsal_delete,
+            interview::rehearsal::rehearsal_audio,
+            interview::recording::voice::rehearsal_voice_start,
+            interview::recording::voice::rehearsal_voice_pause,
+            interview::recording::voice::rehearsal_voice_running,
+            interview::recording::voice::rehearsal_voice_resume,
+            interview::recording::voice::rehearsal_voice_finish,
+            interview::recording::voice::rehearsal_voice_cancel,
+            interview::recording::voice::rehearsal_voice_transcribe,
             interview::interview_generate,
             interview::interview_refine,
+            interview::review::interview_review,
+            interview::review::interview_review_follow_up,
             interview::interview_save,
             interview::screening::interview_screening_save,
             interview::screening::interview_screening_analyze,
             interview::recording::interview_recording_get,
+            interview::recording::setup::interview_recording_setup,
+            interview::recording::setup::interview_recording_install,
             interview::recording::interview_recording_start,
             interview::recording::interview_recording_stop,
             interview::recording::interview_recording_transcribe,

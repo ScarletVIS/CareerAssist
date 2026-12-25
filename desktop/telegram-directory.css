@@ -44,7 +44,7 @@
   overflow-wrap: anywhere;
   text-decoration: none;
 }
-.directory-channel a:hover { text-decoration: underline; }
+.directory-channel a:is(:hover, :focus-visible) { text-decoration-line: underline; }
 .directory-channel-phrases { display: grid; gap: .45rem; }
 .directory-channel-phrases textarea { resize: vertical; }
 .directory-channel-phrases small { font-weight: 400; }

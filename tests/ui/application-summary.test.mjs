@@ -124,7 +124,8 @@ test("recovers a failed load and opens an application directly from the weekly l
   const opened = [];
   let failed = true;
   await renderApplicationSummary({...ui, lang: "en", back() {}, isCurrent: () => true,
-    openApplication: id => opened.push(id),
+    openVacancy: id => opened.push(["vacancy", id]), openCompany: name => opened.push(["company", name]),
+    openInterview: id => opened.push(["interview", id]),
     invoke: async command => {
       if (failed && command === "tracker_details") throw new Error("Try again");
       return {
@@ -137,8 +138,11 @@ test("recovers a failed load and opens an application directly from the weekly l
   failed = false;
   await ui.find(node => node.textContent === "Retry loading summary").onclick();
   assert.ok(ui.find(node => node.textContent === "1 of 1 responded"));
-  ui.find(node => node.tag === "button" && node.textContent === "Role 3 · Studio").onclick();
-  assert.deepEqual(opened, [3]);
+  const title = ui.find(node => node.tag === "button" && node.textContent === "Role 3");
+  title.onclick();
+  ui.find(node => node.tag === "button" && node.textContent === "Studio").onclick();
+  ui.find(node => node.attributes["aria-label"]?.startsWith("Interview · Role 3 ·")).onclick();
+  assert.deepEqual(opened, [["vacancy", 3], ["company", "Studio"], ["interview", 3]]);
 });
 
 test("Home compares current application statuses and links to collection and source sections", async t => {

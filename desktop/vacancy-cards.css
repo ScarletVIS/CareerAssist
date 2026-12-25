@@ -389,7 +389,6 @@ button.vacancy-skill-chip[data-matched]:hover,
 @container (max-width: 52rem) {
   .vacancy-detail-layout { grid-template-columns: minmax(0, 1fr); }
 }
-#toolbar .vacancy-identity h1[tabindex="-1"]:focus { outline: none; }
 .vacancy-card-full .vacancy-skills-heading h2, .vacancy-full-description h2 { font-size: 1rem; }
 .vacancy-full-description p { margin-top: .35rem; white-space: pre-wrap; }
 .vacancy-full-description small { display: block; margin-top: .35rem; }
@@ -424,4 +423,12 @@ button.vacancy-skill-chip[data-matched]:hover,
   color: var(--accent);
   font-size: .8rem;
   font-weight: 600;
+}
+
+:is(.vacancy-list, .vacancy-card-preview) .vacancy-name-link {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  outline-offset: -2px;
 }

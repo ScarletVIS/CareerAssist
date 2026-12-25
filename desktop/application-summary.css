@@ -90,6 +90,7 @@
 }
 
 .application-summary-list li {
+  position: relative;
   display: grid;
   gap: .16rem;
   justify-items: start;
@@ -109,6 +110,21 @@
 .application-summary button.application-summary-link:hover {
   background: var(--pale);
 }
+
+.application-summary-interview:enabled:active { filter: none; }
+.application-summary-list .page-context { margin: 0; color: var(--accent); font-weight: 630; }
+.application-summary-list .vacancy-name-link { position: relative; z-index: 1; }
+.application-summary button.application-summary-interview {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  font-size: .82rem;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.application-summary-interview::after { content: ""; position: absolute; inset: 0; }
+.application-summary-interview:is(:hover, :focus-visible) { text-decoration: underline; }
 
 .application-summary-list small,
 .application-summary-sources div {

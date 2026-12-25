@@ -1,0 +1,286 @@
+/* Keep the composer on screen while the history and conversation scroll independently. */
+main:has(.rehearsal-view:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+  padding-block: min(1rem, var(--page-gutter));
+}
+main:has(.rehearsal-view:not([hidden])) #toolbar {
+  gap: .35rem .8rem;
+  margin-block-end: .8rem;
+}
+main:has(.rehearsal-view:not([hidden])) #content,
+.interview-preparation:has(.rehearsal-view:not([hidden])) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 0;
+  min-height: 0;
+}
+.rehearsal-view {
+  --rehearsal-gutter: clamp(.85rem, 2vw, 1.7rem);
+  --rehearsal-measure: 48rem;
+  container-type: inline-size;
+  display: flex;
+  flex: 1 0 21rem;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  background: var(--panel);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.rehearsal-icon {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  order: -1;
+}
+.rehearsal-heading, .rehearsal-header, .rehearsal-tools, .rehearsal-voice {
+  display: flex;
+  gap: .6rem;
+  align-items: center;
+  min-width: 0;
+}
+.rehearsal-heading { justify-content: space-between; }
+.rehearsal-history button, .rehearsal-header button, .rehearsal-tools button,
+.rehearsal-voice button, .rehearsal-topics button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .48rem;
+  color: var(--sub);
+  background: transparent;
+  border-color: transparent;
+  font-size: .84rem;
+  font-weight: 550;
+}
+.rehearsal-view button.rehearsal-compact { display: none; }
+.rehearsal-history {
+  display: flex;
+  flex-direction: column;
+  gap: .95rem;
+  flex: 0 0 clamp(13.5rem, 22%, 18rem);
+  min-width: 0;
+  padding: 1rem .8rem;
+  background: var(--inset);
+  border-inline-end: 1px solid var(--line);
+  overflow-y: auto;
+}
+.rehearsal-history h2, .rehearsal-header h2 { font-size: 1rem; }
+.rehearsal-history h2 { padding-inline-start: .4rem; }
+.rehearsal-history .rehearsal-new { color: var(--accent); border-color: var(--control-line); padding: .62rem .3rem; }
+.rehearsal-sessions h3, .rehearsal-sessions p {
+  font-size: .8rem;
+  font-weight: 500;
+  margin: 1rem .5rem .45rem;
+  color: var(--sub);
+}
+.rehearsal-sessions > :first-child { margin-top: 0; }
+.rehearsal-sessions button, .rehearsal-topics button {
+  width: 100%;
+  margin-block-end: .2rem;
+  padding: .65rem .55rem;
+  justify-content: start;
+  align-items: start;
+  text-align: start;
+  color: var(--ink);
+}
+.rehearsal-sessions button span, .rehearsal-topics button span { min-width: 0; }
+.rehearsal-sessions small, .rehearsal-topics small, .rehearsal-reader small {
+  font-size: .77rem;
+  font-weight: 400;
+  color: var(--sub);
+}
+.rehearsal-sessions small { display: block; margin-top: .3rem; }
+.rehearsal-sessions button[aria-current=true], .rehearsal-topics button[aria-current=true] {
+  color: var(--accent);
+  background: var(--active);
+  font-weight: 650;
+}
+.rehearsal-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(8rem, 1fr) auto;
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+.rehearsal-header {
+  padding: .7rem var(--rehearsal-gutter);
+  border-bottom: 1px solid var(--line);
+}
+.rehearsal-header h2 {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.rehearsal-header .rehearsal-map-button {
+  background: var(--button);
+  color: var(--ink);
+  border-color: var(--control-line);
+}
+.rehearsal-map-button span {
+  font-size: .8rem;
+  border-inline-start: 1px solid var(--control-line);
+  padding-inline-start: .55rem;
+}
+.rehearsal-map-button span, .rehearsal-map-button svg { color: var(--accent); }
+.rehearsal-header .rehearsal-delete { padding: .5rem; }
+.rehearsal-header .rehearsal-delete:enabled:hover { color: var(--error); }
+.rehearsal-body {
+  overflow-y: auto;
+  min-width: 0;
+  padding: 1.2rem var(--rehearsal-gutter);
+  scrollbar-width: thin;
+}
+.rehearsal-body:focus-visible { outline-offset: -3px; }
+.rehearsal-bottom {
+  width: min(100%, var(--rehearsal-measure) + 2 * var(--rehearsal-gutter));
+  margin-inline: auto;
+  padding: .55rem var(--rehearsal-gutter) .8rem;
+}
+.rehearsal-feed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.3rem;
+  max-width: var(--rehearsal-measure);
+  margin-inline: auto;
+  font-size: .94rem;
+}
+.rehearsal-feed p, .rehearsal-reader p { white-space: pre-wrap; }
+.rehearsal-feed strong {
+  font-size: .83rem;
+  font-weight: 620;
+  color: var(--accent);
+}
+.rehearsal-user {
+  justify-self: end;
+  max-width: 85%;
+  padding: .7rem .95rem;
+  border-radius: var(--radius-panel) var(--radius-panel) .25rem var(--radius-panel);
+  background: var(--pale);
+  font-size: .9rem;
+}
+.rehearsal-voice {
+  color: var(--accent);
+  font-size: .84rem;
+  margin-bottom: .35rem;
+  font-variant-numeric: tabular-nums;
+}
+.rehearsal-voice > :not(.rehearsal-wave) { flex: none; white-space: nowrap; }
+.rehearsal-voice strong { margin-inline-start: auto; }
+.rehearsal-voice button {
+  color: var(--accent);
+  padding: .2rem .35rem;
+  border-color: var(--control-line);
+}
+.rehearsal-wave {
+  min-width: 0;
+  flex: 1 1 10rem;
+  max-width: 12rem;
+  height: 1.4rem;
+  background: repeating-linear-gradient(to right, currentColor 0 3px, transparent 3px 6px);
+  clip-path: polygon(0 38%, 7% 20%, 12% 34%, 17% 3%, 23% 26%, 30% 10%, 36% 39%, 46% 4%,
+    54% 34%, 67% 17%, 75% 32%, 87% 3%, 92% 27%, 100% 33%, 100% 62%, 89% 92%, 81% 70%,
+    72% 92%, 64% 70%, 58% 84%, 51% 59%, 45% 96%, 35% 62%, 30% 78%, 24% 68%, 18% 99%, 6% 74%, 0 62%);
+}
+.rehearsal-assistant {
+  display: flex;
+  gap: .8rem;
+  align-items: start;
+  max-width: 45rem;
+}
+.rehearsal-assistant > div { display: grid; gap: .4rem; min-width: 0; }
+.rehearsal-assistant p:empty { display: none; }
+.rehearsal-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  color: var(--accent);
+  background: var(--active);
+  border-radius: var(--radius-control);
+}
+.rehearsal-avatar svg { width: 1.3rem; height: 1.3rem; }
+.rehearsal-question { font-weight: 600; }
+.rehearsal-suggestion {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: .8rem;
+  font-size: .9rem;
+}
+.rehearsal-tools { flex-wrap: wrap; gap: .25rem; margin-inline-start: -.45rem; }
+.rehearsal-tools button { padding: .3rem .45rem; font-size: .79rem; }
+.rehearsal-tools button:hover:enabled { color: var(--accent); }
+
+.rehearsal-map { width: min(94vw, 56rem); overflow-wrap: anywhere; }
+.rehearsal-map h2 { font-size: 1.2rem; }
+.rehearsal-map-content { margin-top: 1rem; }
+.rehearsal-map-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 34%) minmax(0, 1fr);
+  gap: 1.5rem;
+}
+.rehearsal-topics { margin-top: .6rem; max-height: 54vh; overflow-y: auto; }
+.rehearsal-reader {
+  display: grid;
+  align-content: start;
+  gap: .85rem;
+  max-height: calc(54vh + 3rem);
+  padding: .3rem;
+  overflow-y: auto;
+}
+.rehearsal-reader details { font-size: .92rem; color: var(--sub); }
+.rehearsal-reader details p { margin-top: .45rem; }
+
+@container (max-width: 46rem) {
+  .rehearsal-view button.rehearsal-compact { display: inline-flex; }
+  .rehearsal-history { flex-basis: 100%; border: 0; }
+  .rehearsal-view:not([data-history=true]) .rehearsal-history,
+  .rehearsal-view[data-history=true] .rehearsal-panel { display: none; }
+  .rehearsal-header { padding: .6rem; gap: .25rem; flex-wrap: wrap; }
+  .rehearsal-header button { padding-inline: .4rem; }
+  .rehearsal-user { max-width: 92%; }
+  .rehearsal-assistant { gap: .55rem; }
+}
+@container (max-width: 32rem) {
+  .rehearsal-avatar { display: none; }
+}
+@container (max-width: 29rem) {
+  .rehearsal-header h2 { order: -1; flex-basis: 100%; padding-inline: .4rem; }
+  .rehearsal-header .rehearsal-map-button { margin-inline-start: auto; }
+}
+@media (max-height: 700px) {
+  main:has(.rehearsal-view:not([hidden])) { padding-block: .6rem; }
+  main:has(.rehearsal-view:not([hidden])) #toolbar:has(> .section-back) {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: .5rem;
+    margin-block-end: .5rem;
+  }
+  main:has(.rehearsal-view:not([hidden])) #toolbar > .section-back { grid-column: 1; }
+  main:has(.rehearsal-view:not([hidden])) #toolbar h1 { font-size: 1.2rem; }
+  main:has(.rehearsal-view:not([hidden])) .page-context {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .interview-preparation:has(.rehearsal-view:not([hidden])) { gap: .5rem; }
+  .interview-preparation:has(.rehearsal-view:not([hidden])) .view-switch button {
+    font-size: .8rem;
+    padding-inline: .45rem;
+  }
+  .rehearsal-feed { gap: .9rem; }
+  .rehearsal-body { padding-block: .8rem; }
+  .rehearsal-header { padding-block: .4rem; }
+}
+@media (forced-colors: active) {
+  .rehearsal-view button[aria-current=true] { border-color: Highlight; }
+  .rehearsal-user { border: 1px solid CanvasText; }
+}

@@ -1,0 +1,64 @@
+.interview-dictation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  font-weight: 400;
+}
+.interview-dictation button {
+  padding: .35rem .65rem;
+  font-size: .85rem;
+}
+.interview-dictation small {
+  overflow-wrap: anywhere;
+  font-size: .8rem;
+}
+.interview-dictation small:empty { display: none; }
+.interview-dictation .dictation-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 0;
+  color: var(--accent);
+  background: var(--active);
+}
+.dictation-toggle::before {
+  content: "";
+  width: 1.2rem;
+  height: 1.2rem;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Crect x='9' y='2' width='6' height='13' rx='3'/%3E%3Cpath d='M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.dictation-time {
+  font-size: .85rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--warning);
+}
+.dictation-time::before {
+  content: "";
+  display: inline-block;
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  margin-inline-end: .4rem;
+  background: currentColor;
+}
+.interview-dictation .dictation-toggle[data-recording=true] {
+  background: color-mix(in srgb, var(--error) 15%, var(--panel));
+  border-color: var(--error);
+  color: var(--error);
+}
+.dictation-toggle[data-recording=true]::before {
+  mask: none;
+  border-radius: .13rem;
+  width: .85rem;
+  height: .85rem;
+}
+@media (forced-colors: active) {
+  .dictation-toggle::before { forced-color-adjust: none; color: ButtonText; }
+}

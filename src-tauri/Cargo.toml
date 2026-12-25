@@ -1,6 +1,6 @@
 [package]
 name = "careerassist-desktop"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 description = "Личный рабочий стол для поиска работы"
 authors = ["CareerAssist contributors"]

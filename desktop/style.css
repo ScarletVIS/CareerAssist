@@ -14,7 +14,6 @@
   --field: #fff;
   --control-line: #b8c9c1;
   --field-line: #788f84;
-  --focus: #328774;
   --button: #f6f8f7;
   --primary: #146556;
   --primary-ink: #fff;
@@ -61,7 +60,6 @@
   --field: #172125;
   --control-line: #465b5e;
   --field-line: #708986;
-  --focus: #8de3c5;
   --button: #243034;
   --primary: #91dbc1;
   --primary-ink: #102a21;
@@ -94,7 +92,6 @@
     --field: #172125;
     --control-line: #465b5e;
     --field-line: #708986;
-    --focus: #8de3c5;
     --button: #243034;
     --primary: #91dbc1;
     --primary-ink: #102a21;
@@ -267,7 +264,6 @@ button:enabled:active { filter: brightness(.94); }
     to { opacity: 1; transform: translateY(0); }
   }
 }
-button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 main {
   min-width: 0;
   padding: var(--page-gutter);
@@ -351,6 +347,30 @@ input:not([type=checkbox]):not([type=radio]):not([type=file]), select { min-heig
 textarea { line-height: 1.5; }
 input:hover,textarea:hover,select:hover{border-color:var(--field-line)}
 input::placeholder,textarea::placeholder{color:var(--sub);opacity:1}
+
+/* Text controls use their own border. Keep a separate keyboard cue for
+   actions, including headings focused after navigation. */
+:is(input, textarea, select):not(:where([type=checkbox], [type=radio])):focus {
+  outline: none;
+  border-color: var(--sub);
+}
+:where(button, a, summary, input, [tabindex]):focus:not(:focus-visible) { outline: none; }
+:where([tabindex], input[type=checkbox], input[type=radio]):focus-visible {
+  outline: 1px solid var(--sub);
+  outline-offset: 2px;
+}
+:is(button, a, summary, h1, h2, h3, h4, h5, h6):focus-visible {
+  outline: none;
+  text-decoration: underline 1px;
+  text-underline-offset: .22em;
+}
+:is(button, a):where(:empty, :has(> svg:only-child)):focus-visible {
+  outline: 1px solid var(--sub);
+  outline-offset: -2px;
+  text-decoration: none;
+}
+a:focus-visible { text-decoration-thickness: 2px; }
+
 input[type=checkbox] {
   appearance: none;
   display: inline-grid;
@@ -384,6 +404,7 @@ select {
   background-repeat: no-repeat;
 }
 @media (forced-colors: active) {
+  :root :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   select { appearance: auto; background-image: none; }
   input[type=checkbox] { appearance: auto; }
   input[type=checkbox]:checked::before { content: none; }
@@ -482,7 +503,7 @@ a{color:var(--accent);text-underline-offset:3px}
   font-size: .9375rem;
   line-height: 1.55;
 }
-#update-notes:focus-visible { outline: 2px solid var(--focus); outline-offset: -3px; }
+#update-notes:focus-visible { outline-offset: -3px; }
 #update-notes h3 { font-size: 1.075rem; }
 #update-notes h3:not(:first-child) { margin-top: 1.5rem; }
 #update-notes :where(ul) { padding-left: 1.2rem; margin: 0; }
@@ -543,3 +564,23 @@ details[open] > summary::after { background-size: .66rem 1.5px, 0 0; }
 #case-context,#case-reflection{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 .8rem}
 #case-context label:last-child{grid-column:1/-1}
 #case-context select{display:block}
+
+button.vacancy-name-link, #toolbar button.vacancy-name-link {
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+}
+button.vacancy-name-link:is(:hover, :focus-visible),
+#toolbar button.vacancy-name-link:is(:hover, :focus-visible) {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: .16em;
+}

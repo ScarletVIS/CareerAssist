@@ -19,6 +19,9 @@ use tokio::{
     process::{Child, Command},
 };
 
+pub(crate) mod setup;
+pub(crate) mod voice;
+
 const UNSUPPORTED: &str = "Запись с микрофона и системного выхода доступна в Linux с PulseAudio или PipeWire-Pulse. / Recording the microphone and system output is available on Linux with PulseAudio or PipeWire-Pulse.";
 const FFMPEG_REQUIRED: &str = "Для записи установите FFmpeg с поддержкой PulseAudio. / Install FFmpeg with PulseAudio support to record.";
 const PULSE_REQUIRED: &str = "Для записи нужен pactl и работающий PulseAudio или PipeWire-Pulse. / Recording requires pactl and a running PulseAudio or PipeWire-Pulse server.";
@@ -89,6 +92,7 @@ enum Operation {
         interrupted: bool,
     },
     Transcribing(i64),
+    Voice(voice::Voice),
 }
 
 struct Session {
@@ -133,6 +137,8 @@ impl Session {
             Operation::Transcribing(recording_id) => {
                 (Phase::Transcribing, false, Some(recording_id))
             }
+            // A voice draft uses the same exclusive slot but isn't a call recording.
+            Operation::Voice(_) => (Phase::Idle, false, None),
         }
     }
 }
@@ -152,7 +158,13 @@ impl Recordings {
         operation: Operation,
         spawn: impl FnOnce(&TempDir) -> Result<Option<Child>, String>,
     ) -> Result<(u64, Arc<TempDir>), String> {
-        let files = Arc::new(tempfile::tempdir().map_err(|_| RECORDING_FILES)?);
+        let mut directory = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            directory.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let files = Arc::new(directory.tempdir().map_err(|_| RECORDING_FILES)?);
         self.with_state(|state| {
             if state.closing || state.session.is_some() {
                 return Err(RECORDING_BUSY.into());
@@ -543,18 +555,38 @@ async fn transcribe(
     files: Arc<TempDir>,
     programs: (PathBuf, PathBuf),
 ) -> Result<String, String> {
-    let wav_file = wav(&files);
-    let input = wav_file.clone();
-    let mut whisper_command = command(&programs.0);
-    whisper::prepare_command(&app, &programs.0, &mut whisper_command);
+    let input = wav(&files);
+    let db_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut file = fs::File::create(input).map_err(|_| RECORDING_FILES)?;
-        with_db(app.state::<Mutex<Connection>>(), |conn| {
+        with_db(db_app.state::<Mutex<Connection>>(), |conn| {
             interview_audio::copy_to(conn, vacancy_id, recording_id, &mut file)
         })
     })
     .await
     .map_err(|_| RECORDING_FILES)??;
+    transcribe_file(
+        &app,
+        recordings,
+        sequence,
+        &files,
+        programs,
+        Duration::from_secs(7200),
+    )
+    .await
+}
+
+async fn transcribe_file(
+    app: &AppHandle,
+    recordings: &Recordings,
+    sequence: u64,
+    files: &TempDir,
+    programs: (PathBuf, PathBuf),
+    timeout: Duration,
+) -> Result<String, String> {
+    let wav_file = wav(files);
+    let mut whisper_command = command(&programs.0);
+    whisper::prepare_command(app, &programs.0, &mut whisper_command);
     let basename = files.path().join("transcript");
     let output = basename.with_extension("txt");
     recordings.with_session(sequence, |session| {
@@ -571,13 +603,7 @@ async fn transcribe(
         );
         Ok(())
     })?;
-    let status = wait_for_process(
-        recordings,
-        sequence,
-        Duration::from_secs(7200),
-        TRANSCRIBE_FAILED,
-    )
-    .await?;
+    let status = wait_for_process(recordings, sequence, timeout, TRANSCRIBE_FAILED).await?;
     if !status.success() {
         return Err(TRANSCRIBE_FAILED.into());
     }

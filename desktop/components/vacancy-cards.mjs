@@ -1,3 +1,4 @@
+import {nameLink} from "./vacancy-navigation.mjs";
 import {linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
 import {appendHimalayasLink} from "./himalayas-view.mjs";
 import {directoryIcon} from "./directory-icon.mjs";
@@ -155,7 +156,7 @@ export function appliedBadge(lang) {
   return badge;
 }
 
-function vacancyIdentity(item, lang, open) {
+function vacancyIdentity(item, lang, open, openCompany) {
   const t = key => text(lang, key);
   const title = node(open ? "h2" : "h1", open ? null : item.title);
   title.id = `vacancy-title-${item.id}`;
@@ -172,6 +173,9 @@ function vacancyIdentity(item, lang, open) {
   identity.append(title);
   if (item.company || !open) {
     const company = node("p", item.company || t("vacancyNoCompany"));
+    if (item.company?.trim() && openCompany) {
+      company.replaceChildren(nameLink(item.company, () => openCompany(item.company)));
+    }
     if (item.company) company.title = item.company;
     identity.append(company);
   }
@@ -179,8 +183,8 @@ function vacancyIdentity(item, lang, open) {
   return {identity, title};
 }
 
-export function vacancyHeading(item, lang) {
-  return vacancyIdentity(item, lang).identity;
+export function vacancyHeading(item, lang, openCompany) {
+  return vacancyIdentity(item, lang, null, openCompany).identity;
 }
 
 function vacancyScore(item, t) {
@@ -291,7 +295,7 @@ export function vacancyCards(items, options) {
   const grid = node("div", null, "vacancy-grid");
   for (const item of items) {
     const card = node("article", null, "vacancy-card vacancy-card-preview");
-    const {identity, title} = vacancyIdentity(item, lang, open);
+    const {identity, title} = vacancyIdentity(item, lang, open, options.openCompany);
     card.setAttribute("aria-labelledby", title.id);
     card.append(identity);
     if (item.salaryMin != null || item.salary != null) card.append(previewPay(item, lang));
@@ -335,7 +339,7 @@ export function vacancyList(items, options) {
   for (const item of items) {
     const row = node("tr");
     row.setAttribute("role", "row");
-    const {identity} = vacancyIdentity(item, lang, open);
+    const {identity} = vacancyIdentity(item, lang, open, options.openCompany);
     const summary = node("td");
     summary.setAttribute("role", "cell");
     summary.append(identity);

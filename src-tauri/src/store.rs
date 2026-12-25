@@ -22,6 +22,7 @@ pub(crate) mod letter_cases;
 pub(crate) mod linkedin_searches;
 pub(crate) mod profile_context;
 pub(crate) mod publications;
+pub(crate) mod rehearsal;
 mod report;
 pub(crate) mod scheduled_sources;
 mod skills;
@@ -45,7 +46,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 43;
+const SCHEMA_VERSION: i64 = 46;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -91,6 +92,15 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 43 {
         tx.execute_batch(include_str!("schema-v43.sql"))?;
+    }
+    if version < 44 {
+        tx.execute_batch(include_str!("schema-v44.sql"))?;
+    }
+    if version < 45 {
+        tx.execute_batch(include_str!("schema-v45.sql"))?;
+    }
+    if version < 46 {
+        tx.execute_batch(include_str!("schema-v46.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -267,7 +277,11 @@ fn open_v20_fixture(path: &Path) -> Connection {
 #[cfg(test)]
 fn drop_v40_tables(conn: &Connection) {
     conn.execute_batch(
-        "DROP TRIGGER clear_external_review;
+        "DROP TABLE interview_take;
+         DROP TABLE rehearsal_audio;
+         DROP TABLE rehearsal_turn;
+         DROP TABLE rehearsal_session;
+         DROP TRIGGER clear_external_review;
          DROP TRIGGER clear_telegram_review;
          DROP TRIGGER reset_external_reviews;
          DROP TRIGGER reset_telegram_reviews;

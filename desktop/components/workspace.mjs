@@ -17,7 +17,7 @@ const labels = {
     empty: "Пока нет откликов", first: "Добавьте отклик и укажите, что нужно сделать дальше.",
     dueDate: "Срок следующего действия", overdue: "Просрочено", today: "Сегодня",
     upcoming: "Предстоит", closedApplications: "Закрытые отклики", agenda: "Задачи по откликам",
-    applicationDetails: "Детали отклика", editApplication: "Изменить отклик", openVacancy: "Открыть вакансию",
+    applicationDetails: "Детали отклика", editApplication: "Изменить отклик",
     history: "История отклика", documents: "Документы", openInterview: "Собеседование", noHistory: "Изменений пока нет.",
     sentDocuments: "Отправленные документы",
     markReply: "Отметить ответ работодателя",
@@ -39,7 +39,7 @@ const labels = {
     empty: "No applications yet", first: "Add an application and record what you plan to do next.",
     dueDate: "Next action due", overdue: "Overdue", today: "Today",
     upcoming: "Upcoming", closedApplications: "Closed applications", agenda: "Application tasks",
-    applicationDetails: "Application details", editApplication: "Edit application", openVacancy: "Open vacancy",
+    applicationDetails: "Application details", editApplication: "Edit application",
     history: "Application history", documents: "Documents", openInterview: "Interview", noHistory: "No changes recorded yet.",
     sentDocuments: "Sent documents",
     markReply: "Record employer reply",
@@ -216,6 +216,8 @@ function agendaDate(date, status, now, formatters, text) {
 function historyList(entries, item, ctx, text) {
   const log = element("details", null, "application-history");
   log.append(element("summary", text.history));
+  if (ctx.openDocuments) log.append(action(text.documents,
+    () => ctx.openDocuments(item.vacancyId), "application-link"));
   if (!entries.length) {
     log.append(element("p", text.noHistory));
     return log;
@@ -227,7 +229,7 @@ function historyList(entries, item, ctx, text) {
       const entry = element("li", when + " · ");
       const label = text.sent + " #" + version.id + " · " + text[version.kind];
       entry.append(ctx.openDocuments
-        ? action(label, () => ctx.openDocuments(item.vacancyId, version.id))
+        ? action(label, () => ctx.openDocuments(item.vacancyId, version.id), "application-link")
         : element("span", label));
       list.append(entry);
     } else {
@@ -339,7 +341,7 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
       editor.hidden = true;
       agenda.hidden = false;
       tools.actions.hidden = false;
-      (trigger?.isConnected ? trigger : rows.get(view.id) ?? addButton)?.focus();
+      (trigger?.isConnected ? trigger : rows.get(view.id)?.selector ?? addButton)?.focus();
     }
     const form = element("form", null, "workspace-form");
     editor.append(element("h2", existing ? text.editApplication : text.newApplication), form);
@@ -381,14 +383,40 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     for (const entry of item.threads) inspector.append(threadDetails(ctx, hh, entry));
   }
 
-  function renderInspector(item, now) {
+  // A site-only conversation has no local vacancy to navigate to.
+  function jobLinks(item) {
     const job = item.job;
+    const local = item.external ? jobs.get(job.vacancyId) : job;
+    const openJob = item.external && ctx.openHhVacancy
+      ? () => ctx.openHhVacancy(local.id, item.key)
+      : ctx.openVacancy && (() => ctx.openVacancy(local.id));
+    function link(label, open) {
+      if (!local || !open) return element("span", label);
+      return action(label, () => {
+        view.id = item.key;
+        open();
+      }, "application-link");
+    }
+    return {
+      title: link(job.title, openJob),
+      company: job.company && link(job.company, ctx.openCompany && local?.company
+        && (() => ctx.openCompany(local.company))),
+    };
+  }
+
+  function renderInspector(item, now) {
     const heading = element("div", null, "application-inspector-heading");
     const identity = element("div", null, "application-identity");
-    inspectorHeading = element("h2", job.title);
+    const links = jobLinks(item);
+    inspectorHeading = element("h2");
+    inspectorHeading.append(links.title);
     inspectorHeading.tabIndex = -1;
     identity.append(inspectorHeading);
-    if (job.company) identity.append(element("p", job.company, "company"));
+    if (links.company) {
+      const company = element("p", null, "company");
+      company.append(links.company);
+      identity.append(company);
+    }
     heading.append(identity);
     if (item.external) {
       inspectorDate = null;
@@ -399,8 +427,6 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         const actions = element("div", null, "actions");
         const add = action(text.newApplication, () => openForm(null, add, local), "primary");
         actions.append(add);
-        if (ctx.openHhVacancy) actions.append(action(text.openVacancy,
-          () => ctx.openHhVacancy(local.id, entry.externalId)));
         inspector.append(actions);
       }
       showThreads(item);
@@ -425,7 +451,7 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         documents.append(element("h3", text.sentDocuments));
         for (const version of recent) {
           documents.append(action(`${text[version.kind]} · #${version.id}`,
-            () => ctx.openDocuments(item.vacancyId, version.id)));
+            () => ctx.openDocuments(item.vacancyId, version.id), "application-link"));
         }
         inspector.append(documents);
       }
@@ -433,9 +459,6 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     const actions = element("div", null, "actions");
     const edit = action(text.edit, () => openForm(item, edit), "primary");
     actions.append(edit);
-    if (ctx.openVacancy) actions.append(action(text.openVacancy, () => ctx.openVacancy(item.vacancyId)));
-    if (ctx.openDocuments) actions.append(action(text.documents, () => ctx.openDocuments(item.vacancyId)));
-    if (ctx.openInterview) actions.append(action(text.openInterview, () => ctx.openInterview(item.vacancyId)));
     if (ctx.setReply) {
       const {vacancyId} = item;
       const replyError = element("p", null, "workspace-error");
@@ -450,7 +473,7 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
           await ctx.setReply(vacancyId, next);
           if (next) replied.add(vacancyId);
           else replied.delete(vacancyId);
-          const badge = rows.get(vacancyId)?.querySelector(".application-reply");
+          const badge = rows.get(vacancyId)?.badge;
           if (badge) badge.hidden = !next;
           if (ctx.isCurrent() && next) ctx.notice(text.replyMarked);
         } catch (error) {
@@ -488,11 +511,12 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     onPageChange(index) {
       view.id = ordered[index].key;
       renderSchedule(new Date(), true);
-      rows.get(view.id)?.focus();
+      rows.get(view.id)?.selector.focus();
     }});
 
   function renderSchedule(now, redraw = false) {
-    const focused = [...rows].find(([, button]) => button === document.activeElement)?.[0];
+    const focused = [...rows].find(([, row]) => row.controls.includes(document.activeElement));
+    const focusIndex = focused?.[1].controls.indexOf(document.activeElement);
     rows.clear();
     if (!records.length) {
       const empty = element("section", null, "empty");
@@ -522,38 +546,53 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
       section.append(element("h2", text[key], "application-bucket-heading"), choices);
       for (const item of items) {
         const job = item.job;
-        const choice = action(null, () => {
+        const entry = element("li", null, "application-row");
+        const summary = element("span", null, "application-choice-summary");
+        const interview = !item.external && ctx.openInterview;
+        const select = () => {
           if (view.id !== item.key) {
-            rows.get(view.id)?.setAttribute("aria-pressed", "false");
+            rows.get(view.id)?.selector.setAttribute("aria-pressed", "false");
             view.id = item.key;
-            choice.setAttribute("aria-pressed", "true");
+            selector.setAttribute("aria-pressed", "true");
             renderInspector(item, new Date());
           }
           if (inspector.offsetLeft === list.offsetLeft) inspectorHeading.focus();
-        }, "application-choice");
-        choice.setAttribute("aria-controls", inspector.id);
-        choice.setAttribute("aria-pressed", String(item.key === view.id));
-        const summary = element("span", null, "application-choice-summary");
-        if (item.external) {
-          summary.append(element("strong", job.title));
-          if (job.company) summary.append(element("small", job.company));
-        } else {
-          summary.append(element("strong", item.nextAction || text.noAction),
-            element("small", job.company ? `${job.title} · ${job.company}` : job.title));
-          const badge = element("small", text.replyReceived, "application-reply");
+        };
+        const label = item.external ? "hh.ru · " + job.status : item.nextAction || text.noAction;
+        const choice = action(label, interview ? () => {
+          view.id = item.key;
+          ctx.openInterview(item.vacancyId);
+        } : select, "application-choice");
+        const name = [job.title, job.company].filter(Boolean).join(" · ");
+        const selector = interview ? action("…", select, "application-details") : choice;
+        selector.setAttribute("aria-controls", inspector.id);
+        selector.setAttribute("aria-pressed", String(item.key === view.id));
+        selector.setAttribute("aria-label", [text.applicationDetails, name].join(" · "));
+        if (interview) {
+          selector.title = text.applicationDetails;
+          choice.title = text.openInterview;
+          choice.setAttribute("aria-label", [text.openInterview, name, label].join(" · "));
+        }
+        const links = jobLinks(item);
+        const identity = element("small");
+        identity.append(links.title);
+        if (links.company) identity.append(element("span", " · "), links.company);
+        summary.append(choice, identity);
+        let badge;
+        if (!item.external) {
+          badge = element("small", text.replyReceived, "application-reply");
           badge.hidden = !replied.has(item.vacancyId);
           summary.append(badge);
+          for (const thread of item.threads) {
+            summary.append(element("small", "hh.ru · " + thread.status, "tracker-hh-label"));
+          }
         }
-        for (const entry of item.threads) {
-          summary.append(element("small", "hh.ru · " + entry.status, "tracker-hh-label"));
-        }
-        choice.append(summary);
+        entry.append(summary);
         const due = deadlines.get(item.vacancyId);
-        if (due && item.status !== "closed") choice.append(agendaDate(due, item.status, now, formatters, text));
-        const entry = element("li");
-        entry.append(choice);
+        if (due && item.status !== "closed") entry.append(agendaDate(due, item.status, now, formatters, text));
+        if (interview) entry.append(selector);
         choices.append(entry);
-        rows.set(item.key, choice);
+        rows.set(item.key, {selector, badge, controls: [choice, links.title, links.company, selector].filter(Boolean)});
       }
       sections.push(section);
     }
@@ -564,7 +603,8 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     if (reveal && inspector.offsetLeft === list.offsetLeft) {
       inspectorHeading.focus();
     } else if (focused != null || reveal || ctx.focusApplication && lastDay == null) {
-      rows.get(focused ?? view.id)?.focus({preventScroll: focused != null});
+      const row = rows.get(focused?.[0] ?? view.id);
+      (row?.controls[focusIndex] ?? row?.selector)?.focus({preventScroll: Boolean(focused)});
     }
   }
 

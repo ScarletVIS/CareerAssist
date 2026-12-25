@@ -45,24 +45,59 @@
   list-style: none;
 }
 
-.application-choice {
+.application-row {
+  position: relative;
+  isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: .25rem .75rem;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: .25rem .45rem;
   align-items: center;
   width: 100%;
   min-height: 2.55rem;
   padding: .42rem .58rem;
-  border-color: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+}
+
+.application-row:has(.application-choice:hover) { background: var(--hover); }
+.application-row:has([aria-pressed=true]) { background: var(--active); border-color: var(--field-line); }
+.application-choice-summary { display: grid; gap: .12rem; min-width: 0; }
+.application-choice-summary small { font-size: .78rem; }
+
+.application-row .application-choice, .application-agenda .application-link {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
   background: transparent;
+  color: inherit;
+  font: inherit;
   text-align: start;
   overflow-wrap: anywhere;
 }
 
-.application-choice-summary { display: grid; gap: .12rem; min-width: 0; }
-.application-choice-summary strong { font-weight: 650; }
-.application-choice-summary small { font-size: .78rem; }
-.application-choice[aria-pressed=true] { background: var(--active); border-color: var(--field-line); }
+.application-row .application-choice { font-size: .9rem; font-weight: 650; }
+/* Extend the primary button over the row, keeping other controls above it. */
+.application-choice::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.application-row .application-choice:enabled:active { filter: none; }
+.application-row :is(.application-link, .application-details) { position: relative; z-index: 2; }
+.application-row .application-details {
+  grid-column: 3;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: .2rem;
+  border-color: transparent;
+  background: transparent;
+  font-weight: 650;
+}
+.application-row .application-details:hover { background: var(--hover); border-color: var(--field-line); }
+.application-agenda .application-link:is(:hover, :focus-visible) {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+.application-document-links .application-link, .application-history .application-link { color: var(--accent); }
+.application-history > .application-link { margin-top: .5rem; font-size: .9rem; }
 
 .application-date, .application-status {
   justify-self: start;
@@ -112,7 +147,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: .35rem;
+  gap: .35rem .75rem;
   border-top: 1px solid var(--line);
   padding-top: .7rem;
 }
@@ -137,11 +172,14 @@
 }
 
 @media (max-width: 520px) {
-  .application-choice { grid-template-columns: minmax(0, 1fr); }
+  .application-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .application-row .application-date { grid-column: 1; grid-row: 2; }
+  .application-row .application-details { grid-column: 2; grid-row: 1; }
 }
 
 @media (pointer: coarse) {
-  .application-choice { min-height: 2.75rem; }
+  .application-row, .application-row .application-details { min-height: 2.75rem; }
+  .application-row .application-details { min-width: 2.75rem; }
 }
 
 .application-choice-summary .application-reply:not([hidden]) {

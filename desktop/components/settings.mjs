@@ -119,6 +119,93 @@ function selectField(id, title, options, value, onChange) {
   return label;
 }
 
+function recordingSettings({lang, invoke, isCurrent, focusRecording}) {
+  const tr = (ru, en) => lang === "en" ? en : ru;
+  const checking = tr("Проверяем компоненты записи…", "Checking recording tools…");
+  const status = element("p", checking);
+  status.id = "settings-recording-status";
+  status.setAttribute("aria-live", "polite");
+  status.setAttribute("aria-atomic", "true");
+  const error = element("p", null, "workspace-error");
+  error.setAttribute("role", "alert");
+  error.hidden = true;
+  const actions = element("div", null, "actions");
+  const install = button(tr("Установить компоненты записи", "Install recording tools"), () => refresh(true));
+  install.className = "primary";
+  install.hidden = true;
+  install.setAttribute("aria-describedby", status.id);
+  const check = button(tr("Проверить снова", "Check again"), () => refresh());
+  check.setAttribute("aria-describedby", status.id);
+  actions.append(install, check);
+  const card = section(tr("Запись звонка", "Call recording"), status, actions, error);
+  card.className += " settings-recording";
+  const title = card.querySelector("h2");
+  title.tabIndex = -1;
+  const installing = tr("Устанавливаем компоненты записи…", "Installing recording tools…");
+  const issues = {
+    installing,
+    server: tr("Запустите PulseAudio или службу pipewire-pulse и повторите проверку.",
+      "Start PulseAudio or the pipewire-pulse service and check again."),
+    devices: tr("Проверьте микрофон и устройство вывода звука по умолчанию.",
+      "Check your default microphone and audio output device."),
+    ffmpeg: tr("Установите FFmpeg с поддержкой PulseAudio.", "Install FFmpeg with PulseAudio support."),
+    tools: tr("Проверьте, что pactl и ffmpeg запускаются из PATH.",
+      "Check that pactl and ffmpeg can run from your PATH."),
+  };
+  function describe({issue, missingPackages, canInstall}) {
+    if (issue) return issues[issue];
+    if (!missingPackages.length) return tr("Всё готово к записи звонка.", "Ready to record calls.");
+    const packages = missingPackages.join(", ");
+    if (canInstall) {
+      const names = packages.replace("pulseaudio-utils", "pulseaudio-utils (pactl)");
+      return tr(`Для записи нужно установить ${names}. Система может запросить пароль администратора.`,
+        `Recording requires ${names}. Your system may ask for an administrator password.`);
+    }
+    const tools = missingPackages.map(name => name === "pulseaudio-utils" ? "pactl" : name).join(", ");
+    return tr(`Установите ${tools} через менеджер пакетов вашей системы и повторите проверку. В Debian и Ubuntu нужны пакеты ${packages}.`,
+      `Install ${tools} with your system package manager and check again. On Debian and Ubuntu, use ${packages}.`);
+  }
+
+  let poll;
+  async function refresh(installingNow = false) {
+    if (check.disabled || !isCurrent() || (installingNow && install.hidden)) return;
+    clearTimeout(poll);
+    check.disabled = install.disabled = true;
+    error.hidden = true;
+    const previous = status.textContent;
+    status.textContent = installingNow ? installing : checking;
+    try {
+      const next = await invoke(installingNow ? "interview_recording_install" : "interview_recording_setup");
+      if (!isCurrent()) return;
+      card.hidden = !next.supported;
+      if (card.hidden) return;
+      install.hidden = !next.canInstall;
+      status.textContent = describe(next);
+      if (next.issue === "installing") poll = setTimeout(() => refresh(), 1500);
+    } catch (cause) {
+      if (!isCurrent()) return;
+      status.textContent = installingNow ? previous : "";
+      if (!installingNow) install.hidden = true;
+      error.textContent = providerError(cause, lang);
+      error.hidden = false;
+    } finally {
+      check.disabled = install.disabled = false;
+    }
+  }
+  function activate(panel) {
+    void refresh();
+    if (focusRecording) {
+      focusRecording = false;
+      queueMicrotask(() => {
+        if (!isCurrent() || panel.hidden || card.hidden) return;
+        title.focus();
+        title.scrollIntoView({block: "start"});
+      });
+    }
+  }
+  return {card, activate};
+}
+
 function transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel}) {
   const t = key => text(lang, key);
   const status = document.createElement("p");
@@ -377,7 +464,7 @@ function performanceSettings({lang, invoke, isCurrent}) {
   return card;
 }
 
-function settingsTabs(content, lang, initial, {createPerformance, refreshUsage, refreshLogs}) {
+function settingsTabs(content, lang, initial, {createPerformance, refreshAi, refreshLogs}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const bar = element("div", null, "section-navigation settings-tabs");
   bar.setAttribute("role", "tablist");
@@ -419,7 +506,7 @@ function settingsTabs(content, lang, initial, {createPerformance, refreshUsage, 
     });
     const {id, panel} = tabs[index];
     if (id === "performance" && !panel.children.length) panel.append(createPerformance());
-    if (id === "ai") void refreshUsage();
+    if (id === "ai") refreshAi(panel);
     if (id === "logs") void refreshLogs(errorMessage);
   }
   function openLogs(errorMessage) {
@@ -592,7 +679,7 @@ function jobAssistSettings({lang, invoke, isCurrent, openJobAssist, careerAssist
 }
 
 export async function renderSettings({toolbar, content, lang, invoke, isCurrent, settings, onLanguageChange, onAnalysisChanged,
-  focusAi, onBackup, onCheckUpdates,
+  focusAi, focusRecording, onBackup, onCheckUpdates,
   focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail, focusJobAssist, openJobAssist,
   focusHh, registerHhRefresh, onHhChange, openTracker, focusLinkedIn, openLinkedInSearch, openLinkedInIntake}) {
   const t = key => text(lang, key);
@@ -602,12 +689,16 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   toolbar.append(heading);
   content.className = "settings-page";
   const initial = focusGmail || focusHh || focusLinkedIn || focusJobAssist ? "connections"
-    : focusAi || focusTranscription ? "ai" : "general";
+    : focusAi || focusTranscription || focusRecording ? "ai" : "general";
   const usage = tokenUsageCard({lang, invoke, isCurrent});
+  const recording = recordingSettings({lang, invoke, isCurrent, focusRecording});
   const diagnostics = diagnosticLogsCard({lang, invoke, isCurrent});
   const {general, connections, ai, logs, openLogs} = settingsTabs(content, lang, initial, {
     createPerformance: () => performanceSettings({lang, invoke, isCurrent}),
-    refreshUsage: usage.refresh,
+    refreshAi(panel) {
+      void usage.refresh();
+      recording.activate(panel);
+    },
     refreshLogs: diagnostics.refresh,
   });
   logs.append(diagnostics.card);
@@ -704,7 +795,7 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   const setup = element("div", null, "browser-setup");
   sites.append(setup, hh, linkedIn);
   connections.append(careerAssist, jobAssist, gmail, platforms);
-  ai.append(section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
+  ai.append(recording.card, section(t("aiConnection"), ...controls.fields, keyHelp, help, actions, status),
     transcriptionSettings({lang, invoke, isCurrent, focusTranscription, onWhisperInstallComplete, panel: ai}),
     usage.card);
   renderBrowserSetup({content: setup, lang, invoke, isCurrent, openLogs});

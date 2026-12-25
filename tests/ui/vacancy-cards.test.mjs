@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {editVacancyDetails, formatVacancyPay, renderFit} from "../../desktop/components/fit.mjs";
-import {createVacancyRemoval, vacancyCards, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
+import {createVacancyRemoval, vacancyCards, vacancyList, vacancyHeading, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
 class Element extends EventTarget {
@@ -778,4 +778,19 @@ test("a saved vacancy opens only its LinkedIn source in the connected browser", 
   assert.deepEqual(calls, []);
   await buttons[0].onclick();
   assert.deepEqual(calls, [["linkedin_browser_open", {input: "https://www.linkedin.com/jobs/view/123"}]]);
+});
+
+test("the company opens independently from both collection layouts and the overview", t => {
+  globalThis.document = {createElement: tag => new Element(tag)};
+  t.after(() => { delete globalThis.document; });
+  const item = {id: 8, title: "Engineer", company: "Studio", skills: []};
+  const visits = [];
+  const options = {lang: "en", open: id => visits.push(id), openCompany: name => visits.push(name)};
+  for (const render of [vacancyCards, vacancyList]) {
+    const nodes = render([item], options).descendants();
+    nodes.find(el => el.className === "vacancy-open").onclick();
+    nodes.find(el => el.className === "vacancy-name-link").onclick();
+  }
+  vacancyHeading(item, "en", options.openCompany).querySelector("button").onclick();
+  assert.deepEqual(visits, [8, "Studio", 8, "Studio", "Studio"]);
 });

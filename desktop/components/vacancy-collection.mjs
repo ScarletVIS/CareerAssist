@@ -26,13 +26,20 @@ function button(label, action, className) {
 
 export function createVacancyAddMenu({lang, add, paste, importFile}) {
   const t = key => text(lang, key);
+  return createVacancyMenu({label: t("addJob"), triggerClass: "vacancy-add-trigger primary",
+    controls: [button(t("newJob"), add), button(t("intake"), paste), button(t("importJob"), importFile)]});
+}
+
+export function createVacancyMenu({label, caption = label, triggerClass, controls}) {
   const element = node("div", null, "vacancy-add-menu");
   const options = node("div", null, "vacancy-add-options");
   options.id = "vacancy-add-options";
   options.hidden = true;
   options.setAttribute("role", "group");
-  options.setAttribute("aria-label", t("addJob"));
-  const trigger = button(t("addJob"), toggle, "vacancy-add-trigger primary");
+  options.setAttribute("aria-label", label);
+  const trigger = button(caption, toggle, triggerClass);
+  trigger.setAttribute("aria-label", label);
+  trigger.title = label;
   trigger.setAttribute("aria-controls", options.id);
   trigger.setAttribute("aria-expanded", "false");
   let listeners;
@@ -62,18 +69,20 @@ export function createVacancyAddMenu({lang, add, paste, importFile}) {
     }, {signal});
   }
 
-  for (const [label, action] of [[t("newJob"), add], [t("intake"), paste], [t("importJob"), importFile]]) {
-    options.append(button(label, () => {
+  for (const control of controls) {
+    const run = control.onclick;
+    control.onclick = () => {
       close();
       trigger.focus();
-      return action();
-    }));
+      return run();
+    };
+    options.append(control);
   }
   element.append(trigger, options);
   return {element, close};
 }
 
-export function createVacancyCollection({lang, layout, filters, open, onLayoutChange, viewState = {start: 0},
+export function createVacancyCollection({lang, layout, filters, open, openCompany, onLayoutChange, viewState = {start: 0},
   invoke, isCurrent = () => true, onError}) {
   const t = key => text(lang, key);
   const tr = (ru, en) => lang === "en" ? en : ru;
@@ -267,7 +276,7 @@ export function createVacancyCollection({lang, layout, filters, open, onLayoutCh
       return;
     }
     const mode = modes.find(mode => mode.name === layout);
-    results.replaceChildren(mode.build(items, {lang, open, onSkill, selectedSkill: filters.skill}));
+    results.replaceChildren(mode.build(items, {lang, open, openCompany, onSkill, selectedSkill: filters.skill}));
   }
 
   function updateOptions(data, total) {

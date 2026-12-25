@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "CareerAssist",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "identifier": "app.careerassist.desktop",
   "build": { "frontendDist": "../desktop" },
   "app": {
     "withGlobalTauri": true,
     "windows": [{ "title": "CareerAssist", "width": 1120, "height": 780, "minWidth": 720, "minHeight": 540 }],
-    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'self' about:; object-src 'none'; base-uri 'none'" }
+    "security": { "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-src 'self' about:; object-src 'none'; base-uri 'none'" }
   },
   "plugins": { "updater": { "pubkey": "", "requireSignedVersion": true } },
   "bundle": {

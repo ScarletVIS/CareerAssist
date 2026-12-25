@@ -17,7 +17,9 @@ import {renderExperienceGaps} from "./components/experience-gaps.mjs";
 import {editVacancyDetails, renderFit} from "./components/fit.mjs";
 import {appliedBadge, createVacancyRemoval, vacancyDetail, vacancyHeading} from "./components/vacancy-cards.mjs";
 import {vacancySourceLine, vacancyText} from "./components/vacancy-links.mjs";
-import {createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
+import {renderCompanies} from "./components/companies.mjs";
+import {vacancyContext} from "./components/vacancy-navigation.mjs";
+import {createVacancyMenu, createVacancyAddMenu, createVacancyCollection} from "./components/vacancy-collection.mjs";
 import {createVacancyAnalysis, vacancyAnalysisOptions} from "./components/vacancy-analysis.mjs";
 import {refreshApplicationAgenda, renderWorkspace, stopApplicationAgenda} from "./components/workspace.mjs";
 import {openImport} from "./components/import.mjs";
@@ -47,7 +49,7 @@ const onboarding = createOnboardingProgress(localStorage);
 const documentWorkspace = createDocumentWorkspace(localStorage);
 const t = key => text(lang, key);
 const sidebarAccount = bindSidebarAccount({byId, invoke, t});
-const pages = {home: "home", jobs: "vacancies", "scheduled-search": "scheduled-search", experience: "experience",
+const pages = {home: "home", jobs: "vacancies", companies: "companies", "scheduled-search": "scheduled-search", experience: "experience",
   "experience-chat": "experience-chat",
   profile: "profile", applications: "applications", settings: "settings", onboarding: "onboarding"};
 const editor = byId("editor");
@@ -62,7 +64,7 @@ const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
 const gapSelection = {ids: null};
 const applicationView = {id: null};
 let reloadVacancyCollection;
-let closeVacancyAddMenu;
+let closeVacancyMenu;
 let closeScheduledSources;
 let refreshAutoApplyView;
 let refreshGmail;
@@ -74,8 +76,11 @@ let page = "home", activeId = null, activeVersion = null, generation = 0, notice
 const vacancyViews = ["vacancy", "report", "documents", "chat", "interview"];
 let vacancyOrigin = "vacancies";
 let vacancyOriginThread;
+let vacancyOriginCompany;
+let companiesView = {};
+let closeInterview;
 let interviewDraftPending = false;
-let screeningWritePending = false, callRecordingPending = false;
+let interviewWritePending = false, callRecordingPending = false;
 let editKind, editId, existingUnspecified, readDetails, saving = false;
 const taskNotifications = bindTaskNotifications({
   trigger: byId("task-notifications"), dialog: byId("task-notifications-dialog"), getLanguage: () => lang,
@@ -99,6 +104,13 @@ function openTaskPage(target, id = null) {
   if (page !== target || activeId !== id) navigate(target, id);
 }
 
+function openInterviewSection(id, interviewSection) {
+  if (page !== "interview" || activeId !== id) return navigate("interview", id, {interviewSection});
+  const button = byId(`interview-section-${interviewSection}`);
+  button?.click();
+  focusTaskSection(button?.id);
+}
+
 function focusTaskSection(id) {
   const heading = byId(id);
   heading?.focus({preventScroll: true});
@@ -117,18 +129,13 @@ function importDetails({added, existing, failed, remaining, profileUpdated}) {
 const interviewGeneration = createInterviewGeneration({
   invoke,
   makeChannel: () => new window.__TAURI__.core.Channel(),
-  onComplete({id, failed, vacancyTitle, company}) {
+  onComplete({id, kind, failed, vacancyTitle, company}) {
+    if (!failed) void refreshReminders();
     taskNotifications.push({
       title: failed ? ["Не удалось подобрать вопросы", "Could not prepare interview questions"]
         : ["Вопросы для собеседования готовы", "Interview questions ready"],
       detail: [vacancyTitle, company].filter(Boolean).join(" · "),
-      open() {
-        if (page === "interview" && activeId === id) {
-          byId("interview-jump-to-preparation")?.click();
-          return;
-        }
-        navigate("interview", id);
-      },
+      open: () => openInterviewSection(id, kind),
     });
   },
 });
@@ -202,14 +209,14 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 setInterval(() => { if (!document.hidden) refreshReminders(); }, 60_000);
-function navigate(next, id = null, {versionId = null, exampleKey = null, restoreVacancyFocus = true,
+function navigate(next, id = null, {versionId = null, exampleKey = null, interviewSection, restoreVacancyFocus = true,
   initialVacancyId = null, hhThread = null, directoryMode, initialProvider, addedSourceKey} = {}) {
   if (callRecordingPending) {
     notice(t("finishScreeningRecording"));
     return;
   }
-  if (screeningWritePending) {
-    notice(t("waitScreeningWrite"));
+  if (interviewWritePending) {
+    notice(t("waitInterviewWrite"));
     return;
   }
   if (page === "interview" && interviewDraftPending) {
@@ -218,7 +225,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       byId("discard-interview").onclick = () => {
         interviewDraftPending = false;
         leaveInterview.close();
-        navigate(next, id, {versionId, exampleKey, initialVacancyId, hhThread, directoryMode, initialProvider, addedSourceKey});
+        navigate(next, id, {versionId, exampleKey, interviewSection, initialVacancyId, hhThread, directoryMode, initialProvider, addedSourceKey});
       };
       leaveInterview.showModal();
     }
@@ -230,16 +237,20 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   const returnFocusId = restoreVacancyFocus && next === "vacancies" && wasInVacancy ? activeId : null;
   const returnFocusKey = next === "scheduled-search" && page === "linkedin-inbox" && activeId != null
     ? `linkedin-${activeId}` : undefined;
+  if (next === "companies" && id != null && !(wasInVacancy && vacancyOriginCompany === id)) {
+    companiesView.detail = undefined;
+  }
   if (inVacancy && !wasInVacancy) {
     vacancyOriginThread = page === "applications" ? hhThread : null;
-    vacancyOrigin = ["applications", "onboarding", "catalog"].includes(page) ? page : "vacancies";
+    vacancyOriginCompany = page === "companies" ? activeId : null;
+    vacancyOrigin = ["home", "companies", "applications", "onboarding", "catalog"].includes(page) ? page : "vacancies";
   }
   page = next;
   activeId = id;
   activeVersion = versionId;
   reloadVacancyCollection = undefined;
-  closeVacancyAddMenu?.();
-  closeVacancyAddMenu = undefined;
+  closeVacancyMenu?.();
+  closeVacancyMenu = undefined;
   closeScheduledSources?.();
   closeScheduledSources = undefined;
   refreshAutoApplyView = undefined;
@@ -248,6 +259,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   catalogExchange(invoke).changed = undefined;
   exchangeV3.changed = undefined;
   refreshHome = undefined;
+  closeInterview?.();
+  closeInterview = undefined;
   documentsView?.abort();
   documentsView = undefined;
   stopApplicationAgenda();
@@ -291,6 +304,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
   const revision = collectionRevision;
   const registerHhRefresh = reload => { if (isCurrent()) refreshHh = reload; };
   const context = {invoke, lang, library, content, toolbar: byId("toolbar"),
+    openCompany: name => navigate("companies", name),
+    openVacancy: id => navigate("vacancy", id),
+    openInterview: id => navigate("interview", id),
     isCurrent, aiPreferences: settings.aiPreferences, back: () => navigate("vacancies")};
   const withLibrary = async render => {
     await initialLibrary.catch(() => {});
@@ -298,7 +314,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     const choices = page === "applications" || page === "experience-gaps" ? await invoke("vacancy_choices") : null;
     if (isCurrent()) return render({...context, library: choices ? {...library, vacancies: choices} : library});
   };
-  const originBack = () => navigate(vacancyOrigin, null,
+  const originBack = () => navigate(vacancyOrigin, vacancyOriginCompany,
     {hhThread: vacancyOriginThread});
   const backToApplications = () => navigate("applications");
   const openApplication = vacancyId => {
@@ -306,7 +322,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     backToApplications();
   };
   const backLabelFor = origin => t({
-    vacancy: "backToVacancy", applications: "backToApplications",
+    home: "backToHome", companies: "backToCompany", vacancy: "backToVacancy", applications: "backToApplications",
     onboarding: "backToOnboarding", catalog: "backToJobAssist",
   }[origin] ?? "backToJobs");
   if (inVacancy) {
@@ -409,7 +425,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       if (!full && day === today) return refreshSources?.();
       day = today;
       const serial = ++request;
-      return withLibrary(view => renderApplicationSummary({...view, openApplication,
+      return withLibrary(view => renderApplicationSummary({...view,
         isCurrent: () => isCurrent() && serial === request, background: serial > 1,
         onSourcesReady: refresh => { refreshSources = refresh; },
         openSection: target => navigate(target)})).catch(showError);
@@ -506,6 +522,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       if (!isCurrent()) refreshHh?.(state);
     },
     focusTranscription: id === "transcription",
+    focusRecording: id === "recording",
     onWhisperInstallComplete(succeeded) {
       taskNotifications.push({title: succeeded ? ["Whisper установлен", "Whisper installed"]
         : ["Не удалось установить Whisper", "Could not install Whisper"], collection: false,
@@ -517,6 +534,8 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
       }});
     },
   }).then(reload => { if (isCurrent()) refreshGmail = reload; }).catch(showError);
+  else if (page === "companies") renderCompanies({...context, company: id, state: companiesView,
+    back: () => navigate("companies")}).catch(showError);
   else if (page === "vacancy") showVacancy(context, id).catch(showError);
   else if (page === "chat") renderChat({...context, id,
     onReply({failed, title, company, error}) {
@@ -526,23 +545,22 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
     },
   }).catch(showError);
   else if (page === "interview") {
-    renderInterview({...context, id, exampleKey, interviewGeneration,
+    renderInterview({...context, id, exampleKey, initialSection: interviewSection, interviewGeneration,
       loadExamples: async () => (await loadReport(id, lang)).getElementById("interview-examples"),
       getAiPreferences: () => settings.aiPreferences,
       openSettings: () => navigate("settings", "ai"),
       openTranscriptionSettings: () => navigate("settings", "transcription"),
+      openRecordingSettings: () => navigate("settings", "recording"),
+      registerInterviewClose(close) { closeInterview = close; },
       setDraftPending(pending) { if (isCurrent()) interviewDraftPending = pending; },
-      setScreeningWritePending(pending) { if (isCurrent()) screeningWritePending = pending; },
+      setInterviewWritePending(pending) { if (isCurrent()) interviewWritePending = pending; },
       setRecordingPending(pending) { if (isCurrent()) callRecordingPending = pending; },
       onScreeningTaskComplete({kind, succeeded, vacancyTitle, company}) {
         const title = kind === "analysis" ? (succeeded ? ["Анализ HR-скрининга готов", "HR screening analysis ready"]
           : ["Не удалось проанализировать HR-скрининг", "Could not analyze the HR screening"])
           : (succeeded ? ["Расшифровка записи готова", "Recording transcription ready"]
             : ["Не удалось расшифровать запись", "Could not transcribe the recording"]);
-        notifyCollection({title, detail: [vacancyTitle, company].filter(Boolean).join(" · "), open() {
-          if (page === "interview" && activeId === id) focusTaskSection("interview-screening-title");
-          else navigate("interview", id);
-        }});
+        notifyCollection({title, detail: [vacancyTitle, company].filter(Boolean).join(" · "), open: () => openInterviewSection(id, "screening")});
       },
       onSaved: refreshReminders,
       openApplication: () => openApplication(id),
@@ -570,8 +588,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, restore
         await refresh();
       },
       onTrackerChange: refreshReminders,
-      openVacancy: id => navigate("vacancy", id), openDocuments: (id, versionId) => navigate("documents", id, {versionId}),
-      openInterview: id => navigate("interview", id),
+      openDocuments: (id, versionId) => navigate("documents", id, {versionId}),
       loadReplies: () => invoke("application_replies"),
       initialHhThread: hhThread, registerHhRefresh,
       loadHhState: () => invoke("browser_state"),
@@ -663,14 +680,14 @@ function renderSectionNavigation(view, vacancyId) {
   return navigation;
 }
 
-function showCollection({content, toolbar, isCurrent, lang, returnFocusId}) {
+function showCollection({content, toolbar, isCurrent, lang, returnFocusId, openCompany, openVacancy}) {
   const menu = createVacancyAddMenu({lang, add: () => edit("vacancies"), paste: () => navigate("intake"),
     importFile: () => importCollection("vacancy")});
-  closeVacancyAddMenu = menu.close;
+  closeVacancyMenu = menu.close;
   toolbar.append(node("h1", t("vacancies")), menu.element);
   const collection = createVacancyCollection({lang, layout: settings.vacancyLayout, filters: vacancyFilters,
     viewState: vacancyCollectionView, invoke, isCurrent, onError: error => message("error", String(error)),
-    open: id => navigate("vacancy", id), onLayoutChange: layout => settings.setVacancyLayout(layout)});
+    open: openVacancy, openCompany, onLayoutChange: layout => settings.setVacancyLayout(layout)});
   content.append(collection.element);
   reloadVacancyCollection = collection.reload;
   return reloadVacancyCollection(returnFocusId);
@@ -730,15 +747,15 @@ async function showVacancy(context, id) {
     }
   }});
   const actions = node("div", null, "page-actions vacancy-record-actions");
-  actions.append(
-    button(t("edit"), () => edit("vacancies", item)),
-    removal.trigger
-  );
-  const tracker = button(t(item.tracked ? "openApplication" : "addApplication"),
-    () => navigate("applications", null, {initialVacancyId: id}), "primary");
+  const menu = createVacancyMenu({label: t("vacancyActions"), caption: "…",
+    controls: [button(t("edit"), () => edit("vacancies", item)), removal.trigger]});
+  closeVacancyMenu = menu.close;
+  const tracker = node("button", null, "primary");
+  tracker.type = "button";
   tracker.id = "track-current";
-  actions.prepend(tracker);
-  const heading = vacancyHeading(item, lang);
+  setApplicationAction(tracker, item);
+  actions.append(tracker, menu.element);
+  const heading = vacancyHeading(item, lang, context.openCompany);
   toolbar.append(heading, actions);
   const analysisPanel = createVacancyAnalysis({...context, item, sources, analysis,
     async onSaved() {
@@ -786,7 +803,7 @@ async function showOnboardingSample({content, toolbar, isCurrent, lang}) {
     };
   }
 }
-async function showReport({content, toolbar, back, backLabel, isCurrent, lang}, id) {
+async function showReport({content, toolbar, back, backLabel, isCurrent, lang, openVacancy, openCompany}, id) {
   const heading = node("div");
   const title = node("h1", t("vacancyReport"));
   heading.append(title);
@@ -800,9 +817,11 @@ async function showReport({content, toolbar, back, backLabel, isCurrent, lang}, 
   const doc = await loadReport(id, lang);
   if (!isCurrent()) return;
   const main = doc.querySelector("main");
-  const identity = [main.querySelector("h1"), main.querySelector(".company")].filter(Boolean);
-  heading.append(node("p", identity.map(el => el.textContent).join(" · "), "page-context"));
-  identity.forEach(el => el.remove());
+  const roleTitle = main.querySelector("h1");
+  const company = main.querySelector(".company");
+  heading.append(vacancyContext({id, title: roleTitle?.textContent, company: company?.textContent}, {openVacancy, openCompany}));
+  roleTitle?.remove();
+  company?.remove();
   doc.getElementById("interview-examples").remove();
   content.className = "report";
   content.append(main.querySelector(".summary"));
@@ -893,7 +912,7 @@ const updates = bindUpdateDialog({byId, invoke, storage: localStorage, t, langua
     taskNotifications.setUpdate(release && {version: release.version,
       open() {
         if (callRecordingPending) { notice(t("finishScreeningRecording")); return; }
-        if (screeningWritePending) { notice(t("waitScreeningWrite")); return; }
+        if (interviewWritePending) { notice(t("waitInterviewWrite")); return; }
         release.open();
       }});
   },
@@ -1030,11 +1049,17 @@ async function checkHh() {
 }
 checkHh();
 
+function setApplicationAction(control, {id, tracked}) {
+  control.textContent = t(tracked ? "openApplication" : "addApplication");
+  control.onclick = tracked ? () => navigate("interview", id)
+    : () => navigate("applications", null, {initialVacancyId: id});
+}
+
 async function refreshVacancyApplication() {
   const [item] = await invoke("vacancy_cards", {id: activeId});
   if (page !== "vacancy" || item?.id !== activeId) return;
   const tracker = byId("track-current");
-  if (tracker && item.tracked) tracker.textContent = t("openApplication");
+  if (tracker) setApplicationAction(tracker, item);
   const identity = byId("toolbar").querySelector(".vacancy-identity");
   if (item.applied && identity && !identity.querySelector(".vacancy-applied")) {
     identity.append(appliedBadge(lang));
@@ -1087,6 +1112,7 @@ const backups = bindBackupDialog({
     taskNotifications.push({title: [text("ru", "backupSaved"), text("en", "backupSaved")], collection: false});
   },
   async afterRestore() {
+    companiesView = {};
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
     void sidebarAccount.refresh({reset: true});
     library = {vacancyCount: 0, vacancies: [], cases: [], skills: []};

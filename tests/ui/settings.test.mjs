@@ -33,20 +33,21 @@ function settingsScreen(t) {
     constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
   };
   t.after(() => Object.assign(globalThis, {document, Option}));
-  return (invoke, settings, {lang = "en", transcription = false, focusTranscription = false, onWhisperInstallComplete,
+  return (invoke, settings, {lang = "en", recording = false, focusRecording = false, transcription = false, focusTranscription = false, onWhisperInstallComplete,
     focusJobAssist = false, openJobAssist, v3 = false, focusAi = false, onBackup, onCheckUpdates,
     focusGmail = false, syncGmail, openGmail, focusHh = false, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn = false, openLinkedInIntake} = {}) => {
     const content = new Element("main");
     const settingsInvoke = (command, args) => {
       if (!v3 && command === "catalog_v3_status") return Promise.resolve({available:false});
       if (!transcription && command === "interview_whisper_get") return Promise.resolve({supported: false});
+      if (!recording && command === "interview_recording_setup") return Promise.resolve({supported: false});
       if (!focusHh && command === "browser_state") return Promise.resolve({connected: false, automatic: false, readMessages: false});
       if (!focusLinkedIn && command === "linkedin_browser_state") return Promise.resolve({connected: false, needsLogin: false});
       if (!syncGmail && command === "gmail_state") return Promise.resolve({connected: false, signInAvailable: false});
       return invoke(command, args);
     };
     const ready = renderSettings({toolbar: new Element("header"), content, lang, invoke: settingsInvoke,
-      focusJobAssist, openJobAssist, focusAi, onBackup, onCheckUpdates,
+      focusJobAssist, openJobAssist, focusAi, focusRecording, onBackup, onCheckUpdates,
       isCurrent: () => true, settings, focusTranscription, onWhisperInstallComplete, focusGmail, syncGmail, openGmail,
       focusHh, registerHhRefresh, openTracker, openLinkedInSearch, focusLinkedIn, openLinkedInIntake});
     const label = [...content.walk()].find(node => node.textContent === (lang === "en" ? "Codex model" : "Модель Codex"));
@@ -674,6 +675,106 @@ test("Settings focuses Gmail, manages the session, and links back to replies", a
   assert.ok(find("Mailbox disconnected"));
   refresh(connected);
   assert.ok(find(connected.email));
+});
+
+test("Recording checks on opening the AI tab and only installs on request, with retry after denial", async t => {
+  const screen = settingsScreen(t);
+  const calls = [];
+  let finish;
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "ai_token_usage") return usageWeek();
+    calls.push([command, args]);
+    if (command === "interview_recording_setup") {
+      return {supported: true, missingPackages: ["pulseaudio-utils", "ffmpeg"], canInstall: true};
+    }
+    if (calls.length === 2) throw Error("Установка отменена. / Installation cancelled.");
+    return new Promise(resolve => { finish = resolve; });
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {recording: true, lang: "ru"});
+  await ready;
+  assert.deepEqual(calls, []);
+  const nodes = [...content.walk()];
+  nodes.find(node => node.id === "settings-tab-ai").onclick();
+  await new Promise(setImmediate);
+  const install = nodes.find(node => node.textContent === "Установить компоненты записи");
+  const status = nodes.find(node => node.id === install.attributes["aria-describedby"]);
+  assert.match(status.textContent, /pulseaudio-utils \(pactl\), ffmpeg/);
+  assert.equal(install.hidden, false);
+  assert.deepEqual(calls, [["interview_recording_setup", undefined]]);
+  await install.onclick();
+  const error = nodes.find(node => node.textContent === "Установка отменена.");
+  assert.equal(error.hidden, false);
+  const pending = install.onclick();
+  assert.equal(install.disabled, true);
+  assert.equal(error.hidden, true);
+  await install.onclick();
+  assert.deepEqual(calls.slice(1), Array(2).fill(["interview_recording_install", undefined]));
+  finish({supported: true, missingPackages: [], canInstall: false, issue: "server"});
+  await pending;
+  assert.match(status.textContent, /Запустите PulseAudio/);
+  assert.equal(install.hidden, true);
+});
+
+test("Direct recording settings focus, manual install, device issues and recheck without Whisper", async t => {
+  const screen = settingsScreen(t);
+  let setup = {supported: true, missingPackages: ["pulseaudio-utils"], canInstall: false};
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "ai_token_usage") return usageWeek();
+    assert.equal(command, "interview_recording_setup");
+    return setup;
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {recording: true, focusRecording: true});
+  await ready;
+  const nodes = [...content.walk()];
+  assert.equal(nodes.find(node => node.id === "settings-panel-ai").hidden, false);
+  const card = nodes.find(node => node.className?.endsWith(" settings-recording"));
+  assert.equal(card.querySelector("h2").focused, true);
+  const status = card.querySelector("p");
+  const check = nodes.find(node => node.textContent === "Check again");
+  assert.equal(check.attributes["aria-describedby"], status.id);
+  assert.match(status.textContent, /Install pactl with your system package manager/);
+  assert.equal(card.querySelector("button").hidden, true);
+  setup = {...setup, missingPackages: [], issue: "devices"};
+  await check.onclick();
+  assert.match(status.textContent, /default microphone/);
+  setup.issue = null;
+  await check.onclick();
+  assert.equal(status.textContent, "Ready to record calls.");
+  setup = {supported: false};
+  await check.onclick();
+  assert.equal(card.hidden, true);
+});
+
+test("Reopening the AI tab during installation keeps a single recording status poll", async t => {
+  const screen = settingsScreen(t);
+  const timers = new Set();
+  const original = {setTimeout, clearTimeout};
+  t.after(() => Object.assign(globalThis, original));
+  globalThis.setTimeout = callback => { timers.add(callback); return callback; };
+  globalThis.clearTimeout = callback => timers.delete(callback);
+  let issue = "installing";
+  const invoke = async command => {
+    if (command === "load_ai_preferences") return null;
+    if (command === "ai_token_usage") return usageWeek();
+    assert.equal(command, "interview_recording_setup");
+    return {supported: true, issue, missingPackages: [], canInstall: false};
+  };
+  const settings = await openSettings({getItem: () => null}, new Element("html"), invoke);
+  const {content, ready} = screen(invoke, settings, {recording: true, focusAi: true});
+  await ready;
+  const nodes = [...content.walk()];
+  assert.equal(timers.size, 1);
+  for (const tab of ["general", "ai"]) nodes.find(node => node.id === "settings-tab-" + tab).onclick();
+  await new Promise(setImmediate);
+  assert.equal(timers.size, 1);
+  issue = null;
+  await [...timers][0]();
+  assert.equal(timers.size, 0);
+  assert.equal(nodes.find(node => node.id === "settings-recording-status").textContent, "Ready to record calls.");
 });
 
 test("Whisper paths are chosen or entered, retained on failure, and loaded on reopening Settings", async t => {

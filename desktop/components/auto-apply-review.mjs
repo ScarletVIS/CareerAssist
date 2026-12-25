@@ -103,7 +103,8 @@ export function createApplyReviews({tr, invoke, lang, isCurrent, afterSent}, ref
         const row = element("li");
         const check = button(tr("Проверить", "Review"), () => open(key, review));
         check.setAttribute("aria-label", check.textContent + " · " + review.title);
-        row.append(element("strong", review.title), element("small", key === "telegram" ? "Telegram" : "hh.ru"), check);
+        const channelName = key === "unified" ? review.recipient : key === "telegram" ? "Telegram" : "hh.ru";
+        row.append(element("strong", review.title), element("small", channelName), check);
         rows.push(row);
       }
     }
@@ -120,6 +121,7 @@ export function createApplyReviews({tr, invoke, lang, isCurrent, afterSent}, ref
     const original = button(tr("Открыть вакансию", "Open job posting"), async () => {
       try {
         if (telegram) await invoke("telegram_apply_open_post", {url: item.url});
+        else if (channel === "unified") await invoke("unified_apply_open", {url: item.url});
         else await invoke("external_apply_open_hh", {vacancyId: item.url.split("/").at(-1), response: false});
       } catch (cause) {
         if (current.item.id === item.id) error.textContent = providerError(cause, lang);
@@ -175,7 +177,9 @@ export function createApplyReviews({tr, invoke, lang, isCurrent, afterSent}, ref
     try {
       if (action !== "skip" && editor?.dirty) {
         const message = editor.input.value;
-        const id = await invoke("apply_review_edit", {telegram: channel === "telegram", id: item.id, message});
+        const args = {telegram: channel === "telegram", id: item.id, message};
+        if (channel === "unified") args.unified = true;
+        const id = await invoke("apply_review_edit", args);
         if (!isCurrent()) return;
         // The server retired the old ID. A retry must refer to the edited version.
         Object.assign(item, {id, message});

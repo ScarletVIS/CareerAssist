@@ -1,7 +1,9 @@
-//! Optional read-only Gmail connection. Keep the OAuth session out of the webview
-//! and collection backups. Retrieve selected headers only, never bodies or attachments.
+//! Gmail replies use read-only access. Sending applications requires a separate
+//! opt-in. Keep the OAuth session out of the webview and collection backups.
 mod oauth;
 mod replies;
+mod send;
+pub(crate) use send::{send_application, sender};
 
 use crate::{store, with_db};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
@@ -28,6 +30,7 @@ static SESSION: Mutex<()> = Mutex::const_new(());
 #[serde(rename_all = "camelCase")]
 pub(crate) struct State {
     connected: bool,
+    can_send: bool,
     sign_in_available: bool,
     has_more: bool,
     email: String,
@@ -38,6 +41,8 @@ pub(crate) struct State {
 #[derive(Serialize, Deserialize)]
 struct Account {
     credentials: oauth::Credentials,
+    #[serde(default)]
+    can_send: bool,
     refresh_token: String,
     email: String,
     collection: String,
@@ -66,6 +71,7 @@ impl Account {
     fn state(&self) -> State {
         State {
             connected: true,
+            can_send: self.can_send,
             sign_in_available: true,
             has_more: self.scan.is_some(),
             email: self.email.clone(),
@@ -171,14 +177,18 @@ pub(crate) fn gmail_state(app: AppHandle) -> Result<State, String> {
         .unwrap_or_else(State::disconnected))
 }
 
-#[tauri::command]
-pub(crate) async fn gmail_connect(app: AppHandle) -> Result<State, String> {
-    #[derive(Deserialize)]
-    struct Profile {
-        #[serde(rename = "emailAddress")]
-        email: String,
-    }
+#[derive(Deserialize)]
+struct Profile {
+    #[serde(rename = "emailAddress")]
+    email: String,
+}
 
+async fn profile(client: &Client, access: &str) -> Result<Profile, String> {
+    fetch(client.get(format!("{MAIL}/profile")).bearer_auth(access)).await
+}
+
+#[tauri::command]
+pub(crate) async fn gmail_connect(app: AppHandle, send: Option<bool>) -> Result<State, String> {
     let _session = SESSION.lock().await;
     let collection = current_revision(&app)?;
     // Old profiles can still reconnect through their original desktop client.
@@ -187,15 +197,13 @@ pub(crate) async fn gmail_connect(app: AppHandle) -> Result<State, String> {
         None => account(&app)?.ok_or(oauth::UNCONFIGURED)?.credentials,
     };
     let client = oauth::client()?;
-    let token = credentials.authorize(&client).await?;
-    let profile: Profile = fetch(
-        client
-            .get(format!("{MAIL}/profile"))
-            .bearer_auth(&token.access_token),
-    )
-    .await?;
+    let can_send = send.unwrap_or(false);
+    let token = credentials.authorize(&client, can_send).await?;
+    token.check_grants(can_send)?;
+    let profile = profile(&client, &token.access_token).await?;
     let mut connected = Account {
         credentials,
+        can_send,
         refresh_token: token.refresh_token.ok_or(LOGIN)?,
         email: profile.email,
         collection,
@@ -372,8 +380,12 @@ mod tests {
         let public = serde_json::to_value(restored.state()).unwrap();
         assert_eq!(
             public,
-            serde_json::json!({"connected":true,"signInAvailable":true,"email":"sample@example.org","lastSync":40,"matched":2,"hasMore":true})
+            serde_json::json!({"connected":true,"canSend":false,"signInAvailable":true,"email":"sample@example.org","lastSync":40,"matched":2,"hasMore":true})
         );
+        restored.can_send = true;
+        restored.save(&file).unwrap();
+        let enabled: Account = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(enabled.state().can_send);
         restored.finish_page(None);
         assert_eq!(restored.state().last_sync, Some(200));
         assert!(!restored.state().has_more);

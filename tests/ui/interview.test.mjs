@@ -1325,7 +1325,9 @@ test("dictation targets only the editable follow-up, leaving the reviewed answer
 test("a take is visible on an otherwise blank question, deleting it leaves the editor intact", async t => {
   const take = {index: 0, path: [], recordingId: 17, seconds: 2, createdAt: 100, transcript: "My recorded answer"};
   const ui = await screen(t, (name, args) => {
-    if (name === "interview_get") return {...plan, questions: [monitoring], answerRecordings: [take]};
+    if (name === "interview_get") return {...plan, questions: [monitoring], answerRecordingCounts: [1]};
+    if (name === "interview_take_options") return {items: [{value: "17", label: "Recording 1"}], selected: 17, more: false};
+    if (name === "interview_take_get") return take;
     assert.equal(name, "interview_take_delete");
     assert.deepEqual(args, {id: 3, recordingId: 17});
   });

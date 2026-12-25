@@ -1,5 +1,4 @@
 use super::*;
-use crate::boards::plain;
 
 const PAGE_SIZE: u32 = 20;
 const FILTERS: &[&str] = &["sa", "pa", "l", "se", "sp"];
@@ -120,6 +119,7 @@ impl Offer {
             .filter(|description| !description.trim().is_empty())
             .or(self.offer_description)
             .unwrap_or_default();
+        let (description, application_url) = board_description(&description);
         Some(Listing {
             title: title.into(),
             company: self.company.map(|company| company.name).unwrap_or_default(),
@@ -129,9 +129,9 @@ impl Offer {
                 .into_iter()
                 .map(|skill| skill.name)
                 .collect(),
-            description: plain(&description),
+            description,
             url: card_url(self.id).into(),
-            application_url: None,
+            application_url,
             published_at: self
                 .published_at
                 .as_deref()
@@ -287,6 +287,24 @@ mod tests {
         assert_eq!(rows[0].skills, ["Go"]);
         assert!(matches(&rows[0], &["go", "backend"]));
         assert!(!matches(&rows[0], &["rust"]));
+    }
+
+    #[test]
+    fn keeps_the_explicit_application_destination_separate_from_the_offer_url() {
+        let offer: Offer = serde_json::from_str(
+            r#"{
+            "id":42,"position":"Engineer","is_active":true,
+            "description_html":"<p>Apply: https://company.example/jobs/7</p>",
+            "url":"/vacancies/42-engineer"
+        }"#,
+        )
+        .unwrap();
+        let draft = offer.listing().unwrap();
+        assert_eq!(draft.url, "https://getmatch.ru/vacancies/42");
+        assert_eq!(
+            draft.application_url.as_deref(),
+            Some("https://company.example/jobs/7")
+        );
     }
 
     #[test]

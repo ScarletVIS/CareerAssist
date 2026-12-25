@@ -8,7 +8,7 @@ function sidebar(getProfile) {
   const byId = id => nodes[id] ??= {setAttribute(key, value) { this[key] = value; }};
   let lang = "ru";
   const account = bindSidebarAccount({byId, t: key => text(lang, key), async invoke(command) {
-    assert.equal(command, "get_profile");
+    assert.equal(command, "profile_summary");
     return getProfile();
   }});
   return {nodes, refresh: account.refresh, changeLanguage(value) { lang = value; account.render(); }};
@@ -23,7 +23,7 @@ test("sidebar uses the saved first and last name and localizes the fallback and 
   changeLanguage("en");
   assert.equal(nodes["profile-name"].textContent, "Profile");
   assert.equal(nodes.settings.title, "Settings");
-  saved = {name: " майя   Игоревна ", details: {familyName: " Лескова "}};
+  saved = {name: " майя   Игоревна ", familyName: " Лескова "};
   await refresh();
   assert.equal(nodes["profile-initials"].textContent, "МЛ");
   assert.equal(nodes["profile-name"].textContent, "майя Игоревна Лескова");
@@ -44,7 +44,7 @@ test("restoring a collection clears the previous name and ignores late reads", a
   assert.equal(nodes["profile-initials"].textContent, "M");
   saved = new Promise(resolve => { finish = resolve; });
   const previous = refresh();
-  saved = {name: "", details: {familyName: "Шульц"}};
+  saved = {name: "", familyName: "Шульц"};
   const restored = refresh({reset: true});
   assert.equal(nodes["profile-name"].textContent, "Профиль");
   await restored;

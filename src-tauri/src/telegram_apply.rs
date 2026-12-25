@@ -1,6 +1,6 @@
 //! Dispatch one application from a selected Telegram channel. Recipient selection
 //! uses the original posting, never an AI suggestion or a channel administrator list.
-mod recipient;
+pub(crate) mod recipient;
 pub(crate) use recipient::annotate_links;
 
 use crate::{
@@ -39,7 +39,11 @@ pub(crate) async fn telegram_apply_account(app: AppHandle) -> Result<String, Str
 }
 
 #[tauri::command]
-pub(crate) async fn telegram_apply_save(app: AppHandle, rule: store::Rule) -> Result<(), String> {
+pub(crate) async fn telegram_apply_save(
+    app: AppHandle,
+    rule: store::Rule,
+    dry_run: Option<bool>,
+) -> Result<(), String> {
     let revision = with_db(app.state(), |conn| store::revision(conn))?;
     let account_id = if rule.enabled {
         telegram_sender::account(&app).await?
@@ -47,6 +51,7 @@ pub(crate) async fn telegram_apply_save(app: AppHandle, rule: store::Rule) -> Re
         String::new()
     };
     with_db(app.state(), |conn| {
+        crate::store::apply_claim::check_mode(conn, dry_run.unwrap_or(false))?;
         store::save(conn, &rule, &account_id, &revision)
     })
 }

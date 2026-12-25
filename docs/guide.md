@@ -148,7 +148,13 @@ Open **Companies** in the sidebar or select a company name under a job title. Th
 
 ## Applications
 
-Select an application row to open interview preparation. The job title opens the vacancy overview and the company name opens its vacancies. Use **…** in the row to update the status or view the history. From an interview, select **View in tracker** to see application details.
+Choose **Add application**. In a long **Vacancy** list, type part of a title or company name to search all vacancies without an application. Scrolling loads up to 20 options at a time.
+
+In **Applications → Tracker**, select a row and choose **Change status**. Pick a status, hiring stage or employer reply. Each selection updates the application and its history immediately. Nothing is sent to the employer.
+
+Choosing **Technical interview** moves the application to **Interview** and records an invitation by default. If the employer asks a question at this stage, select **Follow-up question**. The stage stays the same. **Rejection** closes the application and records the reason. Choose **Closed** to close it without recording a rejection. To correct a mistaken reply, choose **Remove reply mark**. Earlier entries and comments remain in the history.
+
+Expand **Next action** to edit the task, due date and comment on a recorded reply. Select **Save**. To prepare for an interview, select the job title and open the **Interview** tab. The company name opens its vacancies.
 
 ### hh.ru status and messages
 
@@ -183,11 +189,17 @@ In **Applications**, set a status, a next action, and a due date. The app keeps 
 
 ### Automatic applications
 
-**CareerAssist sends your résumé automatically by default.** To review each application first, select **Wait for approval before sending** and save your settings separately for hh.ru and Telegram.
+**Try your rules without sending.** Open **Applications → Automatic applications** and choose **Start test mode**. This applies to all rules and clears pending jobs and approvals. Submissions already in progress may finish. Choose **Gmail and websites**, select sources and delivery methods, then choose **Test this rule**. Testing this rule requires no Gmail sign-in, AI or résumé. Wait for new scheduled search results and check the summary and activity log. The test identifies addresses and links without filling out forms. **End test mode** pauses every rule. Tested jobs will not be submitted automatically later.
 
-Saving a rule includes all active hh.ru searches or all active Telegram channels. You can enable a rule before creating schedules. New and resumed schedules join the active rule automatically. Updating the app preserves each rule’s previous selection.
+**Gmail and websites** handles jobs from Telegram, GeekJob, getmatch and Talanto. The selected sources share a daily limit and interval. Approval is on by default. To enable email, choose **Send via Gmail → Allow sending through Gmail** and grant access in Google. This account also checks for replies. CareerAssist attaches a DOCX résumé only when a posting explicitly invites applications at a specific email address.
 
-1. Open **Applications → Automatic applications**. Choose **hh.ru** or **Telegram** on the left. The combined activity log appears below the sources. Choose **Manage scheduled search** to change your schedules.
+For employer forms, enter one allowed site per line, such as `https://careers.example.org`. An empty list requires approval for every form. With a list in place, other sites are skipped. Open links for manual applications from the log. Ambiguous destinations are skipped. Saving changes or pausing this rule cancels its pending jobs and approvals.
+
+**hh.ru and Telegram direct messages send automatically by default.** To review each application first, select **Wait for approval before sending** and save your settings separately for hh.ru and Telegram.
+
+Saving either of these two rules includes all active hh.ru searches or all active Telegram channels. You can enable a rule before creating schedules. New and resumed schedules join the active rule automatically. Updating the app preserves each rule’s previous selection.
+
+1. Open **Applications → Automatic applications**. Choose **hh.ru**, **Telegram** or **Gmail and websites** on the left. The combined activity log appears below the sources. Choose **Manage scheduled search** to change your schedules.
 2. On the right, set the minimum skill match, required skills and exclusions. Use the arrow keys to pick a suggestion and press Enter. To add your own text, press Escape to dismiss suggestions, then Enter. All required skills must match. A single excluded phrase skips the job. Open **How filters and timing work** to see how the app scores jobs without a skills list.
 3. Set the minimum interval between applications to 0–10,080 minutes. Zero means no extra delay. Each source has its own interval and daily limit. For example, after a submission from one Telegram channel, the interval applies to all Telegram channels.
 4. Open **Résumé and delivery**. Check your general résumé, daily limit, contact details, connections and AI provider. New rules default to your latest saved general résumé.
@@ -197,7 +209,7 @@ Saving a rule includes all active hh.ru searches or all active Telegram channels
 
 **Undo edits** restores the last saved text. To finish later, choose **Save and close** or press Esc. Your edits survive a restart. You can also choose **Send** right away to save and send the displayed text without another AI request. **Skip** removes the application from the queue without sending it.
 
-Clearing **Wait for approval before sending** and saving the changes empties the queue for that source. CareerAssist discards pending previews and unprocessed jobs without sending them. New applications go out automatically.
+Clearing **Wait for approval before sending** and saving the changes empties the queue for that source. CareerAssist discards pending previews and unprocessed jobs without sending them. New applications go out automatically except for forms that still require approval.
 
 **How AI is used.** Your AI provider writes a separate letter for each matching job using your profile headline, About me text, desired roles, skills and the job requirements. Sharing cases is off by default. **Match cases from Experience** lets the provider receive up to three relevant cases, including their titles, actions, results and matching skills. Requests may incur charges. If you change providers, confirm the new provider in your automatic application settings. If generation fails, the app skips the application and logs the reason.
 
@@ -260,7 +272,7 @@ Open **Settings → AI and transcription → AI connection** to choose a provide
 | Claude API | Enter an Anthropic Console workspace API key and a model ID available to that workspace. The workspace is billed for API use. [Anthropic authentication](https://platform.claude.com/docs/en/api/overview) | Anthropic, through the Messages API. API billing is separate from a Claude.ai subscription. |
 | Ollama | Start Ollama on this computer, download a model with a command such as `ollama pull llama3.2:3b`, and enter its name from `ollama list`. Use a server version that supports the `:local` source selector. [Ollama setup](https://docs.ollama.com/quickstart) | The local server at `127.0.0.1:11434`. Once the model is downloaded, you can work offline. |
 
-In **AI chat**, select **General chat** and choose a model above the message box. With Codex set to Automatic in Settings, the chat prefers GPT-6.3 Astra, then GPT-6.2 Astra if available to your account. Changing the chat model leaves your global settings in place.
+In **AI chat**, select **General chat** and choose a model above the message box. With Codex set to Automatic in Settings, the chat looks for GPT-6.3 Astra, then GPT-6.2 Astra among the first 20 models. Scroll for more models. Loading more leaves your selection in place. Changing the chat model leaves your global settings in place.
 
 Select **Profile and experience** to ask for a LinkedIn post or interview examples based on your work. Each message then includes your current profile, contacts, salary preferences, workplaces, projects, achievements and cases. Starting or reopening a chat clears the checkbox. Earlier replies can still contain personal details. Start a new chat to exclude them.
 

@@ -110,6 +110,10 @@ def type_number(field, number):
     # WebKitGTK exposes search fields without the AT-SPI EditableText interface.
     if not field.grab_focus():
         raise RuntimeError("Could not focus the vacancy search field")
+    send_keys(number)
+
+
+def send_keys(number):
     x11 = ctypes.CDLL("libX11.so.6")
     xtest = ctypes.CDLL("libXtst.so.6")
     x11.XOpenDisplay.restype = ctypes.c_void_p
@@ -149,6 +153,34 @@ def memory_mib(pid):
         return round(pss(pid) / 1024, 1)
     except OSError:
         return None  # Some kernels restrict smaps, or a child may have just exited.
+
+
+def compare_pages(results, count):
+    def activate(*labels):
+        if not find(*labels, button=True).do_action(0):
+            raise AssertionError(labels)
+
+    activate(f"Выбрать вакансии · {count}", f"Select vacancies · {count}")
+    activate("Снять выбор", "Clear selection")
+    find("Выбрать вакансии · 0", "Select vacancies · 0")
+    type_number(find("Поиск вакансий", "Find vacancies", field=True), 777)
+    matches = [i for i in range(count, 0, -1) if "777" in str(i)]
+    matched = len(matches)
+    find(f"Engineer {matches[0]} Компания {matches[0] % 1000}")
+    activate("Дальше", "Next")
+    find(f"Engineer {matches[20]} Компания {matches[20] % 1000}")
+    measure(results, "select_results", find("Выбрать найденные", "Select results", button=True),
+            f"Выбрать вакансии · {matched}", f"Select vacancies · {matched}")
+    find("Все навыки · 5", "All skills · 5")
+    measure(results, "companies", find("Компании", "Companies", button=True),
+            "Компания 0 50 вакансий", "Компания 0 50 vacancies")
+    activate("Дальше", "Next")
+    find("Компания 20", "Компания 20 50 вакансий", "Компания 20 50 vacancies")
+    type_number(find("Поиск по названию компании", "Search company names", field=True), 777)
+    activate("Компания 777 50 вакансий", "Компания 777 50 vacancies")
+    find("Engineer 49777")
+    activate("Дальше", "Next")
+    find("Engineer 29777")
 
 
 def run(args, root):
@@ -207,6 +239,8 @@ def run(args, root):
             if not find("Карточки", "Cards").do_action(0):
                 raise AssertionError("Cannot switch to cards")
             measure(results, prefix + "examples", find("С примерами · 1", "With examples · 1"), "Rust")
+            if not turn and count == 50_000:
+                compare_pages(results, count)
         with sqlite3.connect(db) as conn:
             rows = conn.execute("SELECT vacancy_id FROM vacancy_inbox WHERE status='favorite'").fetchall()
             if rows or conn.execute("SELECT COUNT(*) FROM vacancy").fetchone()[0] != count:

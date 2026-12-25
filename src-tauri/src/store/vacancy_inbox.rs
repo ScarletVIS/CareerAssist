@@ -90,6 +90,7 @@ pub(super) fn restore(tx: &Transaction<'_>, data: &Snapshot) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn favorite_ids(conn: &Connection) -> Result<Vec<i64>> {
     Ok(conn
         .prepare(

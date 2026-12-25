@@ -511,8 +511,8 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
   let rehearsal, rehearsalBusy = false, rehearsalDraft = false;
   let dictating = false;
   const takes = createAnswerTakes({id, lang, tr, invoke, isCurrent, options, openSettings,
-    onDelete(recordingId) {
-      current.answerRecordings = current.answerRecordings.filter(row => row.recordingId !== recordingId);
+    onDelete() {
+      countTake(-1);
       dictation.reset();
     },
     onBusy(deleting) {
@@ -521,9 +521,13 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       sync();
     },
   });
-  function bindTakes() {
-    const rows = (current.answerRecordings ?? []).filter(row => row.index === selected);
-    takes.bind(rows, discussion.recordingPath);
+  function countTake(change) {
+    const counts = [...(current.answerRecordingCounts ?? [])];
+    counts[selected] = (counts[selected] ?? 0) + change;
+    current = {...current, answerRecordingCounts: counts};
+  }
+  function bindTakes(saved) {
+    return takes.bind(selected, discussion.recordingPath, current.answerRecordingCounts?.[selected], saved);
   }
   const dictation = createDictation({id, lang, tr, element, action, invoke, isCurrent, openRecordingSettings,
     openTranscriptionSettings, supported: recorder.supported, transcriberReady: recorder.transcriberReady,
@@ -537,8 +541,8 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
       const saved = await invoke("interview_take_save", {id, revision: current.revision, index: selected,
         path: discussion.recordingPath, audio, transcript});
       if (!isCurrent()) return;
-      current.answerRecordings = [saved, ...(current.answerRecordings ?? [])];
-      bindTakes();
+      countTake(1);
+      await bindTakes(saved);
     },
     onText(text) {
       const {input} = answerField;
@@ -720,14 +724,13 @@ export async function renderInterview({content, toolbar, lang, invoke, isCurrent
     if (reviewPanel && items[selected]) {
       reviewPanel.sync(items[selected], provider, disabled);
       view.sync(busy || recordingPending);
-      const recorded = new Set(current.answerRecordings?.map(take => take.index));
       for (const row of questions.children) {
         const entry = items[row.questionIndex];
         const dirty = changes[row.questionIndex];
         const state = dirty ? tr("Черновик", "Draft")
           : entry.review ? tr("Проверено", "Reviewed")
           : entry.answer.trim() ? tr("Есть ответ", "Answered") : "";
-        row.answerStatus.textContent = recorded.has(row.questionIndex)
+        row.answerStatus.textContent = current.answerRecordingCounts?.[row.questionIndex]
           ? [state, tr("Есть запись", "Recorded")].filter(Boolean).join(" · ")
           : state || tr("Без ответа", "Unanswered");
       }

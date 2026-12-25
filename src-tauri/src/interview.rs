@@ -38,7 +38,7 @@ pub(crate) struct Workspace {
     cases: Vec<CaseRef>,
     has_application: bool,
     screening: Option<interview::screening::Screening>,
-    answer_recordings: Vec<interview::takes::Take>,
+    answer_recording_counts: Vec<usize>,
 }
 
 #[derive(Serialize)]
@@ -94,11 +94,11 @@ fn workspace(
         vacancy_title,
         company,
         revision,
+        answer_recording_counts: interview::takes::counts(conn, id, questions.len())?,
         questions,
         cases,
         has_application,
         screening: interview::screening::get(conn, id)?,
-        answer_recordings: interview::takes::list(conn, id)?,
     })
 }
 

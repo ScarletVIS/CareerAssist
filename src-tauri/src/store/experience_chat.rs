@@ -114,8 +114,9 @@ fn title(source: &str) -> String {
 }
 
 pub(crate) fn list(conn: &Connection) -> Result<Vec<Summary>> {
-    let mut stmt = conn.prepare("SELECT id,title FROM experience_chat ORDER BY position DESC")?;
-    let rows = stmt.query_map([], |row| {
+    let mut stmt =
+        conn.prepare("SELECT id,title FROM experience_chat ORDER BY position DESC LIMIT ?1")?;
+    let rows = stmt.query_map([HISTORY_LIMIT], |row| {
         Ok(Summary {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -192,6 +193,43 @@ pub(crate) fn matches(
     let draft = chat.draft.ok_or(NO_DRAFT)?;
     let context = experience_context::lookup(&tx, &chat.source, &chat.clarifications)?;
     cv_import::experience_matches(&tx, &draft, &context)
+}
+
+pub(crate) fn options(
+    conn: &mut Connection,
+    id: i64,
+    revision: i64,
+    kind: super::experience::Kind,
+    query: &str,
+    before: Option<&str>,
+) -> Result<cv_import::ExperiencePage> {
+    let tx = conn.transaction()?;
+    // Scrolling only needs draft keys that can collide with a saved record.
+    // Keep the messages, descriptions, skills and other draft fields in SQLite.
+    let (position, completed, draft, keys): (i64, bool, bool, String) = tx
+        .query_row(
+            "SELECT position, json_extract(state,'$.saved') IS NOT NULL,
+            json_extract(state,'$.draft') IS NOT NULL,
+            (SELECT json_group_array(json_extract(item.value,'$.key'))
+             FROM json_each(state,'$.draft') AS section JOIN json_each(section.value) AS item
+             WHERE section.key IN ('workplaces','projects','achievements')
+               AND json_extract(item.value,'$.key') LIKE 'saved:%')
+         FROM experience_chat WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?
+        .ok_or(NOT_FOUND)?;
+    if position != revision {
+        return Err(STALE.into());
+    }
+    if completed {
+        return Err(COMPLETED.into());
+    }
+    if !draft {
+        return Err(NO_DRAFT.into());
+    }
+    cv_import::experience_options(&tx, kind, query, before, &serde_json::from_str(&keys)?)
 }
 
 pub(crate) fn resolve_saved_question(
@@ -367,3 +405,55 @@ pub(crate) fn apply(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn saved_options_are_paged_scoped_to_revision_and_keep_draft_keys_distinct() {
+    use super::experience::Kind;
+    use serde_json::json;
+    let mut db = super::open(std::path::Path::new(":memory:")).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<40)
+         INSERT INTO experience_entry(id,kind,title,company,description,role,employment,work_format,start_month,end_month,ongoing)
+            SELECT i,'workplace','Инженер',printf('Компания %02d',i),'','','','','2023-02','',0 FROM n;
+         INSERT INTO experience_entry(id,kind,title,company,description,role,employment,work_format,start_month,end_month,ongoing,workplace_id)
+            SELECT id+100,'project',printf('Проект %02d',id),'','','','','','','',0,id FROM experience_entry WHERE kind='workplace';"
+    ).unwrap();
+    let chat = serde_json::from_value(json!({
+        "source":"Draft", "questions":[], "clarifications":[],
+        "draft":{
+            "workplaces":[{"key":"saved:40","title":"Other","company":"Other"}],
+            "projects":[{"key":"saved:140","title":"Other"}],
+            "achievements":[{"key":"saved:40:", "title":"Other"}]
+        },
+        "messages":[{"role":"user","text":"Draft"}]
+    }))
+    .unwrap();
+    let SavedChat { id, revision, .. } = save(&mut db, None, None, chat).unwrap();
+    let matches = matches(&mut db, id, revision).unwrap();
+    assert_eq!(serde_json::to_value(matches).unwrap()["choices"], json!([]));
+    let page = |db: &mut Connection, kind, query: &str, before: Option<&str>| {
+        serde_json::to_value(options(db, id, revision, kind, query, before).unwrap()).unwrap()
+    };
+    let first = page(&mut db, Kind::Project, "", None);
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    assert_eq!(first["before"], "120");
+    assert_eq!(first["more"], true);
+    let last = page(&mut db, Kind::Project, "", first["before"].as_str());
+    assert_eq!(last["items"].as_array().unwrap().len(), 20);
+    assert_eq!(last["items"][0]["id"], 121);
+    assert!(last["before"].is_null());
+    assert_eq!(last["more"], false);
+    let one = page(&mut db, Kind::Project, "комПАнИЯ ４０", None);
+    assert_eq!(one["items"].as_array().unwrap().len(), 1);
+    let project = &one["items"][0];
+    assert_eq!(project, &last["items"][19]);
+    assert_eq!(project["key"], "saved:140:");
+    assert_eq!(project["ownerKey"], "saved:40::");
+    assert_eq!(project["ownerCompany"], "Компания 40");
+    assert_eq!(project["ownerLabel"], "Инженер · Компания 40 · 2023-02");
+    let employer = page(&mut db, Kind::Workplace, "40 · 2023-02", None);
+    assert_eq!(project["ownerKey"], employer["items"][0]["key"]);
+    assert!(options(&mut db, id, revision + 1, Kind::Project, "", None).is_err());
+    assert!(options(&mut db, id, revision, Kind::Achievement, "", None).is_err());
+}

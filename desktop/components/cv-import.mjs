@@ -99,7 +99,7 @@ function recordName(item) {
   return [item.title, item.company, item.startMonth].filter(Boolean).join(" · ");
 }
 
-function field(parent, key, value, tr, links = [], compact = false) {
+function field(parent, key, value, tr, links, compact = false) {
   const [ru, en, type = "text"] = fields[key];
   const name = key === "languageLevel" ? "level" : key;
   let input, read;
@@ -141,10 +141,10 @@ function field(parent, key, value, tr, links = [], compact = false) {
     parent.append(label(tr(ru, en), input));
   }
   if (type === "link" || options[type]) {
-    const entries = type === "link" ? links.map(item => [item.key, recordName(item)])
+    const entries = type === "link" ? links.entriesFor(value)
       : options[type].map(([id, ru, en = ru]) => [id, tr(ru, en)]);
     setSelectOptions(input, [["", tr("Не указано", "Unspecified")], ...entries],
-      {label:tr(ru, en), lang:tr("ru", "en"), value:value ?? ""});
+      {label:tr(ru, en), lang:tr("ru", "en"), value:value ?? "", source:links?.source});
   }
   return {name, input, read};
 }
@@ -166,7 +166,8 @@ function record(parent, item, keys, title, required, tr, {links = {}, expanded =
     if (!workplace.disabled) directWorkplace = workplace.value;
     const owner = projectOwner(project.value);
     setSelectDisabled(workplace, owner !== undefined);
-    setSelectValue(workplace, owner ?? directWorkplace);
+    const key = owner ?? directWorkplace;
+    setSelectValue(workplace, key, links.workplaceLabel(key, project.value));
   } : undefined;
   if (syncLink) project.onchange = syncLink;
   else if (workplace) workplace.onchange = syncLinks;
@@ -211,36 +212,80 @@ function chatRecords(draft, matches, saved) {
   return records;
 }
 
-export function buildImportReview(parent, draft, tr, onSelectionChange, expandSingle = false, matches = null) {
-  const profile = draft.profile ?? {};
-  const settings = Object.keys(profile).some(key => Array.isArray(profile[key]) ? profile[key].length : profile[key] != null && profile[key] !== "");
-  const choices = matches?.choices ?? [];
-  const saved = new Map(choices.map(item => [item.id, item]));
-  const savedWorkplaces = new Set();
-  const cards = matches ? chatRecords(draft, matches, saved) : draft;
-  const links = {
-    workplaceKey:[...(cards.workplaces ?? [])],
-    projectKey:[...(cards.projects ?? [])],
-  };
-  const projectOwners = new Map();
-  for (const item of choices) {
-    if (item.kind === "workplace") {
-      links.workplaceKey.push(item);
-      savedWorkplaces.add(item.key);
-    }
-    if (item.kind === "project") {
-      const owner = saved.get(item.workplaceId);
-      links.projectKey.push({...item, company:owner?.company});
-      projectOwners.set(item.key, owner?.key ?? "");
-    }
+export async function buildChatReview(parent, draft, tr, onSelectionChange, matches, load) {
+  const pinned = new Map(matches.choices.map(item => [item.id, item]));
+  const cards = chatRecords(draft, matches, pinned);
+  const hasProjectField = cards.achievements.length || cards.cases.length;
+  const [workplace, project] = await Promise.all([
+    (hasProjectField || cards.projects.length) && load("workplace", "", null),
+    hasProjectField && load("project", "", null),
+  ]);
+  return buildImportReview(parent, cards, tr, onSelectionChange, {matches, pinned, load, workplace, project});
+}
+
+function linkCatalog(kind, local, chat, saved) {
+  const draft = local.map(item => [item.key, recordName(item)]);
+  const entry = item => [item.key, recordName(kind === "project"
+    ? {...item, company:item.ownerCompany ?? chat.pinned.get(item.workplaceId)?.company ?? item.company}
+    : item)];
+  const first = chat?.[kind];
+  for (const item of first?.items ?? []) {
+    if (!saved.has(item.key)) saved.set(item.key, item);
   }
+  // Pin only this field's selection. Other matches belong to the draft and
+  // could otherwise duplicate an entire later page of the dropdown.
+  const entries = [...draft, ...(first?.items ?? []).map(entry)];
+  function entriesFor(value) {
+    const selected = saved.get(value);
+    if (selected?.kind !== kind || entries.some(([key]) => key === value)) return entries;
+    return [entry(selected), ...entries];
+  }
+  if (!first?.more) return {entriesFor};
+  // Keep the record for a later page only while visible or explicitly selected.
+  const records = new WeakMap();
+  const source = {
+    before:first.before,
+    async load(query, before) {
+      const page = await chat.load(kind, query, before);
+      const rows = page.items.map(item => {
+        const row = entry(item);
+        records.set(row, item);
+        return row;
+      });
+      if (query && before == null) {
+        const normalize = text => text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
+        const term = normalize(query);
+        rows.unshift(...draft.filter(([, label]) => normalize(label).includes(term)));
+      }
+      return {entries:rows, before:page.before, more:page.more};
+    },
+    remember(row) {
+      const item = records.get(row);
+      if (item) saved.set(item.key, item);
+    },
+  };
+  return {entriesFor, source};
+}
+
+function buildImportReview(parent, cards, tr, onSelectionChange, chat) {
+  const profile = cards.profile ?? {};
+  const settings = Object.keys(profile).some(key => Array.isArray(profile[key]) ? profile[key].length : profile[key] != null && profile[key] !== "");
+  const saved = new Map((chat?.matches.choices ?? []).map(item => [item.key, item]));
+  const links = {
+    workplaceKey:linkCatalog("workplace", cards.workplaces ?? [], chat, saved),
+    projectKey:linkCatalog("project", cards.projects ?? [], chat, saved),
+    workplaceLabel(key, project) {
+      return saved.has(key) ? recordName(saved.get(key)) : saved.get(project)?.ownerLabel;
+    },
+  };
   const checks = [];
   const linkedRecords = [];
   const workplaces = new Map();
   const projects = new Map();
-  const workplaceSelected = key => savedWorkplaces.has(key) || workplaces.get(key)?.checked;
+  const workplaceSelected = key => saved.get(key)?.kind === "workplace" || workplaces.get(key)?.checked;
   function projectOwner(key) {
-    if (projectOwners.has(key)) return projectOwners.get(key);
+    const item = saved.get(key);
+    if (item?.kind === "project") return item.ownerKey ?? chat.pinned.get(item.workplaceId)?.key ?? "";
     const project = projects.get(key);
     if (!project?.checkbox.checked) return undefined;
     const owner = project.workplace.value;
@@ -269,7 +314,7 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
       const {checkbox, control} = choice(tr(ru, en));
       checkbox.setAttribute("aria-label", tr(`Импортировать поле «${ru}»`, `Import ${en.toLowerCase()}`));
       wrapper.append(control);
-      const binding = field(wrapper, key, value, tr, [], true);
+      const binding = field(wrapper, key, value, tr, undefined, true);
       basic.push(bind({checkbox, ...binding}));
       identity.append(wrapper);
     }
@@ -281,7 +326,7 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
     }
   }
   const entries = [];
-  const expand = expandSingle && sections.reduce((count, [key]) => count + (cards[key]?.length ?? 0), 0) === 1;
+  const expand = chat && sections.reduce((count, [key]) => count + (cards[key]?.length ?? 0), 0) === 1;
   for (const [key, ru, en, keys] of sections) {
     const items = cards[key] ?? [];
     if (!items.length) continue;
@@ -302,6 +347,14 @@ export function buildImportReview(parent, draft, tr, onSelectionChange, expandSi
   return {
     empty:checks.length === 0,
     hasSelection: () => checks.some(check => check.checked),
+    matches(selected) {
+      const used = new Set([...selected.projects, ...selected.achievements, ...selected.cases]
+        .flatMap(item => [item.workplaceKey, item.projectKey]));
+      const {workplaces, projects} = chat.matches;
+      const choices = [...saved.values()].filter(item => used.has(item.key))
+        .map(({ownerKey, ownerLabel, ownerCompany, ...item}) => item);
+      return {workplaces, projects, choices};
+    },
     read() {
       const result = {profile:{}, workplaces:[], projects:[], achievements:[], cases:[]};
       for (const {checkbox, name, input, read} of basic) {

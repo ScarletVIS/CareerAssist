@@ -8,7 +8,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-const VERSION: u32 = 16;
+const VERSION: u32 = 17;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -460,6 +460,8 @@ pub(crate) fn inspect(json: &str) -> Result<Summary> {
 pub(crate) fn restore(conn: &mut Connection, json: &str) -> Result<Summary> {
     let backup = Backup::parse(json)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::recommendations::reset(&tx)?;
+    super::unified_apply::reset_collection(&tx)?;
     super::telegram_apply::reset_collection(&tx)?;
     super::external_apply::reset_collection(&tx)?;
     experience::clear(&tx)?;

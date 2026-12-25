@@ -454,8 +454,11 @@ pub(crate) async fn ai_codex_account(app: AppHandle) -> Result<codex::CodexAccou
 }
 
 #[tauri::command]
-pub(crate) async fn ai_codex_models(app: AppHandle) -> Result<Vec<codex::CodexModel>, String> {
-    codex::models(&codex_dir(&app)?).await
+pub(crate) async fn ai_codex_models(
+    app: AppHandle,
+    before: Option<String>,
+) -> Result<codex::CodexModelPage, String> {
+    codex::models(&codex_dir(&app)?, before.as_deref()).await
 }
 
 #[tauri::command]

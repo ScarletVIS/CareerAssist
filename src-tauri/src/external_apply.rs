@@ -43,8 +43,12 @@ pub(crate) fn external_apply_save(
     db: Db<'_>,
     rule: store::Rule,
     reviewed_contacts: store::Contacts,
+    dry_run: Option<bool>,
 ) -> Result<(), String> {
-    with_db(db, |conn| store::save(conn, &rule, &reviewed_contacts))
+    with_db(db, |conn| {
+        crate::store::apply_claim::check_mode(conn, dry_run.unwrap_or(false))?;
+        store::save(conn, &rule, &reviewed_contacts)
+    })
 }
 
 #[tauri::command]
@@ -202,7 +206,7 @@ pub(crate) async fn external_apply_tick(
             store::skip(conn, &work, apply_letter::CHANGED)?;
             return Ok(false);
         }
-        store::reserve(conn, &work, form.posting_url())
+        store::reserve_page(conn, &work, form.posting_url(), form.page_url())
     })? {
         return Ok(0);
     }

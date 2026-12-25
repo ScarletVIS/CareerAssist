@@ -107,6 +107,7 @@ fn deletes_only_the_owned_version_and_retains_application_history() {
             next_action: "Confirm interview".into(),
         },
         Some("2030-12-01".into()),
+        None,
     )
     .unwrap();
     let saved = save(&mut db, draft()).unwrap();

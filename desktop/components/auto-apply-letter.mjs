@@ -1,11 +1,6 @@
 import {configuredProviderOptions, providerNames} from "./ai-draft.mjs";
 import {button, element} from "./application-fields.mjs";
 
-function hasProfessionalDetails(profile) {
-  return Boolean(profile?.role?.trim() || profile?.summary?.trim() ||
-    profile?.details?.positions?.some(item => item.title.trim()) || profile?.skills?.some(skill => skill.trim()));
-}
-
 function providerLabel(key) {
   if (key === "claudeCode") return "Anthropic (Claude Code)";
   if (key === "claude") return "Anthropic (Claude API)";
@@ -15,11 +10,14 @@ function providerLabel(key) {
 export function applicationLetter(ctx, details, telegram, includeCases) {
   const {tr, profile, aiPreferences} = ctx;
   const provider = configuredProviderOptions(aiPreferences)?.provider;
-  const ready = hasProfessionalDetails(profile);
+  const ready = Boolean(profile?.ready);
   const title = telegram ? tr("Сообщение с ИИ", "AI message") : tr("Сопроводительное письмо с ИИ", "AI cover letter");
   const description = telegram
     ? tr("Перед каждой отправкой резюме в Telegram ИИ напишет отдельное сообщение по вашему профилю и требованиям вакансии.",
       "Before each résumé is sent on Telegram, AI will write a new message based on your profile and the job requirements.")
+    : ctx.unified
+    ? tr("Для Gmail и форм с полем для письма ИИ подготовит текст по профилю и требованиям вакансии.",
+      "AI writes a cover letter for Gmail and forms with a letter field using your profile and the job requirements.")
     : tr("Если форма принимает резюме и в ней есть поле для письма, ИИ напишет отдельное письмо по вашему профилю и требованиям вакансии. Без поля для письма уйдёт только резюме с контактами.",
       "AI will write a new letter for each job based on your profile and the job requirements when the form accepts a résumé and has a cover letter field. Without that field, only your résumé and contact details are sent.");
   const section = element("fieldset");

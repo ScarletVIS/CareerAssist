@@ -1,4 +1,5 @@
-import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+import {setSelectOptions, setSelectDisabled, setSelectValue} from "./paged-select.mjs";
+import {showCodexModels} from "./codex-models.mjs";
 import {documentEdit} from "./document-edit.mjs";
 import {restoreInterest} from "./application-interest.mjs";
 import {readingButton} from "./document-reading.mjs";
@@ -128,18 +129,18 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   let claudeKey = aiPreferences?.apiKey ?? "";
   let selected = aiPreferences?.provider ?? provider.value;
   let accountRequest = 0;
-  let availableModels;
-  provider.value = selected;
+  let checkModel;
+  setSelectValue(provider, selected);
 
-  function showModels() {
+  function showModels(page) {
     if (!codexModel) return;
-    const models = availableModels ?? [];
-    const saved = names.codex;
-    const missing = saved && !models.some(item => item.id === saved);
-    const choices = [["", t.automatic], ...models.map(({id, displayName}) => [id, displayName])];
-    if (missing) choices.push([saved, saved]);
-    setSelectOptions(codexModel.select, choices, {lang, value: saved, label: t.codexModel});
-    if (availableModels) modelStatus(missing ? t.modelNotListed : "");
+    const current = accountRequest;
+    checkModel = showCodexModels(codexModel.select, invoke, page, {
+      lang, value:names.codex, label:t.codexModel, automatic:t.automatic,
+      onMissing(missing) {
+        if (current === accountRequest && isCurrent()) modelStatus(missing ? t.modelNotListed : "");
+      },
+    });
   }
 
   function modelStatus(message) {
@@ -151,10 +152,9 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   async function refreshModels(relevant) {
     modelStatus(t.checkingModels);
     try {
-      const models = await invoke("ai_codex_models");
+      const models = await invoke("ai_codex_models", {before:null});
       if (!relevant()) return;
-      availableModels = models;
-      showModels();
+      showModels(models);
     } catch (cause) {
       if (relevant()) modelStatus(providerError(cause, lang));
     }
@@ -166,7 +166,6 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     const messages = t.accounts[selected];
     accountStatus.hidden = !messages;
     accountStatus.textContent = "";
-    availableModels = undefined;
     showModels();
     modelStatus("");
     if (accountStatus.hidden) return;
@@ -212,13 +211,14 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
   model.oninput = () => onChange();
   if (codexModel) codexModel.select.onchange = () => {
     names.codex = codexModel.select.value;
-    showModels();
+    checkModel?.();
     onChange();
   };
   if (managePreferences) key.oninput = () => onChange();
 
   function setBusy(busy) {
-    for (const control of [request, provider, model, key, login, logout]) control.disabled = busy;
+    for (const control of [request, model, key, login, logout]) control.disabled = busy;
+    setSelectDisabled(provider, busy);
     if (codexModel) setSelectDisabled(codexModel.select, busy);
     onBusy?.(busy);
   }
@@ -231,7 +231,6 @@ export function bindProvider(controls, {invoke, lang, isCurrent, aiPreferences, 
     if (showAccount) {
       ++accountRequest;
       accountStatus.textContent = "";
-      availableModels = undefined;
       showModels();
       modelStatus("");
     }
@@ -290,10 +289,10 @@ function field(title, input) {
 export function createProviderFields(lang, showCodexModel = false) {
   const t = labels[lang] ?? labels.ru;
   const provider = el("select");
-  for (const [id, title] of [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"],
-    ["claudeCode", "Anthropic · Claude Code"], ["claude", "Anthropic · Claude API"]]) {
-    provider.add(new Option(title, id));
-  }
+  const providerField = field(t.provider, provider);
+  setSelectOptions(provider, [["ollama", "Ollama · localhost"], ["codex", "OpenAI · Codex"],
+    ["claudeCode", "Anthropic · Claude Code"], ["claude", "Anthropic · Claude API"]],
+    {label: t.provider, lang, value: "ollama"});
   const model = el("input");
   const key = el("input");
   key.type = "password";
@@ -321,7 +320,7 @@ export function createProviderFields(lang, showCodexModel = false) {
   request.type = "button";
   const status = el("p");
   status.setAttribute("role", "status");
-  const fields = [field(t.provider, provider), help, accountStatus, account, modelField, keyField];
+  const fields = [providerField, help, accountStatus, account, modelField, keyField];
   let codexModel;
   if (showCodexModel) {
     const select = el("select");

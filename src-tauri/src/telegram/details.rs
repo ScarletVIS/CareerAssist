@@ -59,6 +59,16 @@ fn detail_label(label: &str) -> bool {
 }
 
 fn candidate(raw: &str, label: &str) -> Option<Url> {
+    filtered_link(raw, label, false)
+}
+
+// An application path can be shown to the candidate without becoming a
+// destination for automatic Telegram description downloads.
+pub(crate) fn application_link(raw: &str, label: &str) -> Option<Url> {
+    filtered_link(raw, label, true)
+}
+
+fn filtered_link(raw: &str, label: &str, application: bool) -> Option<Url> {
     if raw.contains(['\\', '@']) || raw.chars().any(char::is_control) {
         return None;
     }
@@ -96,43 +106,46 @@ fn candidate(raw: &str, label: &str) -> Option<Url> {
     let path = url.path().trim_matches('/').to_ascii_lowercase();
     let segments: Vec<_> = path.split('/').collect();
     let last = *segments.last()?;
-    if matches!(
-        last,
-        "about" | "company" | "companies" | "search" | "all" | "list"
-    ) || segments.iter().any(|s| {
-        matches!(
-            *s,
-            "auth"
-                | "login"
-                | "logout"
-                | "unsubscribe"
-                | "register"
-                | "redirect"
-                | "download"
-                | "delete"
-                | "reset"
-                | "confirm"
-                | "verify"
-                | "oauth"
-                | "apply"
+    if (!application && segments.contains(&"apply"))
+        || matches!(
+            last,
+            "about" | "company" | "companies" | "search" | "all" | "list"
         )
-    }) {
+        || segments.iter().any(|s| {
+            matches!(
+                *s,
+                "auth"
+                    | "login"
+                    | "logout"
+                    | "unsubscribe"
+                    | "register"
+                    | "redirect"
+                    | "download"
+                    | "delete"
+                    | "reset"
+                    | "confirm"
+                    | "verify"
+                    | "oauth"
+            )
+        })
+    {
         return None;
     }
-    let job_path = segments.iter().any(|s| {
-        matches!(
-            *s,
-            "jobs"
-                | "job"
-                | "career"
-                | "careers"
-                | "positions"
-                | "openings"
-                | "vacancy"
-                | "vacancies"
-                | "vacantes"
-        )
-    });
+    let job_path = (application && segments.contains(&"apply"))
+        || segments.iter().any(|s| {
+            matches!(
+                *s,
+                "jobs"
+                    | "job"
+                    | "career"
+                    | "careers"
+                    | "positions"
+                    | "openings"
+                    | "vacancy"
+                    | "vacancies"
+                    | "vacantes"
+            )
+        });
     // Keep only job selectors. Avoid forwarding tracking tags or arbitrary
     // query parameters to a third party, even for a well-known job board.
     let mut ids = Vec::new();
@@ -172,11 +185,22 @@ fn candidate(raw: &str, label: &str) -> Option<Url> {
 // Keep URLs hidden underneath labels such as “Подробнее”. A deceptive URL
 // label must not cause either its text or its actual destination to be fetched.
 pub(super) fn annotate_links(body: &dom_query::Selection<'_>) {
-    for anchor in body.select("a[href]").iter() {
+    annotate_anchors(&body.select("a[href]"));
+}
+
+pub(crate) fn annotate_anchors(anchors: &dom_query::Selection<'_>) {
+    for anchor in anchors.iter() {
         let href = anchor.attr_or("href", "");
         let text = anchor.text();
         let label = text.trim();
-        if label.contains("://") {
+        if label.contains('@') && !label.starts_with('@') {
+            if !href
+                .strip_prefix("mailto:")
+                .is_some_and(|email| email.eq_ignore_ascii_case(label))
+            {
+                anchor.set_text("(адрес ссылки отличается / link differs)");
+            }
+        } else if label.contains("://") {
             if label != href.as_ref()
                 && label.contains("https://")
                 && Url::parse(label).ok() != Url::parse(&href).ok()
@@ -184,7 +208,7 @@ pub(super) fn annotate_links(body: &dom_query::Selection<'_>) {
                 anchor.set_text("(адрес ссылки отличается / link differs)");
             }
         } else if !label.starts_with('@')
-            && let Some(url) = candidate(&href, label)
+            && let Some(url) = application_link(&href, label)
         {
             anchor.set_text(&format!("{label} ⟨{url}⟩"));
         }

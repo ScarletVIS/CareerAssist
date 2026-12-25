@@ -1,6 +1,6 @@
 [package]
 name = "careerassist-desktop"
-version = "0.25.0"
+version = "0.26.0"
 edition = "2024"
 description = "Личный рабочий стол для поиска работы"
 authors = ["CareerAssist contributors"]
@@ -23,7 +23,7 @@ lopdf = { version = "0.48", default-features = false }
 ttf-parser = "0.25"
 roxmltree = "0.21"
 careerassist = { path = ".." }
-rusqlite = { version = "0.37", features = ["blob", "bundled"] }
+rusqlite = { version = "0.37", features = ["blob", "bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"

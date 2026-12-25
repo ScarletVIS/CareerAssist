@@ -99,5 +99,5 @@
   color: var(--sub);
   font-size: .8rem;
 }
-.vacancy-archive select { width: auto; min-height: 2rem; }
+.vacancy-archive .paged-select { width: 10rem; }
 .vacancy-archive-note { margin: 0 0 1rem; font-size: .875rem; color: var(--sub); }

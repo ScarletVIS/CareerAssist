@@ -41,11 +41,14 @@ pub(crate) fn validate_message(
 pub(crate) fn apply_review_edit(
     db: crate::Db<'_>,
     telegram: bool,
+    unified: Option<bool>,
     id: String,
     message: String,
 ) -> Result<String, String> {
     crate::with_db(db, |conn| {
-        if telegram {
+        if unified.unwrap_or(false) {
+            crate::store::unified_apply::edit_review(conn, &id, &message)
+        } else if telegram {
             crate::store::telegram_apply::edit_review(conn, &id, &message)
         } else {
             crate::store::external_apply::edit_review(conn, &id, &message)
@@ -58,9 +61,15 @@ pub(crate) fn fingerprint(value: &impl Serialize) -> crate::store::Result<String
 }
 
 #[tauri::command]
-pub(crate) fn apply_review_pending(db: crate::Db<'_>, telegram: bool) -> Result<bool, String> {
+pub(crate) fn apply_review_pending(
+    db: crate::Db<'_>,
+    telegram: bool,
+    unified: Option<bool>,
+) -> Result<bool, String> {
     crate::with_db(db, |conn| {
-        let sql = if telegram {
+        let sql = if unified.unwrap_or(false) {
+            "SELECT EXISTS(SELECT 1 FROM active_unified_apply WHERE status='review')"
+        } else if telegram {
             "SELECT EXISTS(SELECT 1 FROM telegram_apply_job j JOIN telegram_channel c ON c.id=j.channel_id
              WHERE j.review_id IS NOT NULL AND c.enabled=1 AND c.stopped=0)"
         } else {

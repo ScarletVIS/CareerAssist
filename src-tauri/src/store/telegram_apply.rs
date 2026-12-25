@@ -1,6 +1,7 @@
 //! Schedule and delivery log for applications to contacts listed in Telegram vacancy posts.
 use super::{
-    Result, apply_filters::Filters, documents, intake, scheduled_sources::Provider, vacancy_inbox,
+    Result, apply_claim, apply_filters::Filters, documents, intake, scheduled_sources::Provider,
+    vacancy_inbox,
 };
 use crate::{apply_letter::Candidate, telegram_sender::Delivery};
 
@@ -235,10 +236,10 @@ fn read_work(r: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
 }
 
 pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
-    Ok(conn
+    let work = conn
         .query_row(
             &format!(
-                "{WORK} AND j.review_id IS NULL AND {DELIVERY_ALLOWED}
+                "{WORK} AND j.review_id IS NULL AND ((SELECT dry_run FROM unified_apply_rule) OR ({DELIVERY_ALLOWED}))
            AND (r.require_confirmation=0 OR (SELECT count(*) FROM telegram_apply_job q
                  JOIN telegram_channel ch ON ch.id=q.channel_id
                  WHERE q.review_id IS NOT NULL AND ch.enabled=1 AND ch.stopped=0)<10)
@@ -247,7 +248,30 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
             [],
             read_work,
         )
-        .optional()?)
+        .optional()?;
+    if let Some(work) = &work
+        && apply_claim::dry_run(conn)?
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reason = match crate::telegram_apply::recipient_for(work) {
+            Ok(_) => {
+                let keys = apply_claim::Keys::new(&work.draft(), None)?;
+                if let Some(reason) = load(&tx)?.filters.rejection(&tx, &work.draft())? {
+                    reason
+                } else if keys.blocked(&tx)? {
+                    apply_claim::DUPLICATE.into()
+                } else {
+                    keys.claim(&tx, &work.post_url, true)?;
+                    apply_claim::TEST.into()
+                }
+            }
+            Err(reason) => reason.to_owned(),
+        };
+        skip(&tx, work, &reason)?;
+        tx.commit()?;
+        return Ok(None);
+    }
+    Ok(work)
 }
 
 pub(crate) fn skip(conn: &Connection, work: &Work, reason: &str) -> Result<()> {
@@ -284,9 +308,13 @@ fn reserve_checked(
     let Some(body_key) = eligible(tx, work, username, review_id)? else {
         return Ok(false);
     };
-    Ok(tx.execute("UPDATE telegram_apply_job SET status='pending',attempted_at=unixepoch(),recipient=?1,body_key=?2
+    let reserved=tx.execute("UPDATE telegram_apply_job SET status='pending',attempted_at=unixepoch(),recipient=?1,body_key=?2
         WHERE post_url=?3 AND status='queued' AND review_id IS ?4",
-        params![username,body_key,work.post_url,review_id])? == 1)
+        params![username,body_key,work.post_url,review_id])? == 1;
+    if reserved {
+        apply_claim::Keys::new(&work.draft(), None)?.claim(tx, &work.post_url, false)?;
+    }
+    Ok(reserved)
 }
 
 pub(crate) fn prepare_letter(
@@ -377,7 +405,11 @@ fn eligible(
         ],
         |r| r.get(0),
     )?;
-    if unavailable || super::workspace::tracker_blocks_source(tx, &work.post_url)? {
+    if unavailable
+        || apply_claim::dry_run(tx)?
+        || apply_claim::Keys::new(&draft, None)?.blocked(tx)?
+        || super::workspace::tracker_blocks_source(tx, &work.post_url)?
+    {
         dismiss(
             tx,
             work,
@@ -402,6 +434,9 @@ pub(crate) fn finish(conn: &mut Connection, work: &Work, outcome: &Delivery) -> 
         WHERE post_url=?3 AND status='pending'",
         params![status, message, work.post_url],
     )?;
+    if changed == 1 && matches!(outcome, Delivery::Skipped(_) | Delivery::Pause(_)) {
+        apply_claim::release(&tx, &work.post_url)?;
+    }
     if changed == 1
         && tx.query_row(
             "SELECT revision=? FROM collection_restore_state",

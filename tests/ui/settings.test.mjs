@@ -922,6 +922,25 @@ test("an unreadable Whisper preferences file can be repaired in Settings", async
   assert.equal(save.disabled, true);
 });
 
+test("both language choices remain enabled and the appearance controls restore their values", async t => {
+  const screen = settingsScreen(t);
+  const invoke = async () => null;
+  const root = new Element("html");
+  const settings = await openSettings({getItem: () => null, setItem() {}}, root, invoke);
+  const {content, ready} = screen(invoke, settings, {lang: "en"});
+  await ready;
+  const find = id => [...content.walk()].find(node => node.id === id);
+  const language = find("settings-language");
+  assert.equal(language.value, "en");
+  assert.deepEqual(language.children.map(option => [option.value, option.textContent, option.disabled, option.lang]),
+    [["ru", "Русский", false, "ru"], ["en", "English", false, "en"]]);
+  const theme = find("settings-theme");
+  assert.equal(theme.value, "dark");
+  theme.value = "light";
+  theme.onchange();
+  assert.equal(root.dataset.theme, "light");
+});
+
 test("the desktop starts dark and restores valid themes before native settings load", async () => {
   const html = readFileSync(new URL("../../desktop/index.html", import.meta.url), "utf8");
   assert.match(html, /<html\b[^>]*\bdata-theme="dark"/);
@@ -1051,12 +1070,13 @@ test("Settings lists signed-in Codex models and persists the one used to check t
     calls.push([command, args]);
     if (command === "load_ai_preferences") return saved;
     if (command === "ai_codex_account") return {signedIn: true};
-    if (command === "ai_codex_models") return [{id: "demo-model", displayName: "Demo model"}];
+    if (command === "ai_codex_models") return {items:[{id:"demo-model", displayName:"Demo model"}], before:null};
     if (command === "save_ai_preferences") saved = args.preferences;
   };
   const view = screen(invoke, await openSettings(storage, new Element("html"), invoke));
   await new Promise(setImmediate);
   assert.equal(view.label.hidden, false);
+  assert.deepEqual(calls.filter(([name]) => name === "ai_codex_models"), [["ai_codex_models", {before:null}]]);
   assert.deepEqual(view.codex.children.map(({textContent, value}) => [textContent, value]),
     [["Automatic", ""], ["Demo model", "demo-model"]]);
   assert.equal(view.codex.value, "");
@@ -1077,6 +1097,26 @@ test("Settings lists signed-in Codex models and persists the one used to check t
   assert.equal(saved.models.codex, "");
 });
 
+test("settings keep a saved model outside the current Codex page without prefetching or warning", async t => {
+  const screen = settingsScreen(t);
+  const requests = [];
+  const invoke = async (command, args) => {
+    if (command === "load_ai_preferences") return {provider:"codex", models:{codex:"saved-model"}};
+    if (command === "ai_codex_account") return {signedIn:true};
+    if (command === "ai_codex_models") {
+      requests.push(args);
+      return {items:[{id:"other"}], before:"next"};
+    }
+  };
+  const view = screen(invoke, await openSettings({getItem:() => null}, new Element("html"), invoke));
+  await new Promise(setImmediate);
+  const status = [...view.content.walk()].find(node => node.id === view.codex.attributes["aria-describedby"]);
+  assert.deepEqual(requests, [{before:null}]);
+  assert.equal(view.codex.value, "saved-model");
+  assert.equal(status.textContent, "");
+  assert.equal(status.hidden, true);
+});
+
 test("a stale or failed Codex model lookup keeps the stored choice", async t => {
   const screen = settingsScreen(t);
   let finish;
@@ -1095,7 +1135,7 @@ test("a stale or failed Codex model lookup keeps the stored choice", async t => 
   await new Promise(setImmediate);
   provider.value = "ollama";
   provider.onchange();
-  finish([{id: "stale-model", displayName: "Stale model"}]);
+  finish({items:[{id:"stale-model", displayName:"Stale model"}], before:null});
   await new Promise(setImmediate);
   assert.equal(view.label.hidden, true);
   assert.deepEqual(view.codex.children.map(option => option.value), ["", "saved-model"]);
@@ -1349,7 +1389,9 @@ test("application logs filter by section and search localized messages and techn
   assert.equal(rows().length, stages.length);
   const section = panel.querySelector("select");
   const search = panel.querySelector("input");
-  assert.deepEqual(section.children.map(option => option.value).sort(), ["", "browser", ...stages.slice(5)].sort());
+  // With more than 20 choices only the committed option lives on the hidden select.
+  assert.deepEqual(section.children.map(option => option.value), [""]);
+  assert.equal(section.disabled, false);
   section.value = "browser";
   section.onchange();
   assert.equal(rows().length, 5);
@@ -1370,6 +1412,8 @@ test("application logs filter by section and search localized messages and techn
   search.oninput();
   await find("Refresh").onclick();
   assert.equal(section.value, "backup");
+  assert.deepEqual(section.children.map(option => option.value), ["backup"]);
+  assert.equal(section.disabled, false);
   assert.equal(rows().length, 1);
   assert.equal(rows()[0].querySelector("strong").textContent, "Backups");
   assert.ok(find("command=backup"));

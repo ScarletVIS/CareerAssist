@@ -1,8 +1,8 @@
 import {text} from "../i18n.mjs";
 import {formatWorkArrangement, formatWorkLocation, workLocationStatuses} from "./fit.mjs";
 import {createPagination} from "./pagination.mjs";
-import {focusSelect, setSelectOptions, setSelectValue} from "./paged-select.mjs";
-import {vacancyCards, vacancyList, vacancySkillKey, vacancySource} from "./vacancy-cards.mjs";
+import {dropdownOptions, focusSelect, setSelectOptions, setSelectValue} from "./paged-select.mjs";
+import {vacancyCards, vacancyList, vacancySkillKey} from "./vacancy-cards.mjs";
 
 function node(tag, copy, className) {
   const element = document.createElement(tag);
@@ -191,7 +191,7 @@ export function createVacancyCollection({lang, layout, filters, open, openCompan
   function onSkill(name) {
     const value = vacancySkillKey(name);
     filters.skill = filters.skill === value ? "" : value;
-    setSelectValue(skillFilter, filters.skill);
+    setSelectValue(skillFilter, filters.skill, name);
     focusSelect(skillFilter);
     return firstPage();
   }
@@ -216,9 +216,12 @@ export function createVacancyCollection({lang, layout, filters, open, openCompan
       const page = await invoke("vacancy_page", {request});
       if (!current()) return;
       if (page.options) {
+        const catalogs = await Promise.all(["company", "source", "skill"].map(async key =>
+          [key, await dropdownOptions(invoke, key, lang, filters[key])]));
+        if (!current()) return;
         needsOptions = false;
         // A refresh can remove the last vacancy with the selected company or skill.
-        if (updateOptions(page.options, page.total)) return firstPage();
+        if (updateOptions(page.options, page.total, Object.fromEntries(catalogs))) return firstPage();
       }
       snapshot = page;
       viewState.start = page.start;
@@ -279,32 +282,22 @@ export function createVacancyCollection({lang, layout, filters, open, openCompan
     results.replaceChildren(mode.build(items, {lang, open, openCompany, onSkill, selectedSkill: filters.skill}));
   }
 
-  function updateOptions(data, total) {
-    const companies = new Map();
-    for (const name of data.companies) {
-      const key = vacancySkillKey(name);
-      if (key && !companies.has(key)) companies.set(key, name.trim().replace(/\s+/gu, " "));
-    }
-    const sources = new Map(data.sources.map(item => {
-      const {key, label} = vacancySource(item, lang);
-      return [key, label];
-    }));
+  function updateOptions(data, total, catalogs) {
     const formats = new Map(data.formats.filter(Boolean).map(key => [key, formatWorkArrangement(key, lang)]));
-    const skills = new Map(data.skills.map(name => [vacancySkillKey(name), name]));
     const workLocations = new Map(workLocationStatuses.map(key => [key, formatWorkLocation(key, lang)]));
     const scoreAbove = new Map([50, 75].map(value => [String(value), tr(`Больше ${value}`, `Above ${value}`)]));
     const archive = new Map([["archived", tr("В архиве", "Archived")], ["all", tr("Все вакансии", "All vacancies")]]);
-    const choices = {company: companies, source: sources, format: formats, workLocation: workLocations, skill: skills, scoreAbove, archive};
+    const choices = {format: formats, workLocation: workLocations, scoreAbove, archive};
     let changed = false;
     for (const {key, label, defaultLabel, input} of selects) {
-      const list = choices[key];
+      const list = choices[key] ?? new Map(catalogs[key].entries);
       if (total && filters[key] && !list.has(filters[key])) {
         filters[key] = "";
         changed = true;
       }
       const options = [...list];
-      if (!["workLocation", "scoreAbove", "archive"].includes(key)) options.sort(([, left], [, right]) => collator.compare(left, right));
-      setSelectOptions(input, [["", defaultLabel], ...options], {label, lang, value: filters[key] ?? ""});
+      if (key === "format") options.sort(([, left], [, right]) => collator.compare(left, right));
+      setSelectOptions(input, [["", defaultLabel], ...options], {label, lang, source: catalogs[key]?.source, value: filters[key] ?? ""});
     }
     return changed;
   }

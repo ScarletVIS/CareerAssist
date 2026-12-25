@@ -17,19 +17,6 @@ function button(label, run, className) {
 const clean = name => name.trim().replace(/\s+/gu, " ");
 const key = name => clean(name.normalize("NFKC")).toLowerCase();
 
-function companies(jobs, lang) {
-  const groups = new Map();
-  for (const job of jobs) {
-    const id = key(job.company);
-    if (!id) continue;
-    const group = groups.get(id);
-    if (group) group.count++;
-    else groups.set(id, {id, name: clean(job.company), count: 1});
-  }
-  const collator = new Intl.Collator(lang, {numeric: true});
-  return [...groups.values()].sort((a, b) => collator.compare(a.name, b.name));
-}
-
 export async function renderCompanies({content, toolbar, lang, invoke, isCurrent, company, openCompany,
   openVacancy, back, state = {}}) {
   const tr = (ru, en) => lang === "en" ? en : ru;
@@ -43,38 +30,6 @@ export async function renderCompanies({content, toolbar, lang, invoke, isCurrent
   const loading = node("p", tr("Загрузка…", "Loading…"), "page-context");
   loading.setAttribute("role", "status");
   content.replaceChildren(loading);
-  let jobs;
-  try {
-    jobs = await invoke("vacancy_choices");
-  } catch (cause) {
-    if (!isCurrent()) return;
-    const error = node("p", String(cause), "workspace-error");
-    error.setAttribute("role", "alert");
-    const retry = button(tr("Повторить загрузку", "Retry loading"), () => renderCompanies({
-      content, toolbar, lang, invoke, isCurrent, company, openCompany, openVacancy, back, state,
-    }));
-    content.replaceChildren(error, retry);
-    return;
-  }
-  if (!isCurrent()) return;
-
-  // The choice list is newest first. Keep that order for roles and the latest spelling for company names.
-  const rows = selected ? jobs.filter(job => key(job.company) === selected)
-    .map(job => ({id: job.id, name: job.title})) : companies(jobs, lang);
-  if (!rows.length) {
-    const empty = node("section", null, "empty");
-    if (selected) {
-      empty.append(node("h2", tr("Вакансий компании больше нет", "No vacancies left for this company")));
-    } else {
-      empty.append(node("h2", tr("Компаний пока нет", "No companies yet")),
-        node("p", tr("Укажите компанию в карточке вакансии, чтобы она появилась здесь.",
-          "Add a company name to a vacancy to see it here.")));
-    }
-    content.replaceChildren(empty);
-    heading.focus();
-    return;
-  }
-
   state.directory ??= {};
   if (selected && state.detail?.company !== selected) state.detail = {company: selected};
   const view = selected ? state.detail : state.directory;
@@ -91,9 +46,9 @@ export async function renderCompanies({content, toolbar, lang, invoke, isCurrent
   const list = node("ul", null, selected ? "companies-list companies-vacancies" : "companies-list");
   list.setAttribute("aria-label", label);
   const empty = node("p", tr("Ничего не найдено", "No matches"), "empty");
+  const failure = node("div");
   const pagination = createPagination({lang, label, onPageChange(start) {
-    view.start = start;
-    render(true);
+    return load(start, {focusFirst: true});
   }});
   const plural = new Intl.PluralRules(lang);
   function quantity(number, roles) {
@@ -104,23 +59,64 @@ export async function renderCompanies({content, toolbar, lang, invoke, isCurrent
     return `${number} ${nouns[form]}`;
   }
 
-  let matches;
-  function filter() {
-    const query = key(search.value);
-    matches = query ? rows.filter(row => key(row.name).includes(query)) : rows;
-    count.textContent = quantity(matches.length, Boolean(selected));
-    empty.hidden = Boolean(matches.length);
-    list.hidden = !matches.length;
-  }
+  let mounted = false;
+  async function load(start, {focus = null, focusFirst = false, debounce = false} = {}) {
+    const request = state.request = (state.request ?? 0) + 1;
+    const current = () => isCurrent() && request === state.request;
+    const query = search.value;
+    failure.replaceChildren();
+    list.inert = pagination.element.inert = true;
+    count.textContent = loading.textContent;
+    if (debounce) {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      if (!current()) return;
+    }
 
-  function render(focusFirst = false) {
-    const focusIndex = view.focus == null ? -1 : matches.findIndex(row => row.id === view.focus);
-    const {start, end} = pagination.update(matches.length, focusIndex >= 0 ? focusIndex : view.start);
-    view.start = start;
+    let page;
+    try {
+      page = await invoke("companies_page", {company: selected || null, query, start, focus, lang});
+    } catch (cause) {
+      if (!current()) return;
+      const error = node("p", String(cause), "workspace-error");
+      error.setAttribute("role", "alert");
+      const retry = button(tr("Повторить загрузку", "Retry loading"), () => load(start, {focus, focusFirst}));
+      count.textContent = "";
+      if (mounted) {
+        list.hidden = empty.hidden = pagination.element.hidden = true;
+        failure.replaceChildren(error, retry);
+      } else content.replaceChildren(error, retry);
+      return;
+    }
+    if (!current()) return;
+    view.start = page.start;
     view.focus = null;
+    if (!page.total) {
+      const section = node("section", null, "empty");
+      if (selected) {
+        section.append(node("h2", tr("Вакансий компании больше нет", "No vacancies left for this company")));
+      } else {
+        section.append(node("h2", tr("Компаний пока нет", "No companies yet")),
+          node("p", tr("Укажите компанию в карточке вакансии, чтобы она появилась здесь.",
+            "Add a company name to a vacancy to see it here.")));
+      }
+      content.replaceChildren(section);
+      heading.focus();
+      return;
+    }
+
+    const initial = !mounted;
+    if (initial) {
+      content.replaceChildren(tools, list, empty, pagination.element, failure);
+      mounted = true;
+    }
+    count.textContent = quantity(page.filtered, Boolean(selected));
+    empty.hidden = Boolean(page.filtered);
+    list.hidden = !page.filtered;
+    list.inert = pagination.element.inert = false;
+    pagination.update(page.filtered, page.start);
     list.replaceChildren();
-    for (let index = start; index < end; index++) {
-      const row = matches[index];
+    let target;
+    for (const row of page.items) {
       const item = node("li");
       const open = button(null, () => {
         view.focus = row.id;
@@ -130,18 +126,17 @@ export async function renderCompanies({content, toolbar, lang, invoke, isCurrent
       if (!selected) open.append(node("small", quantity(row.count, true)));
       item.append(open);
       list.append(item);
-      if (index === focusIndex || (focusFirst && index === start)) open.focus();
+      if (row.id === focus || (focusFirst && !target)) target = open;
     }
+    if (target) target.focus();
+    else if (initial) heading.focus();
   }
 
   search.oninput = () => {
     view.query = search.value;
     view.start = 0;
-    filter();
-    render();
+    view.focus = null;
+    return load(0, {debounce:true});
   };
-  content.replaceChildren(tools, list, empty, pagination.element);
-  filter();
-  if (view.focus == null) heading.focus();
-  render();
+  return load(view.start ?? 0, {focus:view.focus});
 }

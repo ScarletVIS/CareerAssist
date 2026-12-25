@@ -1,5 +1,7 @@
 //! Local schedule and dispatch ledger. A committed pending row precedes every external POST.
-use super::{Result, apply_filters::Filters, intake, scheduled_sources, vacancy_inbox};
+use super::{
+    Result, apply_claim, apply_filters::Filters, intake, scheduled_sources, vacancy_inbox,
+};
 use crate::external_apply::destination::employer_url;
 use crate::external_form::Outcome;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -62,7 +64,7 @@ pub(crate) struct Contacts {
     pub email: String,
 }
 
-fn valid_email(email: &str) -> bool {
+pub(crate) fn valid_email(email: &str) -> bool {
     let Some((user, host)) = email.split_once('@') else {
         return false;
     };
@@ -83,9 +85,12 @@ fn valid_email(email: &str) -> bool {
 }
 
 pub(crate) fn contacts(conn: &Connection) -> Result<Option<Contacts>> {
-    let profile = super::workspace::get_profile(conn)?;
-    let details = profile.details.unwrap_or_default();
-    let name = [profile.name.trim(), details.family_name.trim()]
+    let (first, json): (String, String) =
+        conn.query_row("SELECT name,details FROM profile WHERE id=1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let details: super::workspace::profile_details::ProfileDetails = serde_json::from_str(&json)?;
+    let name = [first.trim(), details.family_name.trim()]
         .join(" ")
         .trim()
         .to_owned();
@@ -94,7 +99,7 @@ pub(crate) fn contacts(conn: &Connection) -> Result<Option<Contacts>> {
         return Ok(None);
     };
     let email = contact.value.trim();
-    if profile.name.trim().is_empty()
+    if first.trim().is_empty()
         || name.len() > 300
         || name.chars().any(char::is_control)
         || !valid_email(email)
@@ -258,7 +263,8 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
     let rule = load(&tx)?;
     if !rule.enabled
         || rule.search_ids.is_empty()
-        || !quota_available(&tx, rule.daily_limit, rule.interval_minutes)?
+        || (!apply_claim::dry_run(&tx)?
+            && !quota_available(&tx, rule.daily_limit, rule.interval_minutes)?)
         || (rule.require_confirmation && review::full(&tx)?)
     {
         return Ok(None);
@@ -324,6 +330,30 @@ pub(crate) fn next(conn: &mut Connection) -> Result<Option<Work>> {
         return Ok(None);
     }
     let application_url = draft.application_url.clone();
+    if apply_claim::dry_run(&tx)? {
+        let keys = apply_claim::Keys::new(&draft, application_url.as_deref())?;
+        let reason = if keys.blocked(&tx)? {
+            apply_claim::DUPLICATE
+        } else if application_url
+            .as_deref()
+            .and_then(employer_url)
+            .is_some_and(|url| {
+                rule.origins.is_empty()
+                    || rule.origins.contains(&url.origin().ascii_serialization())
+            })
+        {
+            keys.claim(&tx, &hh_url, true)?;
+            apply_claim::TEST
+        } else {
+            "Тест. Нет разрешённого адреса в выдаче. / Test. No allowed destination in the search result."
+        };
+        tx.execute(
+            "UPDATE external_apply_job SET status='skipped',message=? WHERE hh_url=?",
+            params![reason, hh_url],
+        )?;
+        tx.commit()?;
+        return Ok(None);
+    }
     tx.commit()?;
     Ok(Some(Work {
         search_id,
@@ -384,8 +414,18 @@ fn local_vacancy(conn: &Connection, work: &Work, destination: &str) -> Result<Op
     intake::find_duplicate(conn, &work.draft)
 }
 
+#[cfg(test)]
 pub(crate) fn reserve(conn: &mut Connection, work: &Work, destination: &str) -> Result<bool> {
-    check(conn, work, destination, Action::Reserve)
+    check(conn, work, destination, Action::ReservePage(destination))
+}
+
+pub(crate) fn reserve_page(
+    conn: &mut Connection,
+    work: &Work,
+    destination: &str,
+    page: &str,
+) -> Result<bool> {
+    check(conn, work, destination, Action::ReservePage(page))
 }
 
 pub(crate) fn prepare_letter(
@@ -402,7 +442,7 @@ pub(crate) fn prepare_letter(
 
 enum Action<'a> {
     Prepare,
-    Reserve,
+    ReservePage(&'a str),
     Hold(&'a Prepared),
     Approve(&'a str, &'a Prepared),
 }
@@ -460,7 +500,7 @@ fn check(
         ],
         |r| r.get(0),
     )?;
-    if !live {
+    if !live || apply_claim::dry_run(&tx)? {
         return Ok(false);
     }
     if !quota_available(&tx, work.rule.daily_limit, work.rule.interval_minutes)? {
@@ -506,7 +546,14 @@ fn check(
         params![url.as_str(),local, work.search_id, work.hh_url],
         |r| r.get(0),
     )?;
+    let mut keys = apply_claim::Keys::new(&work.draft, Some(url.as_str()))?;
+    match action {
+        Action::ReservePage(page) => keys.include_page(page),
+        Action::Hold(p) | Action::Approve(_, p) => keys.include_page(&p.form_page),
+        _ => {}
+    }
     let changed = if duplicate
+        || keys.blocked(&tx)?
         || super::workspace::tracker_blocks_source(&tx, &work.hh_url)?
         || super::workspace::tracker_blocks_source(&tx, url.as_str())?
     {
@@ -528,6 +575,9 @@ fn check(
             params![work.hh_url,work.attempt,url.as_str()],
         )? == 1
     };
+    if changed && matches!(action, Action::ReservePage(_) | Action::Approve(..)) {
+        keys.claim(&tx, &work.hh_url, false)?;
+    }
     tx.commit()?;
     Ok(changed)
 }
@@ -561,6 +611,9 @@ pub(crate) fn finish(conn: &mut Connection, work: &Work, outcome: &Outcome) -> R
             |r| r.get::<_, String>(0),
         )
         .optional()?;
+    if target.is_some() && matches!(outcome, Outcome::Skipped(_)) {
+        apply_claim::release(&tx, &work.hh_url)?;
+    }
     if let Some(target) = target
         && matches!(outcome, Outcome::Sent)
         && tx.query_row(

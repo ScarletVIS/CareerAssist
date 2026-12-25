@@ -1,5 +1,6 @@
 use crate::store::{
-    cv_import::{Draft, ExperienceMatches},
+    cv_import::{Draft, ExperienceMatches, ExperiencePage},
+    experience::Kind,
     experience_chat as chats,
 };
 use crate::{Db, with_db};
@@ -30,6 +31,20 @@ pub(crate) fn experience_chat_matches(
     revision: i64,
 ) -> Result<ExperienceMatches, String> {
     with_db(db, |conn| chats::matches(conn, id, revision))
+}
+
+#[tauri::command]
+pub(crate) async fn experience_chat_options(
+    db: Db<'_>,
+    id: i64,
+    revision: i64,
+    kind: Kind,
+    query: String,
+    before: Option<String>,
+) -> Result<ExperiencePage, String> {
+    with_db(db, |conn| {
+        chats::options(conn, id, revision, kind, &query, before.as_deref())
+    })
 }
 
 #[tauri::command]

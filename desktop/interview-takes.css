@@ -14,10 +14,9 @@
   color: var(--sub);
 }
 
-.take-controls select {
+.take-controls .take-choices {
   width: 7.6rem;
   max-width: 28%;
-  padding-inline: .45rem;
   font-size: .81rem;
   text-overflow: ellipsis;
 }
@@ -94,8 +93,8 @@
 
 @container (max-width: 36rem) {
   .take-controls { flex-wrap: wrap; gap: .35rem; }
-  .take-controls select { width: calc(100% - 18rem); max-width: none; }
-  .take-controls .take-play, .take-controls input, .take-time { order: 1; }
+  .take-controls .take-choices { width: calc(100% - 18rem); max-width: none; }
+  .take-controls .take-play, .take-controls input[type=range], .take-time { order: 1; }
   .take-controls button[aria-controls=take-transcript] { margin-inline-start: auto; }
   .take-controls input[type=range] { flex-basis: 40%; }
 }
@@ -151,7 +150,7 @@
 .delivery-actions #delivery-status:empty { display: none; }
 .delivery-actions .workspace-error { color: var(--error); }
 @container (max-width: 25rem) {
-  .take-controls select { width: 100%; }
+  .take-controls .take-choices { width: 100%; }
   .take-controls input[type=range] { flex-basis: 20%; }
   .delivery-numbers { grid-template-columns: 1fr 1fr; }
   .delivery-numbers > :last-child { grid-column: 1 / -1; }

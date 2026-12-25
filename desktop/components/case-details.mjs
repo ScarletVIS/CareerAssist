@@ -1,6 +1,25 @@
-import {setSelectOptions, setSelectValue, setSelectDisabled} from "./paged-select.mjs";
+import {dropdownOptions, setSelectOptions, setSelectValue, setSelectDisabled} from "./paged-select.mjs";
 
-export function editCaseDetails(context, reflection, snapshot, id, lang) {
+export async function loadExperienceParents(invoke, lang, saved = {}, includeProjects = true) {
+  const [workplace, project] = await Promise.all([
+    dropdownOptions(invoke, "workplace", lang, String(saved.workplaceId ?? "")),
+    includeProjects ? dropdownOptions(invoke, "project", lang, String(saved.projectId ?? "")) : null,
+  ]);
+  return {workplace, project};
+}
+
+// The project can belong to a workplace beyond the loaded page.
+export function bindProjectWorkplace(project, workplace, projects) {
+  function syncWorkplace() {
+    const selected = projects.lookup(project.value);
+    if (selected) setSelectValue(workplace, selected.workplaceId ?? "", selected.workplaceLabel);
+    setSelectDisabled(workplace, Boolean(selected));
+  }
+  project.onchange = syncWorkplace;
+  syncWorkplace();
+}
+
+export function editCaseDetails(context, reflection, snapshot, id, lang, parents) {
   const t = (ru, en) => lang === "en" ? en : ru;
   const saved = snapshot.caseDetails[id] ?? {};
   context.replaceChildren();
@@ -11,30 +30,21 @@ export function editCaseDetails(context, reflection, snapshot, id, lang) {
     wrapper.textContent = label;
     const input = document.createElement(tag);
     if (tag === "textarea") input.rows = 2;
-    input.value = saved[key] ?? "";
+    if (tag !== "select") input.value = saved[key] ?? "";
     wrapper.append(input);
     parent.append(wrapper);
     return input;
   }
 
-  function choice(label, key, options) {
+  function choice(label, key, options, source) {
     const input = field(context, label, "select", key);
-    setSelectOptions(input, [["", t("Не указано", "Unspecified")], ...options], {lang, label, value: saved[key] ?? ""});
+    setSelectOptions(input, [["", t("Не указано", "Unspecified")], ...options], {lang, label, source, value: saved[key] ?? ""});
     return input;
   }
 
-  const workplace = choice(t("Место работы", "Workplace"), "workplaceId", snapshot.entries
-    .filter(entry => entry.kind === "workplace")
-    .map(entry => [entry.id, [entry.title, entry.company].filter(Boolean).join(" · ")]));
-  const projects = snapshot.entries.filter(entry => entry.kind === "project");
-  const project = choice(t("Проект", "Project"), "projectId", projects.map(entry => [entry.id, entry.title]));
-  function syncWorkplace() {
-    const selected = projects.find(entry => entry.id === Number(project.value));
-    if (selected) setSelectValue(workplace, selected.workplaceId ?? "");
-    setSelectDisabled(workplace, Boolean(selected));
-  }
-  project.onchange = syncWorkplace;
-  syncWorkplace();
+  const workplace = choice(t("Место работы", "Workplace"), "workplaceId", parents.workplace.entries, parents.workplace.source);
+  const project = choice(t("Проект", "Project"), "projectId", parents.project.entries, parents.project.source);
+  bindProjectWorkplace(project, workplace, parents.project);
 
   const kind = choice(t("Тип кейса", "Case type"), "kind", [
     ["feature", t("Новая функция", "Feature")], ["refactoring", t("Рефакторинг", "Refactoring")],

@@ -1,3 +1,4 @@
+import {focusSelect, setSelectOptions, setSelectValue} from "./paged-select.mjs";
 import {button, element, field} from "./application-fields.mjs";
 import {configuredProviderOptions, providerError, providerNames} from "./ai-draft.mjs";
 import {telegramCategories, telegramDirectory} from "./telegram-directory-data.mjs";
@@ -49,14 +50,14 @@ function minor(label, onClick) {
   return action;
 }
 
-export function telegramCategorySelect(lang) {
+function telegramCategorySelect(lang, parent) {
   const tr = translate(lang);
   const category = element("select");
-  category.setAttribute("aria-label", tr("Категория", "Category"));
-  category.append(Object.assign(element("option", tr("Все категории", "All categories")), {value: ""}));
-  for (const [key, names] of Object.entries(telegramCategories)) {
-    category.append(Object.assign(element("option", names[lang]), {value: key}));
-  }
+  const label = tr("Категория", "Category");
+  category.setAttribute("aria-label", label);
+  parent.append(category);
+  const entries = Object.entries(telegramCategories).map(([key, names]) => [key, names[lang]]);
+  setSelectOptions(category, [["", tr("Все категории", "All categories")], ...entries], {label, lang, value: ""});
   return category;
 }
 
@@ -97,7 +98,8 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
   const selected = new Set();
   const bulk = element("form", null, "workspace-form directory-form");
   const custom = element("form", null, "workspace-form directory-form");
-  const category = telegramCategorySelect(lang);
+  const categoryField = element("span", null, "directory-category");
+  const category = telegramCategorySelect(lang, categoryField);
   let current, loading, failure, profile, connected, available, batch;
   let saving = false, selectedOnly = false;
 
@@ -157,7 +159,7 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
       normalize(`${item.name} @${item.channel} ${telegramCategories[item.category][lang]}`).includes(term));
     if (!telegramTab) {
       selectedOnly = false;
-      category.value = "";
+      setSelectValue(category, "");
       if (!term || !matches.length) {
         current = null;
         return;
@@ -198,16 +200,16 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
       current.active = "telegram";
       selectProvider("telegram");
       showRows();
-      category.focus({preventScroll: true});
+      focusSelect(category, {preventScroll: true});
     });
     const clear = minor(tr("Снять выбор", "Clear selection"), () => {
       selected.clear();
       selectedOnly = false;
       showRows();
-      category.focus({preventScroll: true});
+      focusSelect(category, {preventScroll: true});
     });
-    if (telegramTab) controls.replaceChildren(category, select, clear);
-    category.onchange = () => { showRows(); rows.scrollTop = 0; category.focus({preventScroll: true}); };
+    if (telegramTab) controls.replaceChildren(categoryField, select, clear);
+    category.onchange = () => { showRows(); rows.scrollTop = 0; focusSelect(category, {preventScroll: true}); };
 
     function update() {
       select.disabled = !items.some(item => !isConnected(item) && !selected.has(item.channel));
@@ -260,7 +262,7 @@ export function createTelegramDirectory({lang, invoke, settings, aiPreferences, 
     count.setAttribute("aria-live", "polite");
     const toggle = minor("", () => {
       selectedOnly = !selectedOnly;
-      category.value = "";
+      setSelectValue(category, "");
       showTelegram();
     });
     let url, name;

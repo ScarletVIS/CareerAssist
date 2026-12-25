@@ -1,5 +1,6 @@
 import {createSkillPicker} from "./skill-picker.mjs";
-import {setSelectOptions, setSelectValue, setSelectDisabled} from "./paged-select.mjs";
+import {bindProjectWorkplace, loadExperienceParents} from "./case-details.mjs";
+import {dropdownOptions, setSelectOptions, setSelectValue} from "./paged-select.mjs";
 import {text} from "../i18n.mjs";
 
 const tabs = ["cases", "workplaces", "projects", "achievements", "skills"];
@@ -110,13 +111,13 @@ export function experiencePeriod(entry, lang, now = new Date()) {
   return end;
 }
 
-function editor(ctx, snapshot, entry, t, close) {
+function editor(ctx, parents, entry, t, close) {
   const kind = entry.kind;
   const form = el("form", null, "card workspace-form experience-form");
   form.append(el("h2", t[(entry.id ? "edit" : "add") + suffix[kind]]));
   const fields = el("div", null, "workspace-fields");
   const controls = {};
-  function field(key, label, type = "text", options) {
+  function field(key, label, type = "text", options, source) {
     const group = el("label", label);
     const input = el(options ? "select" : type === "textarea" ? "textarea" : "input");
     if (type === "textarea") {
@@ -131,7 +132,7 @@ function editor(ctx, snapshot, entry, t, close) {
       group.prepend(input);
     } else {
       group.append(input);
-      if (options) setSelectOptions(input, [["", t.unspecified], ...options], {lang:ctx.lang, label, value:entry[key] ?? ""});
+      if (options) setSelectOptions(input, [["", t.unspecified], ...options], {lang:ctx.lang, label, source, value:entry[key] ?? ""});
       else input.value = entry[key] ?? "";
     }
     fields.append(group);
@@ -141,19 +142,9 @@ function editor(ctx, snapshot, entry, t, close) {
   if (kind === "workplace") field("company", t.company).required = true;
   const title = field("title", {workplace: t.position, project: t.projectName, achievement: t.achievementName}[kind]);
   title.required = true;
-  const parents = kind => snapshot.entries.filter(item => item.kind === kind)
-    .map(item => [item.id, entryName(item)]);
-  if (kind === "achievement") field("projectId", t.project, "select", parents("project"));
-  if (kind !== "workplace") field("workplaceId", t.workplace, "select", parents("workplace"));
-  if (controls.projectId) {
-    const syncWorkplace = () => {
-      const project = snapshot.entries.find(item => item.id === Number(controls.projectId.value));
-      setSelectDisabled(controls.workplaceId, Boolean(project));
-      if (project) setSelectValue(controls.workplaceId, project.workplaceId ?? "");
-    };
-    controls.projectId.onchange = syncWorkplace;
-    syncWorkplace();
-  }
+  if (parents?.project) field("projectId", t.project, "select", parents.project.entries, parents.project.source);
+  if (parents) field("workplaceId", t.workplace, "select", parents.workplace.entries, parents.workplace.source);
+  if (controls.projectId) bindProjectWorkplace(controls.projectId, controls.workplaceId, parents.project);
   if (kind === "workplace") {
     field("employment", t.employment, "select", employment.map(key => [key, t[key]]));
     field("workFormat", t.workFormat, "select", arrangements.map(key => [key, t[key]]));
@@ -192,7 +183,7 @@ function editor(ctx, snapshot, entry, t, close) {
     input, addButton: add, chips, suggestions, createButton: button, onChange() {},
     removeLabel: name => t.remove + " " + name,
   });
-  picker.reset(entry.skills ?? [], ctx.library.skills);
+  picker.reset(entry.skills ?? [], ctx.invoke);
   const error = el("p", "", "workspace-error");
   error.setAttribute("role", "alert");
   const footer = el("div", null, "actions");
@@ -256,7 +247,7 @@ function caseNotes(item, details, t) {
   return notes;
 }
 
-function caseLibrary(ctx, snapshot, entries, t) {
+function caseLibrary(ctx, snapshot, entries, t, skills) {
   const records = ctx.library.cases.map(item => caseRecord(item, snapshot.caseDetails[item.id] ?? {}, entries));
   const state = ctx.caseView ?? {query: "", skill: "", id: null};
   const revealed = records.find(({item}) => item.id === state.reveal);
@@ -280,11 +271,10 @@ function caseLibrary(ctx, snapshot, entries, t) {
   const skillLabel = el("label", t.caseSkill);
   const skill = el("select");
   skill.setAttribute("aria-label", t.caseSkill);
-  const skills = new Map(records.flatMap(({item}) => item.skills.map(name => [caseKey(name), name])));
-  const sorted = [...skills].sort(([, a], [, b]) => a.localeCompare(b, ctx.lang));
-  if (!skills.has(state.skill)) state.skill = "";
   skillLabel.append(skill);
-  setSelectOptions(skill, [["", t.allCaseSkills], ...sorted], {lang:ctx.lang, label:t.caseSkill, value:state.skill});
+  setSelectOptions(skill, [["", t.allCaseSkills], ...skills.entries],
+    {lang:ctx.lang, label:t.caseSkill, source:skills.source, value:state.skill});
+  state.skill = skill.value;
   const reset = button(t.clearCaseFilters, () => {
     state.query = search.value = "";
     state.skill = "";
@@ -373,16 +363,13 @@ function caseLibrary(ctx, snapshot, entries, t) {
   return library;
 }
 
-function entryCard(item, entries, cases, t, lang) {
+function entryCard(item, entries, caseCounts, t, lang) {
   const card = el("article", null, "card experience-card");
   card.append(el("h3", entryName(item)));
   const metadata = [experiencePeriod(item, lang), t[item.employment] ?? item.employment,
     t[item.workFormat] ?? item.workFormat];
   if (item.teamSize) metadata.push(t.team + " " + item.teamSize);
-  if (item.kind === "project") {
-    const count = Object.values(cases).filter(details => details.projectId === item.id).length;
-    metadata.push(t.caseCount + " " + count);
-  }
+  if (item.kind === "project") metadata.push(t.caseCount + " " + (caseCounts.get(item.id) ?? 0));
   if (metadata.some(Boolean)) card.append(el("p", metadata.filter(Boolean).join(" · "), "company"));
   if (item.description) card.append(el("p", item.description));
   const parent = entries.get(item.projectId) ?? entries.get(item.workplaceId);
@@ -434,8 +421,10 @@ export async function renderExperience(ctx) {
   const tab = tabs.includes(ctx.tab) ? ctx.tab : "cases";
   ctx = {...ctx, tab};
   const t = copy[ctx.lang];
-  const [snapshot, profile] = await Promise.all([
-    ctx.invoke("list_experience"), tab === "skills" ? ctx.invoke("get_profile") : null,
+  const [snapshot, profile, skills] = await Promise.all([
+    ctx.invoke("list_experience", {kind: tab}), tab === "skills" ? ctx.invoke("get_profile") : null,
+    tab === "cases" && ctx.library.cases.length
+      ? dropdownOptions(ctx.invoke, "caseskill", ctx.lang, ctx.caseView?.skill) : null,
   ]);
   if (!ctx.isCurrent()) return;
   const entries = new Map(snapshot.entries.map(entry => [entry.id, entry]));
@@ -460,8 +449,23 @@ export async function renderExperience(ctx) {
   function showList() {
     body.replaceChildren(header, localError, list);
   }
-  function editEntry(entry) {
-    const form = editor(ctx, snapshot, entry, t, showList);
+  async function editEntry(entry) {
+    if (body.inert) return;
+    let parents;
+    if (entry.kind !== "workplace") {
+      body.inert = true;
+      localError.textContent = "";
+      try {
+        parents = await loadExperienceParents(ctx.invoke, ctx.lang, entry, entry.kind === "achievement");
+      } catch (cause) {
+        if (ctx.isCurrent()) localError.textContent = String(cause);
+        return;
+      } finally {
+        body.inert = false;
+      }
+      if (!ctx.isCurrent()) return;
+    }
+    const form = editor(ctx, parents, entry, t, showList);
     body.replaceChildren(form);
     form.querySelector("input").focus();
   }
@@ -471,7 +475,7 @@ export async function renderExperience(ctx) {
     actions.append(button(t.importCases, async () => {
       try { await ctx.importCases(); } catch (error) { localError.textContent = String(error); }
     }), button(t.addCase, () => ctx.editCase({}, snapshot), "primary"));
-    list.append(caseLibrary(ctx, snapshot, entries, t));
+    list.append(caseLibrary(ctx, snapshot, entries, t, skills));
   } else if (tab === "skills") {
     actions.append(button(t.manageSkills, ctx.openProfile));
     for (const {name, sources} of collectSkills(profile, snapshot.entries, ctx.library.cases, t, ctx.lang)) {
@@ -481,10 +485,14 @@ export async function renderExperience(ctx) {
     }
   } else {
     const kind = kinds[tab];
+    const caseCounts = new Map();
+    for (const {projectId} of Object.values(snapshot.caseDetails)) {
+      if (projectId) caseCounts.set(projectId, (caseCounts.get(projectId) ?? 0) + 1);
+    }
     actions.append(button(t["add" + suffix[kind]], () => editEntry({kind}), "primary"));
     for (const item of snapshot.entries.filter(entry => entry.kind === kind)
       .sort((a, b) => b.startMonth.localeCompare(a.startMonth) || b.id - a.id)) {
-      const card = entryCard(item, entries, snapshot.caseDetails, t, ctx.lang);
+      const card = entryCard(item, entries, caseCounts, t, ctx.lang);
       const controls = el("div", null, "actions");
       controls.append(button(t.edit, () => editEntry(item)), button(t.remove, () => confirmDelete(ctx, card, controls, item, t)));
       card.append(controls);

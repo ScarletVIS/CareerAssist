@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {editVacancyDetails, formatVacancyPay, renderFit} from "../../desktop/components/fit.mjs";
-import {createVacancyRemoval, vacancyCards, vacancyList, vacancyHeading, vacancyDetail, vacancySource} from "../../desktop/components/vacancy-cards.mjs";
+import {createVacancyRemoval, vacancyCards, vacancyList, vacancyHeading, vacancyDetail, vacancySource, vacancySkillKey} from "../../desktop/components/vacancy-cards.mjs";
 import {createVacancyAddMenu, createVacancyCollection} from "../../desktop/components/vacancy-collection.mjs";
 
 class Element extends EventTarget {
@@ -159,16 +159,28 @@ test("card previews highlight matched skills, cap tags, show zero and omit unava
 
 // Fixtures select the matching records. The UI only receives one page and filter choices.
 function pageServer(items) {
-  const server = {matches: items, requests: [], invoke(command, {request}) {
+  const server = {matches: items, requests: [], invoke(command, {request, kind, lang, selected}) {
+    if (command === "dropdown_options") {
+      const labels = new Map();
+      for (const item of items) {
+        if (kind === "source") {
+          const {key, label} = vacancySource(item, lang);
+          labels.set(key, label);
+        } else for (const name of kind === "company" ? [item.company || ""] : item.skills ?? []) {
+          const key = vacancySkillKey(name);
+          if (key && !labels.has(key)) labels.set(key, name.trim().replace(/\s+/gu, " "));
+        }
+      }
+      const rows = [...labels].sort((a,b) => a[1].localeCompare(b[1], lang)).map(([value,label]) => ({value,label}));
+      const pinned = rows.slice(20).find(item => item.value === selected);
+      return {items:rows.slice(0, pinned ? 19 : 20), selected:pinned, more:rows.length > 20, before:"next"};
+    }
     assert.equal(command, "vacancy_page");
     server.requests.push(request);
     const {matches} = server;
     const index = matches.findIndex(row => row.id === request.focusId);
     const start = Math.floor((index >= 0 ? index : Math.min(request.start, Math.max(0, matches.length - 1))) / 20) * 20;
-    const options = request.includeOptions ? {
-      companies: items.map(row => row.company ?? ""), skills: items.flatMap(row => row.skills),
-      formats: items.map(row => row.workFormat), sources: items.map(({source, sourceKind}) => ({source, sourceKind})),
-    } : null;
+    const options = request.includeOptions ? {formats: items.map(row => row.workFormat)} : null;
     return {items: matches.slice(start, start + 20), total: items.length, filtered: matches.length, start, options};
   }};
   return server;
@@ -195,7 +207,7 @@ test("both views share search and filters, preserve the selected skill, and open
       onLayoutChange: mode => modes.push(mode)});
     root = view.element;
     const byText = (tag, label) => root.descendants().find(node => node.tagName === tag && node.textContent === label);
-    const field = label => byText("label", label).children[0];
+    const field = label => byText("label", label).children.at(-1);
     const table = () => root.descendants().find(node => node.tagName === "table");
     const change = async (label, value, matches = [items[0]]) => {
       server.matches = matches;
@@ -297,7 +309,7 @@ test("clicking a skill in a large collection focuses its visible filter and comp
   const view = createVacancyCollection({lang:"en", layout:"cards", filters, invoke: server.invoke, open() {}});
   await view.reload();
   const find = predicate => view.element.descendants().find(predicate);
-  const company = find(n => n.textContent === "Company" && n.tagName === "label").children[0];
+  const company = find(n => n.textContent === "Company" && n.tagName === "label").children.at(-1);
   assert.deepEqual(company.children.map(n => n.textContent), ["All companies", "ACME CO"]);
   await find(n => n.attributes["data-skill"] === "Skill 0").onclick();
   assert.equal(filters.skill, "skill 0");
@@ -317,7 +329,7 @@ test("profile fit filters send the strict thresholds and display unscored vacanc
   const view = createVacancyCollection({lang: "ru", layout: "list", filters: {query: "", scoreAbove: ""}, open() {}, invoke: server.invoke});
   await view.reload();
   const nodes = () => view.element.descendants();
-  const fit = nodes().find(node => node.tagName === "label" && node.textContent === "Соответствие").children[0];
+  const fit = nodes().find(node => node.tagName === "label" && node.textContent === "Соответствие").children.at(-1);
   const results = () => nodes().filter(node => node.className === "vacancy-open").map(node => node.textContent);
   assert.deepEqual(Object.fromEntries(fit.children.map(option => [option.value, option.textContent])),
     {"": "Не важно", "50": "Больше 50", "75": "Больше 75"});
@@ -414,7 +426,7 @@ test("vacancy pagination searches all pages and restores the opened vacancy", as
   assert.deepEqual(pageChoice().children.map(option => option.value), ["1", "2"]);
   assert.equal(pageChoice().value, "1");
   assert.ok(byText("p", "24 of 44 vacancies"));
-  const skill = byText("label", "Skill").children[0];
+  const skill = byText("label", "Skill").children.at(-1);
   assert.ok(skill.children.some(option => option.textContent === "Zig"));
   skill.value = "zig";
   server.matches = items.slice(-1);
@@ -446,12 +458,13 @@ test("50,000 results need only one page, including the jump to the last 20", asy
   const {element, reload} = createVacancyCollection({
     lang: "en", layout: "cards", filters: {query: "", archive: ""}, open() {},
     invoke(command, {request}) {
+      if (command === "dropdown_options") return {items:[], more:false};
       requests.push([command, request]);
       const items = Array.from({length: 20}, (_, i) => {
         const id = request.start + i + 1;
         return {id, title: `Role ${id}`, skills: []};
       });
-      const options = request.includeOptions ? {companies: [], formats: [], sources: [], skills: []} : null;
+      const options = request.includeOptions ? {formats: []} : null;
       return {items, start: request.start, filtered: 50000, total: 50000, options};
     },
   });
@@ -477,6 +490,7 @@ test("archive changes ignore stale pages, debounce typing, retry failures and st
     lang: "en", layout: "cards", filters: {query: "", archive: ""}, open() {},
     isCurrent: () => current, onError: error => errors.push(error),
     invoke(command, args) {
+      if (command === "dropdown_options") return server.invoke(command, args);
       const {archive} = args.request.filters;
       server.matches = archive === "all" ? all : archive === "archived" ? all.slice(1) : all.slice(0, 1);
       const page = server.invoke(command, args);
@@ -487,7 +501,7 @@ test("archive changes ignore stale pages, debounce typing, retry failures and st
   });
   const find = label => element.descendants().find(node => node.textContent === label);
   await reload();
-  const select = find("Show").children[0];
+  const select = find("Show").children.at(-1);
   assert.deepEqual(select.children.map(option => option.textContent), ["Active", "Archived", "All vacancies"]);
   assert.ok(find("Active role"));
   assert.equal(find("Old role"), undefined);
@@ -538,7 +552,7 @@ test("an empty active collection links directly to archived vacancies", async t 
   await find("View archive").onclick();
   assert.equal(server.requests.at(-1).filters.archive, "archived");
   assert.ok(find("Archived role"));
-  assert.equal(find("Show").children[0].value, "archived");
+  assert.equal(find("Show").children.at(-1).value, "archived");
 });
 
 test("source badges group corresponding domains and keep unrelated hosts distinct", () => {
@@ -643,7 +657,7 @@ test("vacancy details save and clear employment independently of work arrangemen
   try {
     const fields = new Element("div");
     const readDetails = editVacancyDetails(fields, {workFormat: "hybrid", employmentType: "fullTime"}, "ru", "Описание");
-    const employment = fields.children.find(node => node.textContent === "Тип занятости").children[0];
+    const employment = fields.children.find(node => node.textContent === "Тип занятости").children.at(-1);
     assert.deepEqual(employment.children.map(option => [option.value, option.textContent]), [
       ["", "Не указано"], ["fullTime", "Полная занятость"], ["partTime", "Частичная занятость"], ["internship", "Стажировка"]
     ]);
@@ -668,7 +682,8 @@ test("vacancy details restore and clear remote location restrictions", t => {
   const fields = new Element("div");
   const remoteScope = {kind: "restricted", countries: ["CA"], cities: ["New York, NY"]};
   const readDetails = editVacancyDetails(fields, {workFormat: "remote", remoteScope}, "en", "Description");
-  const field = label => fields.children.find(node => node.textContent === label).children[0];
+  const field = label => fields.children.find(node => node.textContent === label)
+    .children.find(node => ["input", "select"].includes(node.tagName));
   const scope = field("Remote work eligibility");
   const countries = field("Eligible countries (codes, e.g. US, CA)");
   const cities = field("Eligible cities (separated by semicolons)");

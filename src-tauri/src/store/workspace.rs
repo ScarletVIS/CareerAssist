@@ -1,4 +1,5 @@
 pub(super) mod profile_details;
+use super::application_replies::{self, Details};
 use super::fit;
 use super::{Owner, Result};
 use profile_details::ProfileDetails;
@@ -34,6 +35,41 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProfileSummary {
+    name: String,
+    family_name: String,
+    ready: bool,
+}
+
+// The sidebar and automatic applications do not need the list of profile skills.
+pub(crate) fn profile_summary(conn: &Connection) -> Result<ProfileSummary> {
+    let (mut profile, has_skills, details) = conn.query_row(
+        "SELECT name,role,summary,EXISTS(SELECT 1 FROM profile_skill WHERE profile_id=1),details
+         FROM profile WHERE id=1",
+        [],
+        |row| {
+            Ok((
+                Profile {
+                    name: row.get(0)?,
+                    role: row.get(1)?,
+                    summary: row.get(2)?,
+                    ..Default::default()
+                },
+                row.get::<_, bool>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        },
+    )?;
+    profile.details = Some(serde_json::from_str(&details)?);
+    Ok(ProfileSummary {
+        ready: has_skills || crate::apply_letter::profile_ready(&profile),
+        name: profile.name,
+        family_name: profile.details.unwrap_or_default().family_name,
+    })
 }
 
 pub(crate) fn get_profile(conn: &Connection) -> Result<Profile> {
@@ -203,6 +239,8 @@ pub(crate) struct Event {
     status: Status,
     next_action: String,
     due_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<Details>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -260,6 +298,9 @@ impl TrackerDetails {
             {
                 return Err("Неверная запись журнала отклика.".into());
             }
+            if let Some(reply) = &event.reply {
+                reply.validate()?;
+            }
             if let Some(date) = &event.due_date {
                 validate_date(date)?;
             }
@@ -279,7 +320,7 @@ pub(crate) fn tracker_details(conn: &Connection) -> Result<TrackerDetails> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     // ID orders commits even if two saves happen within a second or the system clock changes.
-    let mut stmt = conn.prepare("SELECT vacancy_id,occurred_at,status,next_action,due_date FROM application_event ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT vacancy_id,occurred_at,status,next_action,due_date,reply FROM application_event ORDER BY id")?;
     let mut rows = stmt.query([])?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
@@ -289,6 +330,11 @@ pub(crate) fn tracker_details(conn: &Connection) -> Result<TrackerDetails> {
             status: Status::parse(&row.get::<_, String>(2)?)?,
             next_action: row.get(3)?,
             due_date: row.get(4)?,
+            reply: row
+                .get::<_, Option<String>>(5)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
         });
     }
     Ok(TrackerDetails { deadlines, events })
@@ -302,8 +348,13 @@ pub(crate) fn restore_tracker(tx: &Transaction, tracker: &TrackerDetails) -> Res
         )?;
     }
     for event in &tracker.events {
-        tx.execute("INSERT INTO application_event(vacancy_id,occurred_at,status,next_action,due_date) VALUES(?1,?2,?3,?4,?5)",
-            params![event.vacancy_id,event.occurred_at,event.status.as_str(),event.next_action,event.due_date])?;
+        let reply = event
+            .reply
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        tx.execute("INSERT INTO application_event(vacancy_id,occurred_at,status,next_action,due_date,reply) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![event.vacancy_id,event.occurred_at,event.status.as_str(),event.next_action,event.due_date,reply])?;
     }
     Ok(())
 }
@@ -321,10 +372,15 @@ fn current_deadline(conn: &Connection, id: i64) -> Result<Option<String>> {
 // Called inside the same transaction as any document send that changes an application.
 pub(crate) fn record_application(tx: &Transaction, item: &Application) -> Result<()> {
     let due = current_deadline(tx, item.vacancy_id)?;
-    record_with_deadline(tx, item, due.as_deref())
+    record_with_deadline(tx, item, due.as_deref(), None)
 }
 
-fn record_with_deadline(tx: &Transaction, item: &Application, due: Option<&str>) -> Result<()> {
+fn record_with_deadline(
+    tx: &Transaction,
+    item: &Application,
+    due: Option<&str>,
+    reply: Option<Details>,
+) -> Result<()> {
     if let Some(date) = due {
         validate_date(date)?;
     }
@@ -332,21 +388,27 @@ fn record_with_deadline(tx: &Transaction, item: &Application, due: Option<&str>)
         "SELECT EXISTS(SELECT 1 FROM application a LEFT JOIN application_deadline d USING(vacancy_id)
          WHERE a.vacancy_id=?1 AND a.status=?2 AND a.next_action=?3 AND d.due_date IS ?4)",
         params![item.vacancy_id,item.status.as_str(),item.next_action.trim(),due], |r| r.get(0))?;
-    if unchanged {
-        return Ok(());
+    if !unchanged {
+        write_application(tx, item)?;
+        if let Some(date) = due {
+            tx.execute(
+                "INSERT INTO application_deadline(vacancy_id,due_date) VALUES(?1,?2)
+                 ON CONFLICT(vacancy_id) DO UPDATE SET due_date=excluded.due_date",
+                params![item.vacancy_id, date],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM application_deadline WHERE vacancy_id=?1",
+                [item.vacancy_id],
+            )?;
+        }
     }
-    write_application(tx, item)?;
-    if let Some(date) = due {
-        tx.execute(
-            "INSERT INTO application_deadline(vacancy_id,due_date) VALUES(?1,?2)
-             ON CONFLICT(vacancy_id) DO UPDATE SET due_date=excluded.due_date",
-            params![item.vacancy_id, date],
-        )?;
-    } else {
-        tx.execute(
-            "DELETE FROM application_deadline WHERE vacancy_id=?1",
-            [item.vacancy_id],
-        )?;
+    let reply_recorded = match reply {
+        Some(details) => application_replies::record_change(tx, item.vacancy_id, details)?,
+        None => false,
+    };
+    if unchanged || reply_recorded {
+        return Ok(());
     }
     tx.execute(
         "INSERT INTO application_event(vacancy_id,status,next_action,due_date) VALUES(?1,?2,?3,?4)",
@@ -371,9 +433,10 @@ pub(crate) fn save_tracked_application(
     conn: &mut Connection,
     item: Application,
     due_date: Option<String>,
+    reply: Option<Details>,
 ) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    record_with_deadline(&tx, &item, due_date.as_deref())?;
+    record_with_deadline(&tx, &item, due_date.as_deref(), reply)?;
     tx.commit()?;
     Ok(())
 }

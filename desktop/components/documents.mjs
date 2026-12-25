@@ -144,8 +144,7 @@ function field(label, input) {
 export async function renderDocuments(vacancyId, ctx) {
   const t = copy[ctx.lang] ?? copy.ru;
   const general = vacancyId === null;
-  const vacancy = general ? null : ctx.library.vacancies.find(item => item.id === vacancyId)
-    ?? await ctx.invoke("vacancy_job", {id: vacancyId});
+  const vacancy = general ? null : await ctx.invoke("vacancy_job", {id: vacancyId});
   if ((!general && !vacancy) || !ctx.isCurrent()) return;
 
   const state = ctx.workspace.open(vacancyId);
@@ -245,7 +244,7 @@ export async function renderDocuments(vacancyId, ctx) {
   const summaries = new Map();
   async function loadResumeStories() {
     if (resumeStories) return;
-    const {caseDetails = {}, entries = []} = ctx.library.cases.length ? await ctx.invoke("list_experience") : {};
+    const {caseDetails = {}, entries = []} = ctx.library.cases.length ? await ctx.invoke("list_experience", {kind: "cases"}) : {};
     const projects = new Map(entries.filter(entry => entry.kind === "project" && Number.isSafeInteger(entry.id))
       .map(entry => [entry.id, entry.title]));
     resumeStories = ctx.library.cases.map(story => {

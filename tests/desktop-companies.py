@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Check company, vacancy, application and interview navigation in a built Linux app.
+"""Check company navigation and an employer reply across restarts in a built Linux app.
 
 Run /usr/bin/python3 tests/desktop-companies.py --binary PATH [--screenshots DIR].
 Uses desktop-rehearsal.py's Xvfb and AT-SPI helpers with an isolated synthetic profile.
@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from time import monotonic, sleep
 
 
 def helpers(name):
@@ -33,9 +34,14 @@ def seed(db):
             INSERT INTO vacancy_skill VALUES (1,1),(2,1);
             INSERT INTO fit_vacancy(vacancy_id,description,conditions,employment_type)
                 SELECT id,'Оптимизация запросов SQL.','{}','fullTime' FROM vacancy;
-            INSERT INTO application(vacancy_id,status,next_action) VALUES (2,'interview','Обсудить оффер');
-            INSERT INTO application_event(vacancy_id,status,next_action)
-                SELECT vacancy_id,status,next_action FROM application;
+            INSERT INTO application(vacancy_id,status,next_action) VALUES
+                (1,'planned','Проверить почту'),(2,'planned','Обсудить оффер');
+            INSERT INTO application_reply(vacancy_id,received_at,details)
+                VALUES (1,42,'{"kind":"received","note":"Ответ по почте"}');
+            INSERT INTO application_deadline(vacancy_id,due_date) VALUES (1,'2035-01-15');
+            INSERT INTO application_event(vacancy_id,status,next_action,due_date)
+                SELECT vacancy_id,status,next_action,due_date
+                FROM application LEFT JOIN application_deadline USING(vacancy_id);
             COMMIT;
         """)
 
@@ -69,12 +75,31 @@ def exercise(root):
         click("← К компании")
         locate("Аналитик данных")
         click("Отклики")
-        row = "Собеседование · Инженер платформы · Орбита · Обсудить оффер"
-        locate(row)
-        screenshot("applications")
+        locate("Есть ответ")
+        click("Сменить статус")
+        locate("Отказ")
+        locate("Отправлен")
+        screenshot("status-menu")
+        click("Отказ")
+        locate("Закрытые отклики")
+        locate("Ответ по почте")
+        row = "Детали отклика · Инженер платформы · Орбита · Обсудить оффер"
         click(row)
-        locate("Репетиция")
-        screenshot("interview")
+        click("Сменить статус")
+        click("Техническое интервью")
+        invitation = "Приглашение на собеседование · Техническое интервью"
+        locate(invitation)
+        screenshot("applications")
+        ui.type_number(ui.find("Следующее действие"), chr(0xFF0D))
+        comment = ui.find("Комментарий", field=True)
+        ui.type_number(comment, 12345)
+        deadline = monotonic() + 5
+        while Atspi.Text.get_text(comment, 0, -1) != "12345":
+            if monotonic() >= deadline:
+                raise AssertionError("Could not enter a reply comment")
+            sleep(.03)
+        click("Сохранить")
+        locate("Сменить статус")
         click("Инженер платформы")
         locate("Действия с вакансией")
         locate("← К откликам")
@@ -83,7 +108,25 @@ def exercise(root):
         locate("← К компаниям")
         locate("Аналитик данных")
         locate("Инженер платформы")
-    print("PASS company grouping, vacancy actions, return to company, application to interview and title links")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT vacancy_id,status,next_action FROM application ORDER BY vacancy_id").fetchall() == [
+            (1, "closed", "Проверить почту"), (2, "interview", "Обсудить оффер")]
+        assert conn.execute("""
+            SELECT received_at,json_extract(details,'$.kind'),json_extract(details,'$.note')
+            FROM application_reply WHERE vacancy_id=1
+        """).fetchone() == (42, "rejection", "Ответ по почте")
+        assert conn.execute("SELECT vacancy_id,due_date FROM application_deadline").fetchall() == [(1, "2035-01-15")]
+    with ui.launch(args.binary, root):
+        locate("Недельная сводка")
+        click("Отклики")
+        click(row)
+        locate(invitation)
+        locate("12345")
+        # WebKit exposes the summary as a focusable node without a click action.
+        ui.type_number(ui.find("История отклика"), chr(0xFF0D))  # Enter
+        locate(f"Собеседование · {invitation} · Обсудить оффер")
+        screenshot("reply-history")
+    print("PASS company and vacancy navigation, status menu, employer reply, stage and history after restart")
 
 
 if __name__ == "__main__":

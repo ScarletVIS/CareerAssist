@@ -1,3 +1,4 @@
+import {focusSelect} from "./components/paged-select.mjs";
 import {applicationCommands} from "./components/application-errors.mjs";
 import {text, localizePage} from "./i18n.mjs";
 import {renderIntake, renderLinkedInInbox} from "./components/intake.mjs";
@@ -30,7 +31,7 @@ import {bindUpdateDialog} from "./components/updates.mjs";
 import {bindTaskNotifications, siteNotification} from "./components/task-notifications.mjs";
 import {createSkillPicker} from "./components/skill-picker.mjs";
 import {renderExperience} from "./components/experience.mjs";
-import {editCaseDetails} from "./components/case-details.mjs";
+import {editCaseDetails, loadExperienceParents} from "./components/case-details.mjs";
 import {openSettings, renderSettings} from "./components/settings.mjs";
 import {bindSidebarAccount} from "./components/sidebar-account.mjs";
 import {renderSourceDirectory} from "./components/source-directory.mjs";
@@ -56,12 +57,12 @@ const editor = byId("editor");
 const form = byId("form");
 const vacancyFields = byId("vacancy-fields");
 const leaveInterview = byId("leave-interview-dialog");
-let library = {vacancyCount: 0, vacancies: [], cases: [], skills: []};
+let library = {vacancyCount: 0, vacancies: [], caseCount: 0, skillCount: 0};
 let libraryRequest = 0;
 const vacancyFilters = {archive: "", query: "", company: "", source: "", format: "", workLocation: "", skill: "", scoreAbove: ""};
 const vacancyCollectionView = {start: 0};
 const experienceCaseView = {query: "", skill: "", id: null, reveal: null};
-const gapSelection = {ids: null};
+const gapSelection = {};
 const applicationView = {id: null};
 let reloadVacancyCollection;
 let closeVacancyMenu;
@@ -311,8 +312,11 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, intervi
   const withLibrary = async render => {
     await initialLibrary.catch(() => {});
     if (!isCurrent()) return;
-    const choices = page === "applications" || page === "experience-gaps" ? await invoke("vacancy_choices") : null;
-    if (isCurrent()) return render({...context, library: choices ? {...library, vacancies: choices} : library});
+    let data = library;
+    if (page === "documents" || (page === "experience" && (id == null || id === "cases" || id === "skills"))) {
+      data = {...library, cases: await invoke("list_cases")};
+    }
+    if (isCurrent()) return render({...context, library: data});
   };
   const originBack = () => navigate(vacancyOrigin, vacancyOriginCompany,
     {hhThread: vacancyOriginThread});
@@ -360,7 +364,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, intervi
       if (!isCurrent()) return;
       const [vacancy] = view.library.vacancies;
       const reportVacancy = view.library.vacancies.find(item => item.skills.length);
-      const hasCase = view.library.cases.length > 0;
+      const hasCase = view.library.caseCount > 0;
       const heading = renderOnboarding({...view, searchOffer: profile && searchOffer(profile), hasCase, hasVacancy: Boolean(vacancy),
         reportViewed: hasCase && Boolean(reportVacancy) && onboarding.reportViewed,
         onDemo: () => navigate("onboarding-sample"),
@@ -393,19 +397,15 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, intervi
       title.focus({preventScroll: true});
     }
   } else if (page === "experience-gaps") {
-    withLibrary(async view => {
-      const favoriteIds = await invoke("vacancy_inbox_favorite_ids");
-      if (!isCurrent()) return;
-      await renderExperienceGaps({...view, favoriteIds, selection: gapSelection, back: null,
-        openCase(caseId) {
-          experienceCaseView.reveal = caseId;
-          navigate("experience", "cases");
-        },
-        openExperienceChat(prompt) {
-          navigate("experience-chat");
-          if (prompt && !experienceChat.startWith(prompt)) notice(t("waitExperienceChat"));
-        },
-      });
+    renderExperienceGaps({...context, selection: gapSelection, back: null,
+      openCase(caseId) {
+        experienceCaseView.reveal = caseId;
+        navigate("experience", "cases");
+      },
+      openExperienceChat(prompt) {
+        navigate("experience-chat");
+        if (prompt && !experienceChat.startWith(prompt)) notice(t("waitExperienceChat"));
+      },
     }).catch(showError);
   } else if (page === "gmail") {
     renderGmail({...context, sync: syncGmail, openTracker: backToApplications,
@@ -569,9 +569,9 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, intervi
   else if (page === "report") showReport(context, id).catch(showError);
   else if (page === "documents") {
     documentsView = new AbortController();
-    renderDocuments(id, {...context, openVersionId: versionId,
+    withLibrary(view => renderDocuments(id, {...view, openVersionId: versionId,
       workspace: documentWorkspace, signal: documentsView.signal, notice,
-      back: id == null ? () => navigate("profile") : originBack})
+      back: id == null ? () => navigate("profile") : originBack}))
       .catch(showError);
   } else if (page === "profile" || page === "applications") {
     let profileOffer;
@@ -600,7 +600,7 @@ function navigate(next, id = null, {versionId = null, exampleKey = null, intervi
         }
       },
       openHhVacancy: (vacancyId, externalId) => navigate("vacancy", vacancyId, {hhThread: externalId}),
-      setReply: (id, replied) => invoke("set_application_reply", {id, replied})}))
+    }))
       .then(canImport => {
         if (!isCurrent() || next !== "profile") return;
         const actions = node("div", null, "actions");
@@ -834,7 +834,7 @@ async function showReport({content, toolbar, back, backLabel, isCurrent, lang, o
     };
   }
   content.append(skills);
-  if (skills.querySelector(".requirements li")) onboarding.viewReport(library.cases.length > 0);
+  if (skills.querySelector(".requirements li")) onboarding.viewReport(library.caseCount > 0);
   const sources = await invoke("vacancy_sources", {id});
   if (!isCurrent()) return;
   for (const source of sources.filter(s => s.description || s.url)) {
@@ -846,9 +846,11 @@ async function showReport({content, toolbar, back, backLabel, isCurrent, lang, o
   await renderFit({content, invoke, lang, id, isCurrent});
 }
 async function edit(kind, item = {}, snapshot) {
-  if (kind === "cases" && !snapshot) {
+  let parents;
+  if (kind === "cases") {
     const current = generation;
-    try { snapshot = await invoke("list_experience"); }
+    snapshot ??= {caseDetails: {}};
+    try { parents = await loadExperienceParents(invoke, lang, snapshot.caseDetails[item?.id]); }
     catch (error) { if (generation === current) message("error", String(error)); return; }
     if (generation !== current || editor.open) return;
   }
@@ -870,8 +872,8 @@ async function edit(kind, item = {}, snapshot) {
   details.replaceChildren();
   for (const name of ["title", "company", "action", "result"]) form.elements.namedItem(name).value = item[name] || "";
   if (job) readDetails = vacancyFields.hidden ? null : editVacancyDetails(details, item, lang, t("vacancyDescription"));
-  else readDetails = editCaseDetails(byId("case-context"), byId("case-reflection"), snapshot, item.id, lang);
-  picker.reset(item.skills || [], library.skills);
+  else readDetails = editCaseDetails(byId("case-context"), byId("case-reflection"), snapshot, item.id, lang, parents);
+  picker.reset(item.skills || [], invoke);
   editor.showModal();
   form.elements.namedItem("title").focus();
 }
@@ -930,7 +932,7 @@ function changeLanguage(value) {
   updates.render();
   showReminders();
   navigate(page, page === "settings" ? null : activeId, {versionId: activeVersion});
-  byId("settings-language")?.focus();
+  focusSelect(byId("settings-language"));
 }
 const initialLibrary = refresh();
 initialLibrary.then(async () => {
@@ -969,7 +971,7 @@ const prepareCatalogRestore = startCatalogExchange({
 });
 
 function refreshOpenTracker() {
-  if (page === "applications" && !document.querySelector(".application-editor:not([hidden]), [data-reply-action]:disabled")) {
+  if (page === "applications" && !document.querySelector('.application-editor:not([hidden]), .application-task[open], .application-agenda[aria-busy="true"]')) {
     navigate("applications");
   }
 }
@@ -1083,10 +1085,11 @@ function startApplicationScheduler(channel, command) {
       if (sent > 0) await refreshAfterApplication();
       if (page === "auto-apply") await refreshAutoApplyView?.(channel);
       const telegram = channel === "telegram";
-      const pending = await invoke("apply_review_pending", {telegram});
+      const unified = channel === "unified";
+      const pending = await invoke("apply_review_pending", unified ? {telegram, unified} : {telegram});
       if (pending && !notified && page !== "auto-apply") {
         taskNotifications.push({title: ["Отклики ждут подтверждения", "Applications awaiting approval"],
-          detail: telegram ? "Telegram" : "hh.ru", open: () => openTaskPage("auto-apply")});
+          detail: unified ? ["Gmail и сайты", "Gmail and websites"] : telegram ? "Telegram" : "hh.ru", open: () => openTaskPage("auto-apply")});
       }
       notified = pending;
     } catch (cause) {
@@ -1101,6 +1104,7 @@ function startApplicationScheduler(channel, command) {
 }
 startApplicationScheduler("external", "external_apply_tick");
 startApplicationScheduler("telegram", "telegram_apply_tick");
+startApplicationScheduler("unified", "unified_apply_tick");
 
 const backups = bindBackupDialog({
   byId, invoke, notice, t,
@@ -1115,9 +1119,8 @@ const backups = bindBackupDialog({
     companiesView = {};
     // Clear old cards before reloading so a failed read cannot reopen an outdated record.
     void sidebarAccount.refresh({reset: true});
-    library = {vacancyCount: 0, vacancies: [], cases: [], skills: []};
+    library = {vacancyCount: 0, vacancies: [], caseCount: 0, skillCount: 0};
     experienceCaseView.id = experienceCaseView.reveal = applicationView.id = null;
-    gapSelection.ids = null;
     experienceChat = undefined;
     interviewGeneration.clear();
     documentWorkspace.clear();

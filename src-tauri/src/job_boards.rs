@@ -6,7 +6,8 @@ mod talanto;
 pub(crate) use himalayas::is_himalayas_card;
 
 use crate::{
-    boards::{Listing, job_postings, response_bytes},
+    apply_target::board_description,
+    boards::{Listing, job_listing, response_bytes, visit_job_postings},
     source_requests::{GEEKJOB, GETMATCH, HIMALAYAS, TALANTO},
 };
 use reqwest::{Client, StatusCode, Url, redirect, retry};
@@ -229,8 +230,37 @@ pub(crate) fn talanto_posting(url: &Url, bytes: &[u8]) -> Option<Listing> {
 
 fn read_card(url: &Url, bytes: &[u8]) -> Result<Listing, FetchError> {
     let html = std::str::from_utf8(bytes).map_err(|_| FetchError::Failed(FORMAT.into()))?;
-    let mut row = job_postings(url, html, "", 1)
-        .and_then(|rows| rows.into_iter().next())
+    let doc = dom_query::Document::from(html);
+    let mut listing = None;
+    let provider = if url.domain() == Some(Provider::Geekjob.host()) {
+        Provider::Geekjob
+    } else {
+        Provider::Getmatch
+    };
+    visit_job_postings(&doc, |data| {
+        // A closed card can contain only a recommendation. Never borrow its
+        // contacts for another ID, even when there is only one JobPosting.
+        if let Some(address) = data.get("url").and_then(|v| v.as_str())
+            && !url.join(address).is_ok_and(|address| {
+                matches!(target(provider, address.as_str(), 1), Ok(Target::Card(card)) if &card == url)
+            })
+        {
+            return true;
+        }
+        if listing.is_some() {
+            // A second posting can be a recommendation for another job.
+            listing = None;
+            return false;
+        }
+        let mut row = job_listing(url, data);
+        if let Some(raw) = data["description"].as_str() {
+            (row.description, row.application_url) = board_description(raw);
+        }
+        listing = Some(row);
+        true
+    });
+    let mut row = listing
+        .filter(|job| !job.title.is_empty())
         .ok_or(FetchError::Missing)?;
     // Use the same stable provider URL for direct and search imports.
     row.url = url.as_str().into();
@@ -384,5 +414,22 @@ mod tests {
         let row = read_card(&url, public).ok().unwrap();
         assert_eq!(row.url, url.as_str());
         assert_eq!(row.description, "Build software");
+    }
+
+    #[test]
+    fn geekjob_keeps_the_application_link_of_the_requested_card_only() {
+        let url = Provider::Geekjob.url("/vacancy/6b1b9ab03e6366baf208ff3f");
+        let other = r#"{"@type":"JobPosting","title":"Other","description":"Apply: other@example.org","url":"/vacancy/ef1b9ab03e6366baf208ff3f"}"#;
+        let job = r#"{"@type":"JobPosting","title":"Engineer","description":"<p>Apply: https://company.example/jobs/7</p>","url":"/vacancy/6b1b9ab03e6366baf208ff3f"}"#;
+        let read = |jobs: &str| {
+            let html = format!(r#"<script type="application/ld+json">[{jobs}]</script>"#);
+            read_card(&url, html.as_bytes())
+        };
+        let row = read(&format!("{other},{job}")).ok().unwrap();
+        assert_eq!(
+            row.application_url.as_deref(),
+            Some("https://company.example/jobs/7")
+        );
+        assert!(read(other).is_err());
     }
 }

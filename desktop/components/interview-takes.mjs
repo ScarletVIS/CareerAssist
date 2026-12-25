@@ -1,3 +1,4 @@
+import {setSelectDisabled, setSelectOptions} from "./paged-select.mjs";
 import {button, element} from "./application-fields.mjs";
 import {createDelivery} from "./interview-delivery.mjs";
 import {clock} from "./rehearsal-voice.mjs";
@@ -16,7 +17,9 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
   root.hidden = true;
   const date = new Intl.DateTimeFormat(lang, {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
   const bar = element("div", null, "take-controls");
+  const choiceField = element("span", null, "take-choices");
   const choices = element("select");
+  choiceField.append(choices);
   choices.setAttribute("aria-label", title);
   const single = element("small");
   const play = button("", togglePlay);
@@ -56,7 +59,10 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
   discard.title = tr("Удалить запись ответа", "Delete answer recording");
   discard.setAttribute("aria-label", discard.title);
 
-  let rows = [], current, active, closed = false, disabled = false, deleting = false;
+  const selections = new Map();
+  let scope, current, active, closed = false, disabled = false, deleting = false, revision = 0;
+  const retry = button(tr("Загрузить записи ещё раз", "Retry loading recordings"),
+    () => bind(scope.index, scope.path, scope.count));
   const alive = () => !closed && isCurrent();
 
   const delivery = createDelivery({id, lang, tr, invoke, isCurrent: alive, options, openSettings,
@@ -66,8 +72,8 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
       if (!active?.playing) return togglePlay();
     },
   });
-  bar.append(choices, single, play, seek, time, reveal, delivery.toggle, discard);
-  root.append(question, bar, transcript, delivery.root, error, dialog);
+  bar.append(choiceField, single, play, seek, time, reveal, delivery.toggle, discard);
+  root.append(question, bar, transcript, delivery.root, error, retry, dialog);
 
   function showText(open) {
     transcript.hidden = !open;
@@ -78,8 +84,10 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
     disabled = locked;
     const busy = disabled || deleting;
     if (busy && active) stop();
-    for (const control of [play, seek, choices, discard, reveal]) control.disabled = busy;
-    delivery.sync(busy);
+    for (const control of [play, seek, discard, reveal]) control.disabled = busy || !current;
+    retry.disabled = busy;
+    setSelectDisabled(choices, busy);
+    delivery.sync(busy || !current);
     const playing = Boolean(active?.playing);
     play.setAttribute("data-playing", String(playing));
     play.title = playing ? tr("Приостановить воспроизведение", "Pause playback") : tr("Прослушать ответ", "Play answer");
@@ -159,40 +167,80 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
     stop();
     current = row;
     delivery.bind(row);
-    root.hidden = !current;
+    retry.hidden = true;
     showText(false);
     error.textContent = transcript.textContent = question.textContent = "";
-    if (!current) return;
-    const {path, recordingId, createdAt, seconds} = current;
-    choices.value = String(recordingId);
+    question.hidden = !row?.path.length;
+    sync();
+    if (!row) {
+      seek.value = seek.max = "0";
+      seek.setAttribute("aria-valuetext", "");
+      time.textContent = choices.title = single.title = "";
+      return;
+    }
+    const {path, createdAt, seconds} = row;
+    bar.hidden = root.hidden = false;
     choices.title = single.title = date.format(createdAt * 1000);
     single.textContent = tr("Запись", "Recording");
-    question.hidden = !path.length;
     if (path.length) question.textContent = tr("Уточнение · ", "Follow-up · ") + path.join(" › ");
-    transcript.textContent = current.transcript;
+    transcript.textContent = row.transcript;
     seek.max = String(seconds);
     position(0);
   }
-  choices.onchange = () => select(rows.find(row => String(row.recordingId) === choices.value));
 
-  function render() {
-    choices.hidden = rows.length < 2;
-    single.hidden = !choices.hidden;
-    choices.replaceChildren(...rows.map((row, index) => {
-      const name = row.path.length ? tr("Уточнение", "Follow-up") : tr("Запись", "Recording");
-      const caption = name + " " + (rows.length - index) + " · " + date.format(row.createdAt * 1000);
-      const option = element("option", row.path.length ? caption + " · " + row.path.at(-1) : caption);
-      option.value = String(row.recordingId);
-      return option;
-    }));
-    select(rows.find(row => !row.path.length) ?? rows[0]);
+  function failed(request) {
+    if (request !== revision || !alive()) return;
+    error.textContent = tr("Не удалось загрузить записи.", "Could not load recordings.");
+    retry.hidden = root.hidden = false;
   }
 
-  function bind(recordings, path) {
-    // Keep earlier follow-up attempts reachable from their root even after a new review.
-    rows = path.length ? recordings.filter(row => row.path.length === path.length
-      && row.path.every((part, index) => part === path[index])) : recordings;
-    render();
+  async function read(recordingId) {
+    const request = ++revision;
+    selections.set(scope.key, recordingId);
+    select(null);
+    try {
+      const row = await invoke("interview_take_get", {id, recordingId});
+      if (request === revision && alive()) select(row);
+    } catch {
+      failed(request);
+    }
+  }
+  choices.onchange = () => read(Number(choices.value));
+
+  async function bind(index, path, count, saved) {
+    const request = ++revision;
+    const key = JSON.stringify([index, ...path]);
+    scope = {key, index, path, count};
+    root.hidden = bar.hidden = true;
+    select(null);
+    if (!count) return;
+    if (saved) selections.set(key, saved.recordingId);
+    if (saved && count === 1) {
+      choiceField.hidden = true;
+      single.hidden = false;
+      return select(saved);
+    }
+    const load = (query, before, selected) =>
+      invoke("interview_take_options", {id, index, path, lang, query, before, selected});
+    const entry = ({value, label}) => [value, label];
+    try {
+      const first = await load("", null, selections.get(key) ?? null);
+      if (!alive() || request !== revision || !first.items.length) return;
+      const source = first.more ? {
+        before: first.before,
+        async load(query, before) {
+          const page = await load(query, before, query ? null : first.selected);
+          return {entries: page.items.map(entry), before: page.before, more: page.more};
+        },
+      } : undefined;
+      choiceField.hidden = first.items.length < 2;
+      single.hidden = !choiceField.hidden;
+      setSelectOptions(choices, first.items.map(entry), {label: title, lang, value: first.selected, source});
+      if (saved && saved.recordingId === first.selected) return select(saved);
+      return read(first.selected);
+    } catch {
+      failed(request);
+    }
   }
 
   async function remove() {
@@ -205,9 +253,9 @@ export function createAnswerTakes({id, lang, tr, invoke, isCurrent, options, ope
     try {
       await invoke("interview_take_delete", {id, recordingId});
       if (!alive()) return;
-      rows = rows.filter(item => item.recordingId !== recordingId);
-      render();
+      selections.delete(scope.key);
       onDelete(recordingId);
+      await bind(scope.index, scope.path, scope.count - 1);
     } catch {
       if (alive()) error.textContent = tr("Не удалось удалить запись. Попробуйте ещё раз.",
         "Could not delete this recording. Try again.");

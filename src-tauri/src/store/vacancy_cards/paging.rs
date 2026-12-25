@@ -136,7 +136,7 @@ fn fill_ratings(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn key(text: &str) -> String {
+pub(super) fn key(text: &str) -> String {
     text.split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -145,7 +145,7 @@ fn key(text: &str) -> String {
         .to_lowercase()
 }
 
-fn fill_listing(conn: &Connection) -> Result<()> {
+pub(super) fn fill_listing(conn: &Connection) -> Result<()> {
     // Each cache has at most one row per vacancy and cascades on deletion.
     if conn.query_row(
         "SELECT (SELECT count(*) FROM vacancy_listing) = (SELECT count(*) FROM vacancy)",
@@ -154,34 +154,23 @@ fn fill_listing(conn: &Connection) -> Result<()> {
     )? {
         return Ok(());
     }
-    let mut query = conn.prepare(
-        "SELECT v.id,v.title,v.company,json_extract(f.conditions,'$.location'),json_extract(f.conditions,'$.workFormat'),
-            (SELECT group_concat(s.name,' ') FROM vacancy_skill vs JOIN skill s ON s.id=vs.skill_id WHERE vs.vacancy_id=v.id),v.url,v.kind
-         FROM vacancy_origin v LEFT JOIN fit_vacancy f ON f.vacancy_id=v.id
-         WHERE v.id NOT IN (SELECT vacancy_id FROM vacancy_listing)")?;
-    let mut insert = conn.prepare("INSERT INTO vacancy_listing VALUES(?1,?2,?3,?4,?5,?6,?7)")?;
-    let mut rows = query.query([])?;
-    while let Some(r) = rows.next()? {
-        let id: i64 = r.get(0)?;
-        let domain = source_domain(r.get(6)?);
-        let kind = r.get_ref(7)?.as_str()?;
-        let field = |i: usize| {
-            r.get_ref(i)?
-                .as_str_or_null()
-                .map(|v| v.unwrap_or_default())
-                .map_err(rusqlite::Error::from)
-        };
-        let search = key(&[field(1)?, field(2)?, field(3)?, field(5)?].join(" "));
-        insert.execute(params![
-            id,
-            key(field(2)?),
-            search,
-            field(4)?,
-            domain,
-            kind,
-            source_key(&domain, kind)
-        ])?;
-    }
+    // Rebuild missing search keys in SQLite. OFFSET 0 keeps the subquery
+    // from being flattened so both source columns share a single URL parse.
+    conn.execute(
+        "INSERT INTO vacancy_listing(vacancy_id,company_key,searchable,format,source,kind,source_key)
+         SELECT id, vacancy_key(company),
+            vacancy_key(title || ' ' || company || ' ' || coalesce(json_extract(conditions,'$.location'),'') || ' ' ||
+                coalesce((SELECT group_concat(s.name,' ') FROM vacancy_skill vs JOIN skill s ON s.id=vs.skill_id
+                    WHERE vs.vacancy_id=missing.id),'')),
+            coalesce(json_extract(conditions,'$.workFormat'),''),
+            domain, kind, vacancy_source_key(domain,kind)
+         FROM (
+            SELECT v.id,v.title,v.company,f.conditions,vacancy_domain(v.url) AS domain,v.kind
+            FROM vacancy_origin v LEFT JOIN fit_vacancy f ON f.vacancy_id=v.id
+            WHERE v.id NOT IN (SELECT vacancy_id FROM vacancy_listing) LIMIT -1 OFFSET 0
+         ) AS missing",
+        [],
+    )?;
     Ok(())
 }
 
@@ -206,17 +195,8 @@ pub(crate) struct PageRequest {
     filters: Filters,
 }
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Source {
-    source: String,
-    source_kind: String,
-}
-#[derive(Serialize)]
 struct Options {
-    companies: Vec<String>,
     formats: Vec<String>,
-    skills: Vec<String>,
-    sources: Vec<Source>,
 }
 #[derive(Serialize)]
 pub(crate) struct Page {
@@ -229,31 +209,15 @@ pub(crate) struct Page {
 }
 
 fn options(conn: &Connection) -> Result<Options> {
-    let strings = |sql: &str| {
-        conn.prepare(sql)?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()
-    };
-    Ok(Options {
-        companies: strings("SELECT DISTINCT company FROM vacancy WHERE company<>''")?,
-        skills: strings(
-            "SELECT name FROM skill WHERE EXISTS(SELECT 1 FROM vacancy_skill WHERE skill_id=skill.id)",
-        )?,
-        formats: strings("SELECT DISTINCT format FROM vacancy_listing WHERE format<>''")?,
-        sources: conn
-            .prepare("SELECT DISTINCT source,kind FROM vacancy_listing")?
-            .query_map([], |r| {
-                Ok(Source {
-                    source: r.get(0)?,
-                    source_kind: r.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?,
-    })
+    let formats = conn
+        .prepare("SELECT DISTINCT format FROM vacancy_listing WHERE format<>'' LIMIT ?1")?
+        .query_map([SIZE], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Options { formats })
 }
 
 // Match the grouped domains displayed by vacancySource, including regional subdomains.
-fn source_key(domain: &str, kind: &str) -> String {
+pub(super) fn source_key(domain: &str, kind: &str) -> String {
     for (host, name) in [
         ("t.me", "telegram"),
         ("telegram.me", "telegram"),
@@ -322,16 +286,9 @@ pub(crate) fn page(conn: &mut Connection, request: PageRequest) -> Result<Page> 
         }
     }
     if !f.skill.is_empty() {
-        let mut skills = tx.prepare("SELECT id,name FROM skill")?;
-        let mut ids = Vec::new();
-        let mut rows = skills.query([])?;
-        while let Some(row) = rows.next()? {
-            if key(row.get_ref(1)?.as_str()?) == f.skill {
-                ids.push(row.get::<_, i64>(0)?);
-            }
-        }
-        predicates.push("v.id IN (SELECT vacancy_id FROM vacancy_skill WHERE skill_id IN (SELECT value FROM json_each(?)))");
-        values.push(serde_json::to_string(&ids)?);
+        // Normalize each skill once, even when it is linked to many vacancies.
+        predicates.push("v.id IN (SELECT vacancy_id FROM vacancy_skill WHERE skill_id IN (SELECT id FROM skill WHERE vacancy_key(name)=?))");
+        values.push(f.skill);
     }
     if !f.score_above.is_empty() || !f.work_location.is_empty() {
         fill_ratings(&tx)?;
@@ -439,7 +396,7 @@ mod tests {
             (first.filtered, first.items.len(), first.items[0].id),
             (83, 20, 83)
         );
-        assert_eq!(first.options.unwrap().skills.len(), 2);
+        assert_eq!(first.options.unwrap().formats, ["remote"]);
         let filters = Filters {
             query: "тОМСК sql".into(),
             company: "тест a".into(),

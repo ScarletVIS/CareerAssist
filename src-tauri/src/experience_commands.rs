@@ -1,10 +1,13 @@
 use crate::{Db, store::experience, with_db};
 
 #[tauri::command]
-pub(crate) fn list_experience(db: Db<'_>) -> Result<experience::Snapshot, String> {
+pub(crate) fn list_experience(
+    db: Db<'_>,
+    kind: Option<experience::Section>,
+) -> Result<experience::Snapshot, String> {
     with_db(db, |conn| {
         let tx = conn.transaction()?;
-        let snapshot = experience::snapshot(&tx)?;
+        let snapshot = experience::section_snapshot(&tx, kind)?;
         tx.commit()?;
         Ok(snapshot)
     })

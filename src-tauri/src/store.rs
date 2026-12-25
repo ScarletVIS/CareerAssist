@@ -1,5 +1,6 @@
 pub(crate) mod ai_usage;
 pub(crate) mod application_replies;
+pub(crate) mod apply_claim;
 mod apply_filters;
 mod apply_provider;
 pub(crate) mod backup;
@@ -25,11 +26,12 @@ pub(crate) mod publications;
 pub(crate) mod rehearsal;
 mod report;
 pub(crate) mod scheduled_sources;
-mod skills;
+pub(crate) mod skills;
 pub(crate) mod telegram_apply;
 pub(crate) mod telegram_channels;
 #[cfg(test)]
 mod tests;
+pub(crate) mod unified_apply;
 pub(crate) mod vacancy_analysis;
 pub(crate) mod vacancy_cards;
 pub(crate) mod vacancy_inbox;
@@ -46,7 +48,7 @@ use std::{path::Path, time::Duration};
 
 // The desktop IPC transports IDs as JavaScript numbers.
 const MAX_SAFE_ID: i64 = (1_i64 << 53) - 1;
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 48;
 const SCHEDULE_POST_TABLES: [&str; 3] = [
     "linkedin_search_post",
     "vacancy_search_post",
@@ -60,6 +62,8 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch("PRAGMA foreign_keys = ON")?;
     initialize(&mut conn)?;
+    vacancy_cards::dropdown::install(&conn)?;
+    crate::companies::install(&conn)?;
     Ok(conn)
 }
 
@@ -101,6 +105,13 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 46 {
         tx.execute_batch(include_str!("schema-v46.sql"))?;
+    }
+    if version < 47 {
+        tx.execute_batch(include_str!("schema-v47.sql"))?;
+        apply_claim::backfill(&tx)?;
+    }
+    if version < 48 {
+        tx.execute_batch(include_str!("schema-v48.sql"))?;
     }
     tx.commit()?;
     Ok(())
@@ -275,7 +286,30 @@ fn open_v20_fixture(path: &Path) -> Connection {
 }
 
 #[cfg(test)]
+fn drop_v48_columns(conn: &Connection) {
+    conn.execute_batch(
+        "ALTER TABLE application_reply DROP COLUMN details;
+         ALTER TABLE application_event DROP COLUMN reply;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+fn drop_v47_tables(conn: &Connection) {
+    drop_v48_columns(conn);
+    conn.execute_batch(
+        "DROP VIEW active_unified_apply;
+        DROP TRIGGER queue_unified_search; DROP TRIGGER queue_unified_telegram;
+        DROP TRIGGER discard_unified_search; DROP TRIGGER discard_unified_telegram;
+        DROP TRIGGER reset_unified_search; DROP TRIGGER reset_unified_telegram;
+        DROP TABLE unified_apply_job; DROP TABLE unified_apply_rule; DROP TABLE apply_claim;",
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 fn drop_v40_tables(conn: &Connection) {
+    drop_v47_tables(conn);
     conn.execute_batch(
         "DROP TABLE interview_take;
          DROP TABLE rehearsal_audio;
@@ -744,6 +778,7 @@ pub(crate) fn job(conn: &mut Connection, id: i64) -> Result<Job> {
     Ok(job)
 }
 
+#[cfg(test)]
 pub(crate) fn vacancy_choices(conn: &Connection) -> Result<Vec<Job>> {
     Ok(conn
         .prepare("SELECT id,title,company FROM vacancy ORDER BY id DESC")?
@@ -758,23 +793,42 @@ pub(crate) fn vacancy_choices(conn: &Connection) -> Result<Vec<Job>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-// The guide needs just one example, preferably with skills. Keep imports and
-// backups independent of this bounded window snapshot.
-pub(crate) fn window_library(conn: &mut Connection) -> Result<Library> {
+// Counts are enough at startup. Fetch the full stories only for the screens
+// that use their content, and use skill_options for editor suggestions.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowLibrary {
+    pub(crate) vacancy_count: usize,
+    pub(crate) vacancies: Vec<Job>,
+    case_count: usize,
+    skill_count: usize,
+}
+
+pub(crate) fn window_library(conn: &mut Connection) -> Result<WindowLibrary> {
     let tx = conn.transaction()?;
-    let example: Option<i64> = tx.query_row(
-        "SELECT coalesce((SELECT max(vacancy_id) FROM vacancy_skill),(SELECT max(id) FROM vacancy))", [], |row| row.get(0))?;
-    let vacancies = match example {
-        Some(id) => read_jobs(&tx, Some(id))?,
-        None => Vec::new(),
+    let vacancies = tx.prepare(
+        "SELECT id,title,company,(SELECT s.name FROM vacancy_skill vs JOIN skill s ON s.id=vs.skill_id
+            WHERE vs.vacancy_id=vacancy.id LIMIT 1)
+         FROM vacancy WHERE id=coalesce((SELECT max(vacancy_id) FROM vacancy_skill),(SELECT max(id) FROM vacancy))")?
+        .query_map([], |row| Ok(Job {
+            id: row.get(0)?, title: row.get(1)?, company: row.get(2)?,
+            skills: row.get::<_,Option<String>>(3)?.into_iter().collect(),
+        }))?.collect::<rusqlite::Result<_>>()?;
+    let library = WindowLibrary {
+        vacancy_count: tx.query_row("SELECT count(*) FROM vacancy", [], |row| row.get(0))?,
+        case_count: tx.query_row("SELECT count(*) FROM story", [], |row| row.get(0))?,
+        skill_count: tx.query_row("SELECT count(*) FROM skill", [], |row| row.get(0))?,
+        vacancies,
     };
-    let library = library_with_jobs(&tx, vacancies)?;
     tx.commit()?;
     Ok(library)
 }
 
-fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
-    library_with_jobs(tx, read_jobs(tx, None)?)
+pub(crate) fn list_cases(conn: &mut Connection) -> Result<Vec<Story>> {
+    let tx = conn.transaction()?;
+    let cases = read_cases(&tx)?;
+    tx.commit()?;
+    Ok(cases)
 }
 
 fn read_cases(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Story>> {
@@ -796,7 +850,8 @@ fn read_cases(tx: &rusqlite::Transaction) -> rusqlite::Result<Vec<Story>> {
         .collect()
 }
 
-fn library_with_jobs(tx: &rusqlite::Transaction, vacancies: Vec<Job>) -> Result<Library> {
+fn read_library(tx: &rusqlite::Transaction) -> Result<Library> {
+    let vacancies = read_jobs(tx, None)?;
     let cases = read_cases(tx)?;
     let skills = tx
         .prepare("SELECT name FROM skill ORDER BY normalized")?

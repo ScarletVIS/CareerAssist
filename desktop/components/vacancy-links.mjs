@@ -14,7 +14,7 @@ function webUrl(address) {
   } catch { /* Leave malformed links visible as plain text. */ }
 }
 
-function link(label, url, {invoke, lang}) {
+export function externalLink(label, url, {invoke, lang}) {
   const anchor = element("a", label, "vacancy-link");
   anchor.href = url;
   anchor.title = url;
@@ -67,7 +67,7 @@ export function vacancyText(tag, text, options) {
       if (!url) continue;
       const start = match.index + match[0].length - match[1].length;
       if (start > offset) block.append(text.slice(offset, start));
-      block.append(link(address, url, options));
+      block.append(externalLink(address, url, options));
       offset = start + address.length;
     }
   }
@@ -81,7 +81,7 @@ export function vacancySourceLine(source, options) {
   // The saved URL is a separate field. Its final punctuation can be significant.
   const address = source.url || source.site;
   const url = options.invoke && source.url && startsWithAddress.test(address) && webUrl(address);
-  if (url) line.append(link(address, url, options));
+  if (url) line.append(externalLink(address, url, options));
   else line.textContent = address ?? "";
   return line;
 }

@@ -83,3 +83,19 @@ test("Telegram shows recipient and delivery state, restricts links and reports o
   assert.deepEqual(ui.commands.at(-1), ["telegram_apply_open_post", {url: post.postUrl}]);
   assert.equal(ui.find(n => n.attributes.role === "alert").textContent, "Access denied.");
 });
+
+test("unified activity distinguishes manual links and test outcomes from delivery", async t => {
+  const ui = setup(t);
+  const entry = {title: "QA", attemptedAt: 1740000000, status: "manual", provider: "geekjob",
+    url: "https://geekjob.ru/vacancy/5", recipient: "https://jobs.example.org/5"};
+  ui.update("unified", [entry, {...entry, status: "tested", recipient: "jobs@example.org"}]);
+  ui.filter("Gmail and websites").onclick();
+  assert.equal(ui.rows().length, 2);
+  assert.ok(ui.find(n => n.textContent?.includes("GeekJob · Tested without sending · jobs@example.org")));
+  await ui.find(n => n.textContent === "Open application website").onclick({preventDefault() {}});
+  assert.deepEqual(ui.commands, [["unified_apply_open", {url: entry.recipient}]]);
+  for (const recipient of ["javascript:alert(1)", "https://a@b.example/", "http://jobs.example.org"]) {
+    ui.update("unified", [{...entry, recipient}]);
+    assert.equal(ui.find(n => n.textContent === "Open application website"), undefined);
+  }
+});

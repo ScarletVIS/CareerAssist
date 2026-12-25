@@ -1,8 +1,9 @@
 use super::experience::{self, Entry, Kind, StoryDetails};
 use super::experience_context::SavedContext;
 use super::experience_names::same_name;
+use super::vacancy_cards::dropdown::PAGE_SIZE;
 use super::workspace::profile_details::{Contact, Education, Position, ProfileDetails};
-use super::{Result, Story, fit, import, read_library, workspace, write_story};
+use super::{Result, Story, fit, import, read_cases, workspace, write_story};
 use careerassist::fit::Language;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -352,26 +353,59 @@ struct ExperienceChoice {
     company: String,
     start_month: String,
     workplace_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_company: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct ExperiencePage {
+    items: Vec<ExperienceChoice>,
+    before: Option<String>,
+    more: bool,
+}
+
+fn saved_key(id: i64, reserved: &HashSet<String>) -> String {
+    let mut key = format!("saved:{id}");
+    while reserved.contains(&key) {
+        key.push(':');
+    }
+    key
+}
+
+// Keep the saved fields unchanged for stale-link checks. A linked project also
+// carries a display label so choosing it never needs a second page of employers.
+const CHOICES: &str = "SELECT e.id,e.kind,e.title,e.company,e.start_month,e.workplace_id,
+    concat_ws(' · ',NULLIF(w.title,''),NULLIF(w.company,''),NULLIF(w.start_month,'')),w.company
+    FROM experience_entry e LEFT JOIN experience_entry w ON w.id=e.workplace_id AND w.kind='workplace'";
+
 impl ExperienceChoice {
-    fn from_entry(entry: Entry, reserved: &HashSet<&str>) -> Option<Self> {
-        if entry.kind == Kind::Achievement {
-            return None;
-        }
-        let id = entry.id?;
-        let mut key = format!("saved:{id}");
-        while reserved.contains(key.as_str()) {
-            key.push(':');
-        }
-        Some(Self {
-            key,
+    fn read(row: &rusqlite::Row<'_>, reserved: &HashSet<String>) -> rusqlite::Result<Self> {
+        let id = row.get(0)?;
+        let kind = match row.get_ref(1)?.as_str()? {
+            "workplace" => Kind::Workplace,
+            "project" => Kind::Project,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        let workplace_id: Option<i64> = row.get(5)?;
+        Ok(Self {
+            key: saved_key(id, reserved),
             id,
-            kind: entry.kind,
-            title: entry.title,
-            company: entry.company,
-            start_month: entry.start_month,
-            workplace_id: entry.workplace_id,
+            kind,
+            title: row.get(2)?,
+            company: row.get(3)?,
+            start_month: row.get(4)?,
+            workplace_id,
+            owner_key: workplace_id.map(|id| saved_key(id, reserved)),
+            owner_label: if workplace_id.is_some() {
+                Some(row.get(6)?)
+            } else {
+                None
+            },
+            owner_company: row.get(7)?,
         })
     }
 
@@ -465,7 +499,13 @@ impl ExperienceMatches {
         matches
     }
 
-    fn suggest_links(&mut self, draft: &Draft, context: &SavedContext) {
+    fn suggest_links(
+        &mut self,
+        draft: &Draft,
+        context: &SavedContext,
+        reserved: &HashSet<String>,
+        pinned: &mut HashSet<i64>,
+    ) {
         let employer = context.workplace.as_ref().and_then(|work| work.id);
         let project = context.project.as_ref().map(|item| item.id);
         // A single context cannot assign unrelated records in a mixed draft.
@@ -476,23 +516,17 @@ impl ExperienceMatches {
         {
             return;
         }
-        let choice = |id: Option<i64>| {
-            self.choices
-                .iter()
-                .find(|item| Some(item.id) == id)
-                .map(|item| item.key.clone())
-        };
-        let employer_key = choice(employer);
         if let [row] = draft.projects.as_slice()
             && row.workplace_key.is_empty()
             && !self.projects.contains_key(&row.key)
             && project.is_none()
-            && let Some(key) = employer_key.as_ref()
+            && let Some(id) = employer
         {
+            pinned.insert(id);
             self.suggested_links
                 .entry("projects".into())
                 .or_default()
-                .insert(0, SuggestedLink::WorkplaceKey(key.clone()));
+                .insert(0, SuggestedLink::WorkplaceKey(saved_key(id, reserved)));
         }
         if draft
             .projects
@@ -511,12 +545,14 @@ impl ExperienceMatches {
         if !proj.is_empty() || context.block_unscoped_project {
             return;
         }
-        let link = if let Some(key) = choice(project) {
-            SuggestedLink::ProjectKey(key)
+        let link = if let Some(id) = project {
+            pinned.insert(id);
+            SuggestedLink::ProjectKey(saved_key(id, reserved))
         } else if work.is_empty()
-            && let Some(key) = employer_key
+            && let Some(id) = employer
         {
-            SuggestedLink::WorkplaceKey(key)
+            pinned.insert(id);
+            SuggestedLink::WorkplaceKey(saved_key(id, reserved))
         } else {
             return;
         };
@@ -546,21 +582,107 @@ pub(super) fn experience_matches(
     draft: &Draft,
     context: &SavedContext,
 ) -> Result<ExperienceMatches> {
-    let snapshot = experience::snapshot(tx)?;
-    let mut matches = ExperienceMatches::for_draft(draft, &snapshot.entries, context);
+    // A preview matches only identity and period. Never fetch descriptions,
+    // achievements, skill lists or story details just to build a dropdown.
+    let entries = tx
+        .prepare(
+            "SELECT id,kind,title,company,start_month,end_month,ongoing,workplace_id
+         FROM experience_entry WHERE (?1 AND kind='workplace') OR (?2 AND kind='project')",
+        )?
+        .query_map(
+            [!draft.workplaces.is_empty(), !draft.projects.is_empty()],
+            |row| {
+                Ok(Entry {
+                    id: Some(row.get(0)?),
+                    kind: if row.get_ref(1)?.as_str()? == "workplace" {
+                        Kind::Workplace
+                    } else {
+                        Kind::Project
+                    },
+                    title: row.get(2)?,
+                    company: row.get(3)?,
+                    start_month: row.get(4)?,
+                    end_month: row.get(5)?,
+                    ongoing: row.get(6)?,
+                    workplace_id: row.get(7)?,
+                    description: String::new(),
+                    role: String::new(),
+                    employment: String::new(),
+                    work_format: String::new(),
+                    team_size: None,
+                    project_id: None,
+                    skills: Vec::new(),
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut matches = ExperienceMatches::for_draft(draft, &entries, context);
     let reserved = draft
         .groups()
         .into_iter()
         .flat_map(|(_, rows)| rows)
-        .map(|row| row.key.as_str())
+        .map(|row| row.key.clone())
         .collect();
-    matches.choices = snapshot
-        .entries
-        .into_iter()
-        .filter_map(|entry| ExperienceChoice::from_entry(entry, &reserved))
+    let mut pinned = matches
+        .workplaces
+        .values()
+        .chain(matches.projects.values())
+        .copied()
         .collect();
-    matches.suggest_links(draft, context);
+    matches.suggest_links(draft, context, &reserved, &mut pinned);
+    if !pinned.is_empty() {
+        matches.choices = tx
+            .prepare(&format!(
+                "WITH pinned(id) AS (SELECT value FROM json_each(?1))
+             {CHOICES} WHERE e.id IN (SELECT id FROM pinned UNION SELECT workplace_id
+             FROM experience_entry WHERE id IN pinned) ORDER BY e.id"
+            ))?
+            .query_map([serde_json::to_string(&pinned)?], |row| {
+                ExperienceChoice::read(row, &reserved)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
     Ok(matches)
+}
+
+pub(super) fn experience_options(
+    tx: &Transaction<'_>,
+    kind: Kind,
+    query: &str,
+    before: Option<&str>,
+    reserved: &HashSet<String>,
+) -> Result<ExperiencePage> {
+    let kind = match kind {
+        Kind::Workplace => "workplace",
+        Kind::Project => "project",
+        Kind::Achievement => return Err(INVALID_LINK.into()),
+    };
+    let cursor = before
+        .map(str::parse::<i64>)
+        .transpose()?
+        .unwrap_or(i64::MIN);
+    let filter = "e.kind=?1 AND e.id>?2 AND (trim(?3)='' OR instr(
+        vacancy_key(concat_ws(' · ',NULLIF(e.title,''),NULLIF(coalesce(w.company,e.company),''),NULLIF(e.start_month,''))),
+        vacancy_key(?3))>0)";
+    let items = tx
+        .prepare_cached(&format!("{CHOICES} WHERE {filter} ORDER BY e.id LIMIT ?4"))?
+        .query_map(rusqlite::params![kind, cursor, query, PAGE_SIZE], |row| {
+            ExperienceChoice::read(row, reserved)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let more = items.len() == PAGE_SIZE
+        && tx
+            .prepare_cached(&format!("SELECT EXISTS({CHOICES} WHERE {filter})"))?
+            .query_row(
+                rusqlite::params![kind, items.last().unwrap().id, query],
+                |row| row.get(0),
+            )?;
+    let before = more.then(|| items.last().unwrap().id.to_string());
+    Ok(ExperiencePage {
+        items,
+        before,
+        more,
+    })
 }
 
 pub(crate) fn apply(conn: &mut Connection, draft: Draft) -> Result<Imported> {
@@ -633,8 +755,7 @@ fn apply_draft(tx: &Transaction<'_>, draft: Draft, policy: MatchPolicy<'_>) -> R
         .into_iter()
         .filter_map(|entry| entry.id.map(|id| (id, entry_key(entry))))
         .collect();
-    let mut stories: Vec<_> = read_library(tx)?
-        .cases
+    let mut stories: Vec<_> = read_cases(tx)?
         .into_iter()
         .filter_map(|story| {
             story.id.map(|id| {
@@ -724,7 +845,7 @@ fn apply_draft(tx: &Transaction<'_>, draft: Draft, policy: MatchPolicy<'_>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{backup, library, open, save_story_with_details};
+    use crate::store::{backup, library, open, read_library, save_story_with_details};
     use std::path::Path;
 
     fn experience_matches(conn: &mut Connection, draft: &Draft) -> Result<ExperienceMatches> {
@@ -773,6 +894,18 @@ mod tests {
         )
         .unwrap();
         let mut review = experience_matches(&mut conn, &draft).unwrap();
+        assert!(review.choices.is_empty());
+        for kind in [Kind::Workplace, Kind::Project] {
+            let page = experience_options(
+                &conn.transaction().unwrap(),
+                kind,
+                "",
+                None,
+                &HashSet::from(["saved:1".into()]),
+            )
+            .unwrap();
+            review.choices.extend(page.items);
+        }
         assert_eq!(review.choices.len(), 4);
         assert!(review.choices.iter().all(|choice| choice.key != "saved:1"));
         let studio = review
@@ -834,7 +967,15 @@ mod tests {
         let mut conn = open(Path::new(":memory:")).unwrap();
         apply(&mut conn, serde_json::from_str(CV).unwrap()).unwrap();
         let mut review = experience_matches(&mut conn, &Draft::default()).unwrap();
-        review.choices.retain(|c| c.kind == Kind::Project);
+        review.choices = experience_options(
+            &conn.transaction().unwrap(),
+            Kind::Project,
+            "",
+            None,
+            &HashSet::new(),
+        )
+        .unwrap()
+        .items;
         let project = &review.choices[0];
         let draft = serde_json::from_value(serde_json::json!({
             "workplaces":[{"key":"new","title":"Lead","company":"New employer"}],
@@ -871,6 +1012,7 @@ mod tests {
         let matches = experience_matches(&mut conn, &draft).unwrap();
         assert_eq!(matches.workplaces, HashMap::from([("w2".into(), employer)]));
         assert_eq!(matches.projects, HashMap::from([("p2".into(), project)]));
+        assert_eq!(matches.choices.len(), 2);
 
         let tx = conn.transaction().unwrap();
         let result = apply_experience_in(&tx, draft, Some(&matches)).unwrap();

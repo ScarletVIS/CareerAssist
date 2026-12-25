@@ -1,3 +1,4 @@
+import {selectField} from "./paged-select.mjs";
 import {providerIcon} from "./vacancy-cards.mjs";
 import {applicationLetter} from "./auto-apply-letter.mjs";
 import {applicationCriteria} from "./auto-apply-criteria.mjs";
@@ -7,10 +8,15 @@ import {createApplyReviews} from "./auto-apply-review.mjs";
 import {createAutoApplyHistory} from "./auto-apply-history.mjs";
 import {externalFields} from "./external-apply.mjs";
 import {telegramFields} from "./telegram-apply.mjs";
+import {unifiedFields, unifiedSources, testModePanel} from "./unified-apply.mjs";
+import {directoryIcon} from "./directory-icon.mjs";
 
 function mark(provider) {
   const logo = element("span", null, "directory-logo");
-  logo.append(providerIcon(provider));
+  if (provider === "unified") {
+    logo.className += " apply-mail-logo";
+    logo.append(directoryIcon("mail"));
+  } else logo.append(providerIcon(provider));
   return logo;
 }
 
@@ -21,13 +27,39 @@ export async function renderAutoApply(ctx) {
   const page = element("div", null, "application-summary source-directory auto-apply");
   const layout = element("div", null, "directory-layout");
   const choices = element("section", null, "card auto-apply-sources");
-  choices.append(element("h2", tr("Источник вакансий", "Job source")));
+  choices.append(element("h2", tr("Правила откликов", "Application rules")));
   const history = createAutoApplyHistory(ctx);
   const views = new Map();
   const refreshChannel = key => views.get(key)?.refresh();
   const reviews = createApplyReviews({...ctx, tr}, refreshChannel);
   layout.append(choices);
-  page.append(layout);
+  let dryRun, switching = false;
+  const mode = testModePanel(tr, async () => {
+    if (switching || !isCurrent() || [...views.values()].some(view => view.busy())) return;
+    const enabled = !dryRun;
+    switching = true;
+    mode.error.textContent = "";
+    mode.update(dryRun, true);
+    layout.inert = true;
+    try {
+      await invoke("set_apply_dry_run", {enabled});
+      if (!isCurrent()) return;
+      dryRun = enabled;
+      for (const [key, view] of views) {
+        reviews.update(key, []);
+        view.modeChanged();
+      }
+      await Promise.all([...views.values()].map(view => view.refresh()));
+    } catch (cause) {
+      if (isCurrent()) mode.error.textContent = providerError(cause, lang);
+    } finally {
+      switching = false;
+      layout.inert = false;
+      mode.update(dryRun, false);
+      for (const view of views.values()) view.updateControls?.();
+    }
+  });
+  page.append(mode.panel, layout);
   content.append(page);
 
   let selected;
@@ -39,16 +71,20 @@ export async function renderAutoApply(ctx) {
     }
   }
 
-  const profile = invoke("get_profile").catch(() => null);
+  const profile = invoke("profile_summary").catch(() => null);
   const sources = invoke("scheduled_sources").then(items => ({items}), cause => ({cause}));
-  const keys = ["external", "telegram"];
+  const keys = ["external", "telegram", "unified"];
   await Promise.all(keys.map(async key => {
-    const title = key === "telegram" ? "Telegram" : "hh.ru";
+    const title = key === "unified" ? tr("Gmail и сайты", "Gmail and websites") : key === "telegram" ? "Telegram" : "hh.ru";
     const row = element("div");
     choices.append(row);
     try {
       const snapshot = await invoke(key + "_apply_state");
       if (!isCurrent()) return;
+      if (key === "unified") {
+        dryRun = snapshot.dryRun;
+        mode.summary(snapshot.testSummary);
+      }
       history.update(key, snapshot.history);
       reviews.update(key, snapshot.reviews);
       const view = createChannel(key, title, snapshot);
@@ -69,18 +105,21 @@ export async function renderAutoApply(ctx) {
     }
   }));
   if (!isCurrent()) return;
+  if (dryRun !== undefined) mode.update(dryRun, false);
+  for (const view of views.values()) view.update();
   const activity = element("div", null, "directory-left");
   activity.append(reviews.section, history.element);
   layout.append(activity);
   page.append(reviews.dialog);
   const ready = keys.map(key => views.get(key)).filter(Boolean);
-  if (!selected && ready.length) show(ready.find(view => view.enabled()) ?? ready[0]);
+  if (!selected && ready.length) show(ready.find(view => view.enabled()) ?? (dryRun && views.get("unified") || ready[0]));
   return refreshChannel;
 
   function createChannel(key, title, {rule, contacts}) {
     const telegram = key === "telegram";
-    const provider = telegram ? "telegram" : "hh";
-    const scope = telegram ? "channelIds" : "searchIds";
+    const unified = key === "unified";
+    const provider = unified ? "unified" : telegram ? "telegram" : "hh";
+    const scope = unified ? "providers" : telegram ? "channelIds" : "searchIds";
     const flow = element("section", null, "card directory-detail auto-apply-editor");
     flow.id = "auto-apply-" + key;
     flow.hidden = true;
@@ -112,19 +151,28 @@ export async function renderAutoApply(ctx) {
     let ids;
     let writing = false;
     let generation = 0;
-    const view = {choose, flow, refresh, setup, enabled: () => rule.enabled};
+    const view = {choose, flow, refresh, setup, update, enabled: () => rule.enabled, busy: () => writing,
+      modeChanged() {
+        generation++;
+        if (!dryRun) rule = {...rule, enabled: false};
+        notice.textContent = "";
+        update();
+      },
+    };
 
     function updateSources(catalog) {
-      ids = catalog.filter(s => s.provider === provider && s.mode === "active").map(s => s.id);
+      ids = catalog.filter(s => s.mode === "active" && (unified ? Object.hasOwn(unifiedSources, s.provider) : s.provider === provider))
+        .map(s => unified ? s.provider : s.id);
     }
     function setup(catalog, documents, profile) {
       updateSources(catalog);
       const configure = button(tr("Настроить поиск", "Manage scheduled search"), ctx.openSources);
       configure.className = "directory-minor";
       flow.append(configure);
-      const context = {...ctx, tr, profile, contacts};
+      const context = {...ctx, tr, profile, contacts, unified};
       const form = element("form", null, "workspace-form");
       form.onsubmit = event => event.preventDefault();
+      const routes = unified && unifiedFields(context, form, rule, () => view.updateControls());
       const criteria = applicationCriteria(context, form, rule.filters, rule.intervalMinutes);
       const check = element("input");
       check.type = "checkbox";
@@ -134,10 +182,14 @@ export async function renderAutoApply(ctx) {
       const change = element("p", null, "application-summary-note");
       change.setAttribute("role", "status");
       function explainChange() {
-        delivery.hidden = blocked || check.checked;
-        reviewNote.hidden = blocked || !check.checked;
-        change.hidden = !rule.enabled || rule.requireConfirmation === check.checked;
-        change.textContent = change.hidden ? "" : check.checked
+        delivery.hidden = blocked || check.checked || dryRun;
+        reviewNote.hidden = blocked || !check.checked || dryRun;
+        approval.hidden = dryRun;
+        change.hidden = dryRun || !rule.enabled || (!unified && rule.requireConfirmation === check.checked);
+        change.textContent = change.hidden ? "" : unified
+          ? tr("Сохранение удалит ожидающие задания и подтверждения этого правила. Изменения будут действовать для новых вакансий.",
+            "Saving clears pending jobs and reviews for this rule. Changes apply to new jobs.")
+          : check.checked
           ? tr("Сохраните изменения. До этого отклики отправляются автоматически.",
             "Save changes to start reviewing. Until then, applications are sent automatically.")
           : tr("После сохранения очередь очистится. Новые отклики будут отправляться без подтверждения.",
@@ -150,14 +202,18 @@ export async function renderAutoApply(ctx) {
       const label = element("span");
       label.append(element("strong", tr("Резюме и отправка", "Résumé and delivery")), brief);
       summary.append(label);
-      const details = element("div", null, "workspace-form");
+      const details = element("fieldset", null, "workspace-form apply-criteria");
       advanced.append(summary, details);
       const resume = generalResumeField(details, documents, rule.resumeId || documents.latest, lang, tr, ctx.openResumes);
       const limit = field(details, tr("Дневной лимит", "Daily limit"), "input", {
         type: "number", min: "1", max: "200", step: "1", required: true, value: String(rule.dailyLimit),
       });
       const delivery = element("p", null, "application-summary-note");
-      const extra = telegram ? telegramFields(context, details, delivery) : externalFields(context, details, rule, delivery);
+      const extra = routes || (telegram ? telegramFields(context, details, delivery) : externalFields(context, details, rule, delivery));
+      if (unified) {
+        if (contacts) details.append(element("p", [contacts.name, contacts.email].join(" · "), "application-summary-note"));
+        else details.append(button(tr("Заполните профиль", "Complete your profile"), ctx.openProfile));
+      }
       const letter = applicationLetter(context, details, telegram, !!rule.filters?.includeCases);
       advanced.open = Boolean(letter.provider && rule.letterProvider && rule.letterProvider !== letter.provider);
       const missing = [
@@ -165,21 +221,22 @@ export async function renderAutoApply(ctx) {
         (!letter.profileReady || (!telegram && !contacts)) && tr("Заполните профиль", "Complete your profile"),
         !letter.provider && tr("Подключите ИИ", "Set up AI"),
       ].filter(Boolean);
-      const blocked = missing.length > 0;
-      resume.select.oninvalid = limit.oninvalid = () => { advanced.open = true; };
+      let blocked = missing.length > 0;
+      selectField(resume.select).oninvalid = limit.oninvalid = () => { advanced.open = true; };
       function describe() {
-        brief.textContent = blocked ? missing.join(" · ") : [resume.select.selectedOptions[0]?.textContent, tr(`до ${limit.value} в день`, `up to ${limit.value} per day`),
+        brief.textContent = missing.length ? missing.join(" · ") : [resume.select.selectedOptions[0]?.textContent, tr(`до ${limit.value} в день`, `up to ${limit.value} per day`),
           letter.name].filter(Boolean).join(" · ");
       }
       resume.select.onchange = limit.oninput = describe;
       describe();
 
       const confirm = button(null, () => {
-        if (writing || selected !== view || blocked || !form.reportValidity() || !resume.select.value) return;
-        return save({enabled: true, [scope]: ids, requireConfirmation: check.checked, intervalMinutes: criteria.intervalMinutes,
-          resumeId: Number(resume.select.value), dailyLimit: Number(limit.value),
-          filters: {...criteria.values(), includeCases: letter.includeCases},
-          letterProvider: letter.provider, ...extra.values()});
+        const testing = unified && dryRun;
+        if (writing || selected !== view || blocked || !form.reportValidity() || (!testing && !resume.select.value)) return;
+        return save({enabled: true, ...(unified ? {} : {[scope]: ids}), requireConfirmation: check.checked, intervalMinutes: criteria.intervalMinutes,
+          resumeId: testing ? 0 : Number(resume.select.value), dailyLimit: testing ? rule.dailyLimit : Number(limit.value),
+          filters: {...criteria.values(), includeCases: Boolean(letter.includeCases)},
+          letterProvider: testing ? null : letter.provider, ...extra.values(testing)});
       });
       confirm.className = "primary";
       const reviewNote = element("p", tr(
@@ -192,11 +249,15 @@ export async function renderAutoApply(ctx) {
       view.showSettings = () => { advanced.open = true; };
       view.updateControls = () => {
         form.inert = writing;
-        configure.hidden = ids.length > 0;
+        configure.hidden = !unified && ids.length > 0;
+        const invalid = unified && routes.update(dryRun, delivery, rule);
+        blocked = dryRun === undefined || invalid || (!(unified && dryRun) && missing.length > 0);
+        advanced.hidden = details.disabled = unified && dryRun;
         explainChange();
         letter.update?.(rule.letterProvider);
-        confirm.disabled = writing || blocked;
-        confirm.textContent = rule.enabled ? tr("Сохранить изменения", "Save changes") : tr("Включить автоотклики", "Enable automatic submissions");
+        confirm.disabled = writing || switching || blocked;
+        confirm.textContent = rule.enabled ? tr("Сохранить изменения", "Save changes")
+          : dryRun ? tr("Тестировать правило", "Test this rule") : tr("Включить автоотклики", "Enable automatic submissions");
       };
       update();
     }
@@ -205,13 +266,17 @@ export async function renderAutoApply(ctx) {
       const ai = configuredProviderOptions(ctx.aiPreferences)?.provider;
       const saved = new Set(rule[scope]);
       const active = ids?.filter(id => saved.has(id)).length;
-      const waiting = !ai || rule.letterProvider !== ai;
+      const waiting = !dryRun && (!ai || rule.letterProvider !== ai);
       status.textContent = !rule.enabled ? tr("Выключено", "Off")
         : waiting ? tr("Настройте ИИ", "Set up AI")
         : active === 0 ? tr("Ждём вакансии", "Waiting for jobs")
+        : dryRun ? tr("Тестирование", "Testing")
         : rule.requireConfirmation ? tr("С проверкой", "With approval") : tr("Включено", "On");
       status.className = "auto-apply-state" + (rule.enabled && !waiting && active !== 0 ? " is-active" : "");
-      if (ids?.length) {
+      if (unified) {
+        count.textContent = tr("Новые вакансии из активных расписаний выбранных источников",
+          "New jobs from active schedules for the selected sources");
+      } else if (ids?.length) {
         count.textContent = telegram ? tr(`Все активные каналы · ${ids.length}`, `All active channels · ${ids.length}`)
           : tr(`Все активные поиски · ${ids.length}`, `All active searches · ${ids.length}`);
         count.textContent += tr(" · Новые подключатся автоматически", " · New ones included automatically");
@@ -224,18 +289,24 @@ export async function renderAutoApply(ctx) {
           : tr("Новые активные поиски подключатся автоматически", "New active searches will be included automatically");
       }
       pause.hidden = !rule.enabled;
+      pause.textContent = dryRun ? tr("Приостановить тест", "Pause testing") : pauseLabel;
+      pause.setAttribute("aria-label", pause.textContent + " · " + title);
       pause.disabled = writing;
       view.updateControls?.();
     }
     async function save(next) {
-      if (writing || !isCurrent()) return;
+      if (writing || switching || !isCurrent()) return;
       writing = true;
       generation++;
       error.textContent = notice.textContent = "";
       update();
       try {
-        if (next) await invoke(key + "_apply_save", telegram ? {rule: next} : {rule: next, reviewedContacts: contacts});
-        else await invoke(key + "_apply_pause");
+        if (next) {
+          const args = {rule: next};
+          if (!telegram) args.reviewedContacts = unified && dryRun ? null : contacts;
+          if (unified || dryRun) args.dryRun = dryRun;
+          await invoke(key + "_apply_save", args);
+        } else await invoke(key + "_apply_pause");
         if (!isCurrent()) return;
         rule = next ?? {...rule, enabled: false};
         reviews.update(key, []);
@@ -255,6 +326,12 @@ export async function renderAutoApply(ctx) {
       const read = ++generation;
       const [snapshot, catalog] = await Promise.all([invoke(key + "_apply_state"), invoke("scheduled_sources").catch(() => null)]);
       if (writing || !isCurrent() || read !== generation) return;
+      if (unified) mode.summary(snapshot.testSummary);
+      if (unified && snapshot.dryRun !== dryRun) {
+        dryRun = snapshot.dryRun;
+        mode.update(dryRun, switching);
+        for (const item of views.values()) item.modeChanged();
+      }
       if (catalog) updateSources(catalog);
       rule = snapshot.rule;
       update();

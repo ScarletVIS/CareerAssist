@@ -1,3 +1,4 @@
+pub(crate) mod dropdown;
 mod paging;
 pub(crate) use paging::{
     ApplicationJob, Page, PageRequest, application_jobs, install_invalidation, page,

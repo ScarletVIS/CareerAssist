@@ -1,14 +1,15 @@
 // Keep a native select (and its change listeners) as the form value. Large
 // collections use one selected option and a window of visible search results.
-const pageSize = 40;
+export const selectPageSize = 20;
 const controls = new WeakMap();
 let nextId = 0;
 
-function option([value, text, disabled]) {
+function option([value, text, disabled, language]) {
   const node = document.createElement("option");
   node.value = String(value);
   node.textContent = text;
   node.disabled = Boolean(disabled);
+  if (language) node.lang = language;
   return node;
 }
 
@@ -16,13 +17,17 @@ function searchKey(text) {
   return text.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 }
 
-export function focusSelect(select) {
-  (controls.get(select)?.input ?? select).focus();
+export function selectField(select) {
+  return controls.get(select)?.input ?? select;
 }
 
-export function setSelectValue(select, value) {
+export function focusSelect(select, options) {
+  selectField(select)?.focus(options);
+}
+
+export function setSelectValue(select, value, label) {
   const control = controls.get(select);
-  if (control) control.setValue(String(value ?? ""));
+  if (control) control.setValue(String(value ?? ""), label);
   else select.value = String(value ?? "");
 }
 
@@ -46,8 +51,9 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     controls.delete(select);
   }
   const chosen = entries.find(row => String(row[0]) === String(value)) ?? entries[0];
-  if (!source && entries.length <= pageSize) {
-    select.replaceChildren(...entries.map(option));
+  const small = !source && entries.length <= selectPageSize;
+  if (!chosen || !select.before) {
+    select.replaceChildren(...(small ? entries : chosen ? [chosen] : []).map(option));
     select.value = String(chosen?.[0] ?? "");
     if (focused) select.focus();
     return select;
@@ -61,9 +67,10 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
   input.spellcheck = false;
   input.disabled = select.disabled;
   input.required = select.required;
+  input.readOnly = (small && !input.required) || Boolean(source?.readOnly);
   input.setAttribute("role", "combobox");
-  input.setAttribute("aria-autocomplete", "list");
-  input.setAttribute("aria-label", label || select.getAttribute("aria-label"));
+  input.setAttribute("aria-autocomplete", input.readOnly ? "none" : "list");
+  input.setAttribute("aria-label", label || select.getAttribute("aria-label") || select.labels?.[0]?.textContent || "");
   const hint = select.getAttribute("aria-describedby");
   if (hint) input.setAttribute("aria-describedby", hint);
   const popup = document.createElement("span");
@@ -83,7 +90,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
   select.before(root);
   select.hidden = true;
   select.required = false;
-  const labels = new Map(entries.map(row => [String(row[0]), row]));
+  let hasAllOptions = false;
   let matches = entries, current, bounds, active = -1, first = -1, rowHeight = 36;
   let query = "", before, more = false, loading = false, failed = false, revision = 0;
   const id = index => popup.id + "-" + index;
@@ -104,16 +111,28 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     popup.hidden = true;
     input.setAttribute("aria-expanded", "false");
     input.removeAttribute("aria-activedescendant");
-    input.value = current?.[0] === "" ? "" : current?.[1] ?? "";
-    input.placeholder = current?.[0] === "" ? current[1] : "";
+    const prompt = !input.readOnly && current?.[0] === "";
+    input.value = prompt ? "" : current?.[1] ?? "";
+    input.placeholder = prompt ? current[1] : "";
     input.title = current?.[1] ?? "";
+    input.lang = current?.[3] ?? lang;
     first = active = -1;
+    matches = entries;
     list.replaceChildren();
   }
 
-  function setValue(value) {
-    current = labels.get(value);
-    select.replaceChildren(...(current ? [option(current)] : []));
+  function setValue(value, label) {
+    if (String(current?.[0]) !== value) {
+      current = entries.find(row => String(row[0]) === value);
+      if (!current && label != null) current = [value, label];
+    }
+    if (!small || (current && !entries.includes(current))) {
+      select.replaceChildren(...(current ? [option(current)] : []));
+      hasAllOptions = false;
+    } else if (!hasAllOptions) {
+      select.replaceChildren(...entries.map(option));
+      hasAllOptions = true;
+    }
     select.value = value;
     close();
   }
@@ -123,11 +142,8 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     if (!row || row[2]) return;
     const value = String(row[0]);
     const changed = value !== select.value;
-    if (source) {
-      source.remember(row);
-      if (!labels.has(value)) labels.set(value, row);
-    }
-    setValue(value);
+    source?.remember?.(row);
+    setValue(value, row[1]);
     if (changed) {
       select.dispatchEvent(new Event("input", {bubbles:true}));
       select.dispatchEvent(new Event("change", {bubbles:true}));
@@ -135,16 +151,17 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
   }
 
   function draw() {
-    const offset = Math.floor(popup.scrollTop / (8 * rowHeight)) * 8;
-    const start = Math.max(0, Math.min(matches.length - pageSize, offset - 8));
+    const offset = Math.floor(popup.scrollTop / (4 * rowHeight)) * 4;
+    const start = Math.max(0, Math.min(matches.length - selectPageSize, offset - 4));
     if (start === first) return;
     first = start;
-    const end = Math.min(matches.length, start + pageSize);
+    const end = Math.min(matches.length, start + selectPageSize);
     const nodes = [];
     for (let index = start; index < end; index++) {
-      const [value, label, disabled] = matches[index];
+      const [value, label, disabled, language] = matches[index];
       const node = document.createElement("span");
       node.id = id(index);
+      if (language) node.lang = language;
       node.className = "paged-select-option";
       node.textContent = node.title = label;
       node.setAttribute("role", "option");
@@ -184,6 +201,14 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     draw();
   }
 
+  function showContinuation(noNewOptions = false) {
+    // A provider can return a short page (e.g. after hiding models).
+    // Keep the next page reachable even without a scrollbar.
+    if (more && (noNewOptions || matches.length * rowHeight <= popup.clientHeight)) {
+      status.textContent = lang === "en" ? "Show more" : "Показать ещё";
+    }
+  }
+
   async function loadMore() {
     if (!more || loading || popup.hidden) return;
     const request = revision;
@@ -202,6 +227,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
       before = page.before;
       more = page.more;
       // A pinned selection can turn up again on a later page.
+      const previousCount = matches.length;
       for (const row of page.entries) {
         if (query || !entries.some(entry => entry[0] === row[0]) && current?.[0] !== row[0]) matches.push(row);
       }
@@ -210,6 +236,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
       first = -1;
       if (initial) reveal(matches.findIndex(row => !row[2]));
       else draw();
+      showContinuation(matches.length === previousCount);
     } catch {
       if (request !== revision) return;
       loading = false;
@@ -218,7 +245,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
         : "Не удалось загрузить варианты. Нажмите здесь или Enter, чтобы повторить.";
     }
   }
-  status.onclick = event => { event.preventDefault(); if (failed) return loadMore(); };
+  status.onclick = event => { event.preventDefault(); return loadMore(); };
 
   function open(text) {
     revision++;
@@ -230,7 +257,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     before = term ? null : source?.before;
     if (source) {
       matches = term ? [] : [...entries];
-      if (!term && current && !entries.includes(current)) matches = [entries[0], current, ...entries.slice(1)];
+      if (!term && current && !entries.includes(current)) matches.splice(entries[0][0] === "" ? 1 : 0, 0, current);
     } else matches = term ? entries.filter(([, text]) => searchKey(text).includes(term)) : entries;
     if (popup.hidden) {
       popup.hidden = false;
@@ -250,7 +277,9 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
         window.addEventListener("scroll", closeOutside, true);
         window.addEventListener("resize", close);
       }
-      popup.style.maxHeight = Math.min(280, (above ? bounds.top : window.innerHeight - bounds.bottom) - 12) + "px";
+      const space = (above ? bounds.top : window.innerHeight - bounds.bottom) - 14;
+      const visibleRows = Math.max(1, Math.min(7, Math.floor(space / rowHeight)));
+      popup.style.maxHeight = (visibleRows * rowHeight + 2) + "px";
     }
     popup.scrollTop = 0;
     first = active = -1;
@@ -261,6 +290,7 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     }
     draw();
     reveal(term ? matches.findIndex(row => !row[2]) : matches.indexOf(current));
+    showContinuation();
   }
 
   popup.onmousedown = event => event.preventDefault();
@@ -273,12 +303,12 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
     draw();
     if (more && !failed && popup.scrollHeight - popup.scrollTop - popup.clientHeight < rowHeight * 5) return loadMore();
   };
-  input.onfocus = () => input.select();
+  input.onfocus = () => { if (!input.readOnly) input.select(); };
   input.onclick = () => {
     if (popup.hidden) {
       open("");
-      input.select();
-    }
+      if (!input.readOnly) input.select();
+    } else if (input.readOnly) close();
   };
   // Filtering is only a draft. Parent forms must react to the committed
   // select events, never discard a preview while someone searches.
@@ -290,12 +320,12 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
   input.onblur = close;
   input.onkeydown = event => {
     if (event.isComposing) return;
-    const {key} = event;
+    const key = input.readOnly && event.key === " " ? "Enter" : event.key;
     if (popup.hidden) {
       if (!["ArrowDown", "ArrowUp", "Enter"].includes(key)) return;
       event.preventDefault();
       open("");
-      input.select();
+      if (!input.readOnly) input.select();
       return;
     }
     if (key === "Escape") {
@@ -324,4 +354,25 @@ export function setSelectOptions(select, entries, {lang = "ru", label, value = s
   setValue(String(chosen[0]));
   if (focused) input.focus();
   return input;
+}
+
+// Ask for the saved selection together with the first page, never the entire catalog.
+export async function dropdownOptions(invoke, kind, lang, selected = null) {
+  const read = (query, before, selected = null) => invoke("dropdown_options", {kind, lang, query, before, selected});
+  const projects = new Map();
+  const entry = item => {
+    if (kind === "project") projects.set(item.value, item);
+    return [item.value, item.label];
+  };
+  const first = await read("", null, selected || null);
+  const entries = first.items.map(entry);
+  if (first.selected) entries.unshift(entry(first.selected));
+  const source = first.more ? {
+    before: first.before,
+    async load(query, before) {
+      const page = await read(query, before);
+      return {entries:page.items.map(entry), before:page.before, more:page.more};
+    },
+  } : undefined;
+  return {entries, source, lookup: value => projects.get(String(value))};
 }

@@ -21,8 +21,7 @@ const MODEL_MISMATCH: &str = "Codex не подтвердил выбранную
 const LIMIT: &str = "Время ожидания Codex истекло. / Codex timed out.";
 const MAX_LINE: u64 = 2 * 1024 * 1024;
 const MAX_TEXT: usize = 128 * 1024;
-const MODEL_PAGE_SIZE: usize = 40;
-const MAX_MODEL_PAGES: u32 = 8;
+const MODEL_PAGE_SIZE: usize = 20;
 
 fn start_command(state_dir: &Path, cwd: &Path) -> Result<Command, String> {
     let binary = cli::find("codex", "CAREERASSIST_CODEX_BIN").ok_or(SETUP)?;
@@ -89,9 +88,19 @@ pub(crate) struct CodexAccount {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct CodexModel {
+struct CodexModel {
     id: String,
     display_name: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CodexModelPage {
+    items: Vec<CodexModel>,
+    before: Option<String>,
+}
+
+fn valid_cursor(cursor: &str) -> bool {
+    !cursor.is_empty() && cursor.len() <= 4096
 }
 
 fn model_for_picker(value: &Value) -> Option<CodexModel> {
@@ -208,42 +217,37 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Protocol<R, W> {
         Ok(())
     }
 
-    async fn list_models(&mut self) -> Result<Vec<CodexModel>, String> {
-        self.initialize_signed_in().await?;
-        let mut models = Vec::new();
-        let mut model_ids = HashSet::new();
-        let mut cursors = HashSet::new();
-        let mut cursor = None;
-        for id in 3..3 + MAX_MODEL_PAGES {
-            let page = self
-                .request(
-                    id,
-                    "model/list",
-                    json!({"modelProvider":"openai","limit":MODEL_PAGE_SIZE,"cursor":cursor,"includeHidden":false}),
-                )
-                .await
-                .map_err(|_| MODELS)?;
-            let rows = page["data"]
-                .as_array()
-                .filter(|rows| rows.len() <= MODEL_PAGE_SIZE)
-                .ok_or(MODELS)?;
-            models.extend(
-                rows.iter()
-                    .filter_map(model_for_picker)
-                    .filter(|model| model_ids.insert(model.id.clone())),
-            );
-            if page["nextCursor"].is_null() {
-                return Ok(models);
-            }
-            let next = page["nextCursor"]
-                .as_str()
-                .filter(|next| {
-                    !next.is_empty() && next.len() <= 4096 && cursors.insert(next.to_string())
-                })
-                .ok_or(MODELS)?;
-            cursor = Some(next.to_owned());
+    async fn list_models(&mut self, cursor: Option<&str>) -> Result<CodexModelPage, String> {
+        if cursor.is_some_and(|value| !valid_cursor(value)) {
+            return Err(MODELS.into());
         }
-        Err(MODELS.into())
+        self.initialize_signed_in().await?;
+        let page = self
+            .request(
+                3,
+                "model/list",
+                json!({"modelProvider":"openai","limit":MODEL_PAGE_SIZE,"cursor":cursor,"includeHidden":false}),
+            )
+            .await
+            .map_err(|_| MODELS)?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| rows.len() <= MODEL_PAGE_SIZE)
+            .ok_or(MODELS)?;
+        let before = match &page["nextCursor"] {
+            Value::Null => None,
+            Value::String(next) if valid_cursor(next) && Some(next.as_str()) != cursor => {
+                Some(next.clone())
+            }
+            _ => return Err(MODELS.into()),
+        };
+        let mut model_ids = HashSet::new();
+        let items = rows
+            .iter()
+            .filter_map(model_for_picker)
+            .filter(|model| model_ids.insert(model.id.clone()))
+            .collect();
+        Ok(CodexModelPage { items, before })
     }
 
     async fn run(
@@ -422,10 +426,13 @@ pub(super) async fn account(state_dir: &Path) -> Result<CodexAccount, String> {
         .map_err(|_| ACCOUNT.into())
 }
 
-pub(super) async fn models(state_dir: &Path) -> Result<Vec<CodexModel>, String> {
+pub(super) async fn models(
+    state_dir: &Path,
+    before: Option<&str>,
+) -> Result<CodexModelPage, String> {
     let cwd = tempfile::tempdir().map_err(|_| START)?;
     let (mut child, mut protocol) = start_app_server(state_dir, cwd.path())?;
-    let result = timeout(Duration::from_secs(15), protocol.list_models()).await;
+    let result = timeout(Duration::from_secs(15), protocol.list_models(before)).await;
     drop(protocol);
     let _ = child.kill().await;
     result.map_err(|_| LIMIT.to_owned())?
@@ -602,48 +609,83 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_model_picker_reads_public_catalog_slugs_without_starting_a_thread() {
-        let messages = [
+    async fn model_page(
+        cursor: Option<&str>,
+        result: Value,
+    ) -> (Result<CodexModelPage, String>, Vec<Value>) {
+        let wire = [
             json!({"id":1,"result":{}}),
             json!({"id":2,"result":{"account":{"type":"chatgpt"}}}),
-            json!({"id":3,"result":{"data":[
-                {"id":"catalog-first", "model":"first", "displayName":"First"},
-                {"id":"catalog-hidden", "model":"hidden", "displayName":"Hidden", "hidden":true},
-                {"id":"catalog-image", "model":"image-only", "displayName":"Image only", "inputModalities":["image"]},
-                {"id":"malformed", "model":"bad value", "displayName":"Malformed"}
-            ],"nextCursor":"next-page"}}),
-            json!({"id":4,"result":{"data":[
-                {"id":"catalog-first-duplicate", "model":"first", "displayName":"Duplicate"},
-                {"id":"catalog-second", "model":"second", "displayName":" "}
-            ],"nextCursor":null}}),
-        ];
-        let wire = messages
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+            json!({"id":3,"result":result}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
         let mut requests = Vec::new();
         let mut protocol = Protocol {
             input: &mut requests,
             output: BufReader::new(wire.as_bytes()),
         };
-        let models = protocol.list_models().await.unwrap();
-        assert_eq!(
-            serde_json::to_value(models).unwrap(),
-            json!([{"id":"first","displayName":"First"},{"id":"second","displayName":"second"}])
-        );
-        let requests: Vec<Value> = String::from_utf8(requests)
+        let models = protocol.list_models(cursor).await;
+        let requests = String::from_utf8(requests)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(requests.len(), 5);
+        (models, requests)
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_reads_public_catalog_slugs_one_page_at_a_time() {
+        let first = json!({"data":[
+            {"id":"catalog-first", "model":"first", "displayName":"First"},
+            {"id":"catalog-first-duplicate", "model":"first", "displayName":"Duplicate"},
+            {"id":"catalog-hidden", "model":"hidden", "displayName":"Hidden", "hidden":true},
+            {"id":"catalog-image", "model":"image-only", "displayName":"Image only", "inputModalities":["image"]},
+            {"id":"malformed", "model":"bad value", "displayName":"Malformed"}
+        ],"nextCursor":"next-page"});
+        let (models, requests) = model_page(None, first).await;
+        assert_eq!(
+            serde_json::to_value(models.unwrap()).unwrap(),
+            json!({"items":[{"id":"first","displayName":"First"}],"before":"next-page"})
+        );
+        assert_eq!(requests.len(), 4);
         assert_eq!(requests[3]["method"], "model/list");
-        assert_eq!(requests[3]["params"]["modelProvider"], "openai");
-        assert_eq!(requests[3]["params"]["includeHidden"], false);
-        assert_eq!(requests[4]["method"], "model/list");
-        assert_eq!(requests[4]["params"]["cursor"], "next-page");
+        assert_eq!(
+            requests[3]["params"],
+            json!({
+                "modelProvider":"openai","limit":20,"cursor":null,"includeHidden":false
+            })
+        );
+
+        let second = json!({"data":[
+            {"id":"catalog-second", "model":"second", "displayName":" "}
+        ],"nextCursor":null});
+        let (models, requests) = model_page(Some("next-page"), second).await;
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3]["params"]["cursor"], "next-page");
+        assert_eq!(
+            serde_json::to_value(models.unwrap()).unwrap(),
+            json!({"items":[{"id":"second","displayName":"second"}],"before":null})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_rejects_oversized_pages_and_invalid_cursors() {
+        let rows = vec![json!({"model":"model"}); 21];
+        for result in [
+            json!({"data":rows}),
+            json!({"data":[],"nextCursor":""}),
+            json!({"data":[],"nextCursor":"page"}),
+            json!({"data":[],"nextCursor":"x".repeat(4097)}),
+        ] {
+            let (page, _) = model_page(Some("page"), result).await;
+            assert_eq!(page.err().as_deref(), Some(MODELS));
+        }
+        let (page, requests) = model_page(Some(""), json!({})).await;
+        assert_eq!(page.err().as_deref(), Some(MODELS));
+        assert!(requests.is_empty());
     }
 
     #[tokio::test]
@@ -655,7 +697,10 @@ mod tests {
             input: &mut requests,
             output: BufReader::new(wire.as_bytes()),
         };
-        assert_eq!(protocol.list_models().await.err().as_deref(), Some(LOGIN));
+        assert_eq!(
+            protocol.list_models(None).await.err().as_deref(),
+            Some(LOGIN)
+        );
         assert!(!String::from_utf8(requests).unwrap().contains("model/list"));
     }
 

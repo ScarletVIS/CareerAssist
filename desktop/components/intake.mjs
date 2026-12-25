@@ -1,3 +1,4 @@
+import {setSelectOptions} from "./paged-select.mjs";
 import {linkedInPostingPath, linkedInPostingUrl, linkedInViewer} from "./linkedin-view.mjs";
 import {appendHimalayasLink} from "./himalayas-view.mjs";
 import {linkedInImportStatus, loadLinkedInJobs} from "./linkedin-account.mjs";
@@ -813,10 +814,10 @@ export function renderIntake({content,toolbar,lang,invoke,back,isCurrent,refresh
   button(toolbar, backLabel ?? tr("К вакансиям","Back to vacancies"), back, "section-back");
   const form = node("form",null,"card workspace-form intake-form");
   const source = node("div", null, "intake-source");
-  const provider = field(source,tr("Источник","Source"),"select");
-  const available = Object.keys(providers);
-  for (const id of available) provider.add(new Option(tr(...providers[id]),id));
-  if (available.includes(initialProvider)) provider.value = initialProvider;
+  const sourceLabel = tr("Источник", "Source");
+  const provider = field(source, sourceLabel, "select");
+  setSelectOptions(provider, Object.entries(providers).map(([id, names]) => [id, tr(...names)]),
+    {label: sourceLabel, lang, value: initialProvider});
   const config = node("section",null,"intake-config");
   const action = node("button",null,"primary");
   action.type = "submit";

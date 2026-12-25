@@ -590,7 +590,8 @@ mod tests {
             status: workspace::Status::Interview,
             next_action: "Confirm".into(),
         };
-        workspace::save_tracked_application(&mut db, manual, Some("2030-01-02".into())).unwrap();
+        workspace::save_tracked_application(&mut db, manual, Some("2030-01-02".into()), None)
+            .unwrap();
         store::application_replies::set(&mut db, 3, true).unwrap();
         let before = store::backup::export(&mut db).unwrap();
         let mut item = observation("chat", "44");

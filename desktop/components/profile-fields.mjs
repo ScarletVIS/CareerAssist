@@ -1,3 +1,5 @@
+import {setSelectOptions} from "./paged-select.mjs";
+
 const words = {
   ru: {
     identity: "Личные данные", name: "Имя", familyName: "Фамилия", role: "Профессиональный заголовок",
@@ -79,12 +81,12 @@ export function profileFields(personalColumn, preferenceColumn, profile, fit, la
   }
   function select(parent, key, value, options, optional = true) {
     const node = field(parent, key, el("select"));
-    if (optional) node.add(new Option(t.optional, ""));
-    for (const opt of options) {
+    const entries = options.map(opt => {
       const title = t[opt] ?? labels[opt] ?? (grades.includes(opt) ? opt[0].toUpperCase() + opt.slice(1) : opt.toUpperCase());
-      node.add(new Option(title, opt));
-    }
-    if (value) node.value = value;
+      return [opt, title];
+    });
+    if (optional) entries.unshift(["", t.optional]);
+    setSelectOptions(node, entries, {label: t[key], lang, value: value ?? ""});
     return node;
   }
   function check(parent, key, checked) {

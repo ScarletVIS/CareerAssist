@@ -1451,3 +1451,99 @@ fn v46_preserves_v45_recordings_and_reports_and_reopens_delivery() {
         }
     }
 }
+
+#[test]
+fn v47_migrates_delivery_claims_atomically_without_expanding_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v46.sqlite");
+    let mut db = open(&path).unwrap();
+    drop_v47_tables(&db);
+    db.execute_batch("PRAGMA user_version=46;
+        INSERT INTO telegram_apply_job(post_url,channel_id,title,description,status)
+        VALUES('https://t.me/example_jobs/1',1,'Engineer','Apply: https://moscow.hh.ru/vacancy/42','uncertain');
+        CREATE TABLE apply_claim (conflict);").unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    let before = report(&mut db, id).unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert!(db.prepare("SELECT * FROM unified_apply_rule").is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        46
+    );
+    db.execute_batch("DROP TABLE apply_claim").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        assert_eq!(
+            db.query_row("SELECT enabled FROM unified_apply_rule", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM apply_claim WHERE identity='https://hh.ru/vacancy/42'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn v48_migrates_existing_reply_marks_without_changing_the_report_or_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v47.sqlite");
+    let mut db = open(&path).unwrap();
+    let id = save_job(&mut db, job()).unwrap();
+    save_story(&mut db, story()).unwrap();
+    workspace::save_application(
+        &mut db,
+        workspace::Application {
+            vacancy_id: id,
+            status: workspace::Status::Applied,
+            next_action: "Wait".into(),
+        },
+    )
+    .unwrap();
+    let before = report(&mut db, id).unwrap();
+    let history = serde_json::to_value(workspace::tracker_details(&db).unwrap()).unwrap();
+    drop_v48_columns(&db);
+    db.execute_batch(
+        "PRAGMA user_version=47; ALTER TABLE application_event ADD COLUMN reply TEXT;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO application_reply(vacancy_id,received_at) VALUES (?1,42)",
+        [id],
+    )
+    .unwrap();
+    assert!(initialize(&mut db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        47
+    );
+    assert!(db.prepare("SELECT details FROM application_reply").is_err());
+    db.execute_batch("ALTER TABLE application_event DROP COLUMN reply")
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let mut db = open(&path).unwrap();
+        assert_eq!(report(&mut db, id).unwrap(), before);
+        assert_eq!(
+            serde_json::to_value(workspace::tracker_details(&db).unwrap()).unwrap(),
+            history
+        );
+        assert_eq!(
+            serde_json::to_value(application_replies::list(&db).unwrap()).unwrap(),
+            serde_json::json!([{"vacancyId":id,"receivedAt":42,"kind":"received"}])
+        );
+    }
+}

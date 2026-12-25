@@ -1,3 +1,4 @@
+import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
 import {bindProvider, createProviderFields, providerError, providerNames} from "./ai-draft.mjs";
 import {tokenUsageCard} from "./ai-token-usage.mjs";
 import {renderGmailSettings} from "./gmail.mjs";
@@ -103,19 +104,14 @@ function section(heading, ...fields) {
   return card;
 }
 
-function selectField(id, title, options, value, onChange) {
+function selectField(id, title, options, value, onChange, lang) {
   const label = document.createElement("label");
   label.textContent = title;
   const select = document.createElement("select");
   select.id = id;
-  for (const [optionValue, name, lang] of options) {
-    const option = new Option(name, optionValue);
-    if (lang) option.lang = lang;
-    select.add(option);
-  }
-  select.value = value;
-  select.onchange = () => onChange(select.value);
   label.append(select);
+  setSelectOptions(select, options, {label: title, lang, value});
+  select.onchange = () => onChange(select.value);
   return label;
 }
 
@@ -704,11 +700,11 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   logs.append(diagnostics.card);
 
   const themeOptions = Object.entries(themes).map(([id, name]) => [id, t(name)]);
-  const languages = [["ru", "Русский", "ru"], ["en", "English", "en"]];
-  const languageField = selectField("settings-language", t("language"), languages, lang, onLanguageChange);
+  const languages = [["ru", "Русский", false, "ru"], ["en", "English", false, "en"]];
+  const languageField = selectField("settings-language", t("language"), languages, lang, onLanguageChange, lang);
   const languageSelect = languageField.querySelector("select");
   const appearance = section(t("appearance"),
-    selectField("settings-theme", t("theme"), themeOptions, settings.theme, settings.setTheme),
+    selectField("settings-theme", t("theme"), themeOptions, settings.theme, settings.setTheme, lang),
     languageField);
   appearance.className += " settings-appearance";
   general.append(appearance);
@@ -736,7 +732,7 @@ export async function renderSettings({toolbar, content, lang, invoke, isCurrent,
   let saveRequest = 0;
   const provider = bindProvider(controls,
     {invoke, lang, isCurrent, aiPreferences: settings.aiPreferences, managePreferences: true, showAccount: true,
-      onBusy: busy => { languageSelect.disabled = busy; }},
+      onBusy: busy => setSelectDisabled(languageSelect, busy)},
     async () => {
       const current = ++saveRequest;
       keyHelp.hidden = controls.keyField.hidden;

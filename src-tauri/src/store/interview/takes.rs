@@ -19,29 +19,155 @@ pub(crate) struct Take {
     delivery: Option<Value>,
 }
 
-pub(crate) fn list(conn: &Connection, id: i64) -> Result<Vec<Take>> {
+pub(crate) fn counts(conn: &Connection, id: i64, questions: usize) -> Result<Vec<usize>> {
+    let mut counts = vec![0; questions];
     let mut statement = conn.prepare(
-        "SELECT id,question_index,path,transcript,seconds,created_at,delivery
-         FROM interview_take WHERE vacancy_id=?1 ORDER BY id DESC",
+        "SELECT question_index,count(*) FROM interview_take WHERE vacancy_id=?1 GROUP BY question_index",
     )?;
     let mut rows = statement.query([id])?;
-    let mut history = Vec::new();
     while let Some(row) = rows.next()? {
-        history.push(Take {
-            recording_id: row.get(0)?,
-            index: row.get(1)?,
-            path: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
-            transcript: row.get(3)?,
-            seconds: row.get(4)?,
-            created_at: row.get(5)?,
-            delivery: row
-                .get::<_, Option<String>>(6)?
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
-        });
+        if let Some(count) = counts.get_mut(row.get::<_, usize>(0)?) {
+            *count = row.get(1)?;
+        }
     }
-    Ok(history)
+    Ok(counts)
+}
+
+#[derive(Serialize)]
+struct Choice {
+    value: String,
+    label: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Page {
+    items: Vec<Choice>,
+    before: Option<i64>,
+    selected: Option<i64>,
+    more: bool,
+}
+
+// An empty path includes earlier follow-ups even if their prompts were replaced.
+// Number attempts within that scope before filtering so a search never renames them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn options(
+    conn: &Connection,
+    id: i64,
+    index: usize,
+    path: &[String],
+    lang: &str,
+    query: &str,
+    before: Option<i64>,
+    selected: Option<i64>,
+) -> Result<Page> {
+    use crate::store::vacancy_cards::dropdown::PAGE_SIZE;
+    let path = (!path.is_empty())
+        .then(|| serde_json::to_string(path))
+        .transpose()?;
+    let query = query.trim();
+    let first = before.is_none() && query.is_empty();
+    // Pin a restored selection (or the latest main answer) inside the first
+    // page. Subsequent pages skip that ID, even if it predates their cursor.
+    let mut statement = conn.prepare_cached(
+        "WITH history AS (
+            SELECT id,created_at,json_extract(path,'$[#-1]') AS prompt,
+                   row_number() OVER (ORDER BY id) AS number
+            FROM interview_take WHERE vacancy_id=?1 AND question_index=?2
+                AND (?3 IS NULL OR path=?3) AND id<?4
+        ), choices AS (
+            SELECT id, CASE WHEN prompt IS NULL THEN ?5 ELSE ?6 END || ' ' || number
+                || ' · ' || strftime(?7,created_at,'unixepoch','localtime')
+                || coalesce(' · ' || prompt,'') AS label FROM history
+        )
+        SELECT id,label,count(*) OVER () FROM choices
+        WHERE (?8='' OR instr(vacancy_key(label),vacancy_key(?8))>0)
+            AND (?9 OR id IS NOT ?10)
+        ORDER BY CASE WHEN ?9 THEN id IS coalesce(
+            (SELECT id FROM history WHERE id=?10),
+            (SELECT max(id) FROM history WHERE prompt IS NULL)
+        ) END DESC,id DESC LIMIT ?11",
+    )?;
+    let (recording, follow_up, date) = if lang == "en" {
+        ("Recording", "Follow-up", "%Y-%m-%d, %H:%M")
+    } else {
+        ("Запись", "Уточнение", "%d.%m.%Y, %H:%M")
+    };
+    let mut rows = statement.query(params![
+        id,
+        index,
+        path,
+        before.unwrap_or(i64::MAX),
+        recording,
+        follow_up,
+        date,
+        query,
+        first,
+        selected.filter(|_| query.is_empty()),
+        PAGE_SIZE
+    ])?;
+    let mut choices = Vec::new();
+    let mut more = false;
+    while let Some(row) = rows.next()? {
+        choices.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+        more = row.get::<_, usize>(2)? > PAGE_SIZE;
+    }
+    let pinned = choices.first().filter(|_| first).map(|row| row.0);
+    let cursor = choices.last().filter(|_| more).map(|row| row.0);
+    // Keep newest-first order unless the selection predates the page.
+    if pinned > cursor {
+        choices.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+    }
+    let items = choices
+        .into_iter()
+        .map(|(id, label)| Choice {
+            value: id.to_string(),
+            label,
+        })
+        .collect();
+    Ok(Page {
+        items,
+        before: cursor,
+        selected: pinned,
+        more,
+    })
+}
+
+pub(crate) fn get(conn: &Connection, id: i64, recording_id: i64) -> Result<Take> {
+    let (index, path, transcript, seconds, created_at, delivery) = conn
+        .query_row(
+            "SELECT question_index,path,transcript,seconds,created_at,delivery
+         FROM interview_take WHERE vacancy_id=?1 AND id=?2",
+            [id, recording_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or(NOT_FOUND)?;
+    Ok(Take {
+        recording_id,
+        index,
+        path: serde_json::from_str(&path)?,
+        transcript,
+        seconds,
+        created_at,
+        delivery: delivery.as_deref().map(serde_json::from_str).transpose()?,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn list(conn: &Connection, id: i64) -> Result<Vec<Take>> {
+    conn.prepare("SELECT id FROM interview_take WHERE vacancy_id=?1 ORDER BY id DESC")?
+        .query_map([id], |row| row.get(0))?
+        .map(|recording_id| get(conn, id, recording_id?))
+        .collect()
 }
 
 pub(super) fn exists(conn: &Connection, id: i64, index: usize) -> Result<bool> {

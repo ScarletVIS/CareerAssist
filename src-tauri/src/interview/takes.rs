@@ -23,6 +23,32 @@ pub(crate) async fn interview_take_save(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn interview_take_options(
+    db: Db<'_>,
+    id: i64,
+    index: usize,
+    path: Vec<String>,
+    lang: String,
+    query: String,
+    before: Option<i64>,
+    selected: Option<i64>,
+) -> Result<takes::Page, String> {
+    with_db(db, |conn| {
+        takes::options(conn, id, index, &path, &lang, &query, before, selected)
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn interview_take_get(
+    db: Db<'_>,
+    id: i64,
+    recording_id: i64,
+) -> Result<Take, String> {
+    with_db(db, |conn| takes::get(conn, id, recording_id))
+}
+
+#[tauri::command]
 pub(crate) async fn interview_take_audio(
     db: Db<'_>,
     id: i64,

@@ -25,9 +25,9 @@ export function bindSidebarAccount({byId, invoke, t}) {
       render();
     }
     try {
-      const user = await invoke("get_profile");
+      const user = await invoke("profile_summary");
       if (current !== request) return;
-      fullName = [user.name, user.details?.familyName].join(" ").trim().replace(/\s+/gu, " ");
+      fullName = [user.name, user.familyName].join(" ").trim().replace(/\s+/gu, " ");
     } catch (error) {
       if (current !== request) return;
       fullName = "";

@@ -1,4 +1,4 @@
-import {setSelectOptions, setSelectValue} from "./paged-select.mjs";
+import {selectPageSize, setSelectOptions, setSelectValue} from "./paged-select.mjs";
 
 const pageSize = 20;
 
@@ -11,6 +11,16 @@ export function createPagination({lang, label, onPageChange}) {
 
   let page = 1;
   let pageCount = 0;
+
+  function pageOptions(query, before) {
+    const entries = [];
+    let number = before ?? 0;
+    while (number < pageCount && entries.length < selectPageSize) {
+      const label = String(++number);
+      if (label.includes(query)) entries.push([label, label]);
+    }
+    return {entries, before:number, more:number < pageCount};
+  }
 
   function changePage(nextPage) {
     if (!Number.isInteger(nextPage) || nextPage === page || nextPage < 1 || nextPage > pageCount) return;
@@ -50,8 +60,9 @@ export function createPagination({lang, label, onPageChange}) {
       const count = Math.max(1, Math.ceil(totalItems / pageSize));
       if (pageCount !== count) {
         pageCount = count;
-        const pages = Array.from({length:pageCount}, (_, i) => [i + 1, String(i + 1)]);
-        setSelectOptions(select, pages, {lang, label:tr("Перейти на страницу", "Go to page"), value:page});
+        const pages = pageOptions("", null);
+        const source = pages.more ? {before:pages.before, load:pageOptions} : undefined;
+        setSelectOptions(select, pages.entries, {lang, label:tr("Перейти на страницу", "Go to page"), value:page, source});
         total.textContent = tr(`из ${pageCount}`, `of ${pageCount}`);
       }
       if (preferredIndex >= 0) {
@@ -61,7 +72,7 @@ export function createPagination({lang, label, onPageChange}) {
       element.hidden = pageCount === 1;
       first.disabled = previous.disabled = page === 1;
       next.disabled = last.disabled = page === pageCount;
-      setSelectValue(select, page);
+      setSelectValue(select, page, String(page));
       const pageStatus = tr(`Страница ${page} из ${pageCount}`, `Page ${page} of ${pageCount}`);
       if (status.textContent !== pageStatus) status.textContent = pageStatus;
 

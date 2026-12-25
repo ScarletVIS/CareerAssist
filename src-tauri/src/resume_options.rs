@@ -1,6 +1,7 @@
 //! Selectors need only a short label. Fetch the editor's body and source links on demand.
+use crate::store::vacancy_cards::dropdown::{Window, WindowQuery};
 use crate::{Db, store, with_db};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -9,24 +10,7 @@ pub(crate) struct ResumeOption {
     title: String,
 }
 
-const PAGE_SIZE: usize = 40;
-const LABELS: &str = "SELECT id, substr(ltrim(body, char(32, 9, 10, 13)), 1, 90)
-    FROM document_version WHERE vacancy_id IS NULL AND kind='resume'";
-
-#[derive(Serialize)]
-pub(crate) struct ResumePage {
-    items: Vec<ResumeOption>,
-    more: bool,
-    selected: Option<ResumeOption>,
-}
-
-fn label(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResumeOption> {
-    let preview: String = row.get(1)?;
-    Ok(ResumeOption {
-        id: row.get(0)?,
-        title: preview.trim().lines().next().unwrap_or_default().to_owned(),
-    })
-}
+type ResumePage = Window<ResumeOption>;
 
 fn options(
     conn: &Connection,
@@ -34,45 +18,22 @@ fn options(
     query: &str,
     selected_id: Option<i64>,
 ) -> store::Result<ResumePage> {
-    let selected = if let Some(id) = selected_id {
-        conn.query_row(&format!("{LABELS} AND id=?1"), [id], label)
-            .optional()?
-    } else {
-        None
-    };
-    let mut statement = conn.prepare_cached(&format!("{LABELS} AND id<?1 ORDER BY id DESC"))?;
-    let mut rows = statement.query_map([before.unwrap_or(i64::MAX)], label)?;
-    let query = query
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let mut items = Vec::new();
-    // Stream until the first extra match. SQLite lower() only folds ASCII.
-    for row in &mut rows {
-        let item = row?;
-        if !query.is_empty() {
-            let title = item.title.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !format!("#{} · {}", item.id, title)
-                .to_lowercase()
-                .contains(&query)
-            {
-                continue;
-            }
-        }
-        if items.len() == PAGE_SIZE {
-            return Ok(ResumePage {
-                items,
-                more: true,
-                selected,
-            });
-        }
-        items.push(item);
+    WindowQuery {
+        choices:
+            "SELECT id AS value,resume_title(substr(ltrim(body,char(32,9,10,13)),1,90)) AS label
+            FROM document_version WHERE vacancy_id IS NULL AND kind='resume'",
+        search: "'#'||value||' · '||label",
+        descending: true,
+        lang: "",
+        query,
+        cursor: Value::Integer(before.unwrap_or(i64::MAX)),
+        selected: selected_id.map_or(Value::Null, Value::Integer),
     }
-    Ok(ResumePage {
-        items,
-        more: false,
-        selected,
+    .read(conn, |row| {
+        Ok(ResumeOption {
+            id: row.get(1)?,
+            title: row.get(2)?,
+        })
     })
 }
 
@@ -159,6 +120,12 @@ mod tests {
                 .unwrap()
                 .contains("Private body")
         );
+        assert!(
+            options(&db, None, "Private body", None)
+                .unwrap()
+                .items
+                .is_empty()
+        );
         let chosen = version(&mut db, choices[1].id).unwrap();
         assert!(chosen.body.ends_with("Private body"));
         assert_eq!(chosen.sources[0].id, 1);
@@ -178,23 +145,37 @@ mod tests {
         let page = options(&db, None, "", Some(2)).unwrap();
         assert!(page.more);
         assert_eq!(page.selected.unwrap().id, 2);
-        assert_eq!(page.items.len(), 40);
+        assert_eq!(page.items.len(), 19);
         let cursor = page.items.last().unwrap().id;
-        assert_eq!(cursor, 41);
+        assert_eq!(cursor, 62);
         db.execute(
             "INSERT INTO document_version(kind,body) VALUES ('resume','Новая версия')",
             [],
         )
         .unwrap();
-        let last = options(&db, Some(cursor), "", None).unwrap();
-        assert_eq!(last.items.len(), 40);
-        assert_eq!(last.items[0].id, 40);
-        assert!(!last.more);
+        let mut cursor = cursor;
+        for expected in [61, 41, 21, 1] {
+            let page = options(&db, Some(cursor), "", Some(expected)).unwrap();
+            assert!(page.selected.is_none());
+            assert_eq!(page.items.len(), if expected == 1 { 1 } else { 20 });
+            assert_eq!(page.items[0].id, expected);
+            assert_eq!(page.more, expected != 1);
+            cursor = page.items.last().unwrap().id;
+        }
         for query in ["инЖЕНЕР   12", "#12"] {
             let result = options(&db, None, query, Some(888)).unwrap();
             assert_eq!(result.items.len(), 1);
             assert_eq!(result.items[0].id, 12);
             assert!(result.selected.is_none());
+        }
+        let last = options(&db, Some(21), "", Some(1)).unwrap();
+        assert_eq!(last.items.len(), 20);
+        assert!(!last.more && last.selected.is_none());
+        for (before, more) in [(21, true), (20, false)] {
+            let page = options(&db, Some(before), "", Some(80)).unwrap();
+            assert_eq!(page.items.len(), 19);
+            assert_eq!(page.selected.unwrap().id, 80);
+            assert_eq!(page.more, more);
         }
     }
 }

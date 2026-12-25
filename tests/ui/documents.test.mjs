@@ -163,6 +163,7 @@ function letterPicker(t, caseIds) {
     library: {vacancies: [{...job, id: 9, skills: ["SQL"]}], cases},
     invoke(command, args) {
       if (command === "get_profile") return profile;
+      if (command === "vacancy_job") return ctx.library.vacancies[0];
       if (command === "letter_case_ids") {
         assert.deepEqual(args, {id: 9});
         return caseIds;
@@ -406,6 +407,7 @@ test("saved PDF uses the selected résumé, and letters request a short AI rewri
     library: {vacancies: [{...job, id: 7}], cases: []}, aiPreferences: {provider: "codex"},
     invoke(command, args) {
       if (command === "get_profile") return profile;
+      if (command === "vacancy_job") return ctx.library.vacancies[0];
       if (command === "list_documents") return [letter, resume];
       if (command === "vacancy_sources") return [];
       calls.push([command, args]);

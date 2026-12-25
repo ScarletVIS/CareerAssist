@@ -31,6 +31,7 @@ async function screen(respond, chat = false) {
   const calls = [], imported = [], replies = [], batchResults = [];
   const ctx = {lang:"en", content, toolbar, isCurrent:() => current, back() { returns++; current = false; content.replaceChildren(); toolbar.replaceChildren(); },
     async invoke(command, args) {
+      if (command === "vacancy_job") return row;
       calls.push([command, args]);
       if (command === "catalog_open_login") return {email:"user@example.test", sessionId:"sample-session", lastSync:null};
       return respond(command, args);

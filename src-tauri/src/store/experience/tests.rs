@@ -127,3 +127,69 @@ fn invalid_edit_rolls_back_card_and_skill_catalog() {
     assert_eq!(state.entries[0].skills, ["SQL"]);
     assert_eq!(state.entries[0].title, "Портал");
 }
+
+#[test]
+fn sections_return_only_visible_cards_and_their_labels() {
+    let mut db = store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut add = |value| save(&mut db, entry(value)).unwrap();
+    let employer = add(
+        json!({"kind":"workplace","title":"Developer","company":"One",
+        "description":"Role details","skills":["Rust"]}),
+    );
+    let second = add(json!({"kind":"workplace","title":"Analyst","company":"Two"}));
+    let unused = add(json!({"kind":"workplace","title":"Manager","company":"Three"}));
+    let project = add(
+        json!({"kind":"project","title":"Portal","workplaceId":employer,
+        "description":"Portal details","skills":["SQL"]}),
+    );
+    let another = add(json!({"kind":"project","title":"Billing","workplaceId":second}));
+    let achievement = add(json!({"kind":"achievement","title":"Fast reports","projectId":project}));
+    let story = store::save_story_with_details(
+        &mut db,
+        Story {
+            id: None,
+            title: "Latency".into(),
+            action: "Added cache".into(),
+            result: "Faster".into(),
+            skills: vec!["SQL".into()],
+        },
+        Some(&StoryDetails {
+            project_id: Some(project),
+            problem: "I/O".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let tx = db.transaction().unwrap();
+    let section = |kind| section_snapshot(&tx, Some(kind)).unwrap();
+    let ids = |data: &Snapshot| {
+        data.entries
+            .iter()
+            .map(|row| row.id.unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let cases = section(Section::Cases);
+    assert_eq!(ids(&cases), [employer, project]);
+    assert_eq!(cases.case_details[&story].problem, "I/O");
+    assert_eq!(cases.entries[1].workplace_id, Some(employer));
+    assert!(
+        cases
+            .entries
+            .iter()
+            .all(|item| item.skills.is_empty() && item.description.is_empty())
+    );
+    let projects = section(Section::Projects);
+    assert_eq!(ids(&projects), [employer, second, project, another]);
+    assert_eq!(projects.entries[2].skills, ["SQL"]);
+    assert_eq!(projects.entries[2].description, "Portal details");
+    assert_eq!(projects.case_details[&story].project_id, Some(project));
+    let workplaces = section(Section::Workplaces);
+    assert_eq!(ids(&workplaces), [employer, second, unused]);
+    assert!(workplaces.case_details.is_empty());
+    assert_eq!(ids(&section(Section::Achievements)), [project, achievement]);
+    let skills = section(Section::Skills);
+    assert_eq!(ids(&skills), [employer, project]);
+    assert_eq!(skills.entries[0].skills, ["Rust"]);
+    assert_eq!(snapshot(&tx).unwrap().entries.len(), 6);
+}

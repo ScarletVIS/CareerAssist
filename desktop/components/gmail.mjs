@@ -1,5 +1,13 @@
 import {button, element} from "./application-fields.mjs";
 import {providerError} from "./ai-draft.mjs";
+import {externalLink} from "./vacancy-links.mjs";
+
+export function gmailPrivacy({invoke, lang}) {
+  const english = lang === "en";
+  return externalLink(english ? "Privacy Policy" : "Политика конфиденциальности",
+    english ? "https://homeassistjob.com/en/privacy/" : "https://homeassistjob.com/privacy/",
+    {invoke, lang});
+}
 
 // Keep one mailbox check in flight even if the timer fires during a manual check.
 export function gmailSync(invoke, onReplies) {
@@ -36,6 +44,8 @@ async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, 
   const error = element("p", null, "workspace-error");
   error.setAttribute("role", "alert");
   const actions = element("div", null, "actions");
+  explanation.textContent += " ";
+  explanation.append(gmailPrivacy({invoke, lang}));
   page.append(account, explanation);
   let busy = false;
   let state;
@@ -49,10 +59,14 @@ async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, 
     connect.setAttribute("aria-describedby", setup.id);
     const disconnect = button(tr("Отключить Gmail", "Disconnect Gmail"), () => run("gmail_disconnect"));
     const replies = button(tr("Открыть ответы", "Open replies"), openReplies);
-    actions.append(connect, disconnect, replies);
+    const readOnly = button(tr("Подключить только для чтения", "Reconnect for reading only"), () => run("gmail_connect", false));
+    actions.append(connect, disconnect, replies, readOnly);
     updateControls = () => {
-      setup.hidden = state.connected && state.signInAvailable;
-      setup.textContent = state.signInAvailable ? tr(
+      setup.hidden = state.connected && state.signInAvailable && !state.canSend;
+      setup.textContent = state.canSend ? tr(
+        "Вы разрешили проверять ответы и отправлять отклики. Для отправки нужен отдельный выбор Gmail в разделе «Автоотклики».",
+        "You allowed checking replies and sending applications. Select Gmail under Automatic applications to enable sending.")
+        : state.signInAvailable ? tr(
         "В браузере выберите аккаунт Google и разрешите CareerAssist читать почту. Для поиска ответов используются только заголовки, метки и даты писем.",
         "Choose a Google account in your browser and allow CareerAssist to read your mail. Only message headers, labels and dates are used to find replies.")
         : tr("Вход через Google недоступен в этой сборке CareerAssist.", "Google sign-in is unavailable in this build of CareerAssist.");
@@ -61,6 +75,8 @@ async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, 
       connect.disabled = busy || !state.signInAvailable;
       disconnect.disabled = replies.disabled = busy;
       disconnect.hidden = replies.hidden = !state.connected;
+      readOnly.hidden = !state.canSend;
+      readOnly.disabled = connect.disabled;
     };
   } else {
     const check = button(tr("Проверить сейчас", "Check now"), () => run("gmail_sync"));
@@ -93,7 +109,7 @@ async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, 
         `Last checked ${when}. New replies — ${state.matched}.`);
     }
   }
-  async function run(command) {
+  async function run(command, send = state?.canSend) {
     if (busy || !state || (command === "gmail_connect" && !state.signInAvailable)) return;
     busy = true;
     updateControls();
@@ -101,7 +117,8 @@ async function renderMailbox(page, {invoke, lang, isCurrent, sync, openTracker, 
     status.textContent = command === "gmail_connect" ? tr("Завершите вход в браузере…", "Finish signing in through your browser…")
       : tr("Обновляем…", "Updating…");
     try {
-      let result = command === "gmail_sync" ? await sync() : await invoke(command);
+      let result = command === "gmail_sync" ? await sync()
+        : command === "gmail_connect" && state.canSend ? await invoke(command, {send}) : await invoke(command);
       if (command === "gmail_connect" && result.connected) {
         if (isCurrent()) {
           show(result);

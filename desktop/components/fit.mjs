@@ -1,3 +1,4 @@
+import {setSelectOptions} from "./paged-select.mjs";
 import {text} from "../i18n.mjs";
 import {vacancyText} from "./vacancy-links.mjs";
 
@@ -146,11 +147,10 @@ function control(tag, title, parent) {
   parent.append(label);
   return input;
 }
-function select(parent, label, values, selected, t) {
+function select(parent, label, values, selected, t, lang) {
   const input = control("select", label, parent);
-  input.add(new Option(t.optional, ""));
-  for (const value of values) input.add(new Option(t[value] ?? value.toUpperCase(), value));
-  input.value = selected ?? "";
+  const entries = values.map(value => [value, t[value] ?? value.toUpperCase()]);
+  setSelectOptions(input, [["", t.optional], ...entries], {label, lang, value: selected ?? ""});
   return input;
 }
 function button(label, fn) {
@@ -255,20 +255,20 @@ function numberField(fields, label, value) {
 function numberValue(input) {
   return input.value === "" ? null : input.valueAsNumber;
 }
-function payFields(fields, item, profile, t) {
+function payFields(fields, item, profile, t, lang) {
   const salaryMin = profile ? null : numberField(fields, t.offeredPayMin, item.salaryMin);
   const salary = numberField(fields, profile ? t.wantedPay : t.offeredPay, item.salary);
   const currency = control("input", t.currency, fields);
   currency.value = item.currency ?? "";
   currency.pattern = "[A-Za-z]{3}";
-  const period = select(fields, t.period, ["hour", "month", "year"], item.period, t);
+  const period = select(fields, t.period, ["hour", "month", "year"], item.period, t, lang);
   let basis;
   if (profile) {
     basis = control("input", t.salaryNet, fields);
     basis.type = "checkbox";
     basis.checked = item.salaryNet ?? false;
   } else {
-    basis = select(fields, t.basis, ["gross", "net"], item.salaryBasisUnknown ? "" : item.salaryNet ? "net" : "gross", t);
+    basis = select(fields, t.basis, ["gross", "net"], item.salaryBasisUnknown ? "" : item.salaryNet ? "net" : "gross", t, lang);
   }
   return () => {
     const pay = {salary: numberValue(salary), currency: currency.value.trim().toUpperCase(), period: period.value};
@@ -281,12 +281,12 @@ function locationFields(fields, item, t, lang) {
   const city = control("input", t.city, fields);
   city.value = item.location ?? "";
   city.placeholder = t.cityExample;
-  const format = select(fields, t.format, ["remote", "office", "hybrid"], item.workFormat, t);
+  const format = select(fields, t.format, ["remote", "office", "hybrid"], item.workFormat, t, lang);
   const scope = select(fields, text(lang, "vacancyRemoteScope"), ["worldwide", "restricted"], item.remoteScope?.kind, {
     optional: t.optional,
     worldwide: text(lang, "vacancyRemoteWorldwide"),
     restricted: text(lang, "vacancyRemoteRestricted"),
-  });
+  }, lang);
   const scopeHelp = el("small", t.remoteScopeHelp);
   scope.parentElement.append(scopeHelp);
   const countries = control("input", t.remoteCountries, fields);
@@ -338,8 +338,8 @@ export function editVacancyDetails(fields, item, lang, descriptionLabel) {
 export function editVacancyTerms(fields, item, lang) {
   const t = words[lang] ?? words.ru;
   const readLocation = locationFields(fields, item, t, lang);
-  const employment = select(fields, text(lang, "vacancyEmployment"), employmentTypes, item.employmentType, t);
-  const readPay = payFields(fields, item, false, t);
+  const employment = select(fields, text(lang, "vacancyEmployment"), employmentTypes, item.employmentType, t, lang);
+  const readPay = payFields(fields, item, false, t, lang);
   return () => ({
     ...readLocation(),
     employmentType: employment.value || null,
@@ -350,23 +350,23 @@ export function editVacancyTerms(fields, item, lang) {
 export function editRequirements(fields, container, item, lang, profile = false) {
   const t = words[lang] ?? words.ru;
   const months = numberField(fields, t.months, item.months);
-  const seniority = select(fields, t.seniority, grades, item.seniority, t);
+  const seniority = select(fields, t.seniority, grades, item.seniority, t, lang);
   const languages = el("fieldset");
   languages.append(el("legend", t.languages));
   const rows = new Map();
-  function addRow(lang = {code: "", level: ""}) {
+  function addRow(language = {code: "", level: ""}) {
     const row = el("div");
     row.className = "workspace-fields";
     const code = control("input", t.code, row);
     code.required = true;
     code.pattern = "[A-Za-z]{2}";
-    code.value = lang.code;
-    const level = select(row, t.level, levels, lang.level, t);
+    code.value = language.code;
+    const level = select(row, t.level, levels, language.level, t, lang);
     row.append(button(t.remove, () => { rows.delete(row); row.remove(); }));
     let certificate;
     if (profile) {
       certificate = control("input", t.certificate, row);
-      certificate.value = lang.certificate ?? "";
+      certificate.value = language.certificate ?? "";
     }
     rows.set(row, {code, level, certificate});
     languages.append(row);
@@ -395,7 +395,7 @@ function conditionsEditor(item, profile, t, lang, save) {
   fields.className = "workspace-fields";
   form.append(fields);
   const readRequirements = editRequirements(fields, form, item, lang, profile);
-  const readPay = payFields(fields, item, profile, t);
+  const readPay = payFields(fields, item, profile, t, lang);
   const readLocation = profile ? () => ({location: "", workFormat: ""}) : locationFields(fields, item, t, lang);
   let relocation;
   if (profile) {

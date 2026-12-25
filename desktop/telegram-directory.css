@@ -8,7 +8,7 @@
 
 .directory-tools:has(.directory-telegram-tools) { container-type: inline-size; }
 .directory-telegram-tools { padding: .7rem 0 .5rem; }
-.directory-telegram-tools select {
+.directory-telegram-tools .directory-category {
   flex: 1 1 11rem;
   width: auto;
   min-width: 0;
@@ -50,7 +50,7 @@
 .directory-channel-phrases small { font-weight: 400; }
 .directory-channel-line h3 { font-size: 1rem; }
 @container (max-width: 26rem) {
-  .directory-telegram-tools select { flex-basis: 100%; }
+  .directory-telegram-tools .directory-category { flex-basis: 100%; }
 }
 @container (max-width: 20rem) {
   .directory-telegram-results .directory-channel { flex-wrap: wrap; gap: .3rem; }

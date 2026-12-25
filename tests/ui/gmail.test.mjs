@@ -33,8 +33,9 @@ async function view(t, invoke, lang = "en", manage = true) {
   if (manage) {
     const refresh = await renderGmailSettings(context);
     const [account, , setup, actions, status, error] = content.children;
-    const [connect, disconnect, replies] = actions.children;
-    return {account, setup, status, error, connect, disconnect, replies, refresh, navigation};
+    const [connect, disconnect, replies, readOnly] = actions.children;
+    return {account, setup, status, error, connect, disconnect, replies, readOnly, refresh, navigation,
+      policy: content.children[1].children.at(-1)};
   }
   const refresh = await renderGmail(context);
   const [account, , actions, status, error] = content.children[0].children;
@@ -63,6 +64,13 @@ test("Gmail replies points to settings when disconnected and only offers checks 
   ui.settings.onclick();
   assert.deepEqual(ui.navigation, ["settings", "tracker", "settings"]);
   assert.deepEqual(calls, ["gmail_state", "gmail_sync"]);
+});
+
+test("Gmail shows the localized privacy policy before Google sign-in", async t => {
+  for (const [lang, path] of [["ru", "/privacy/"], ["en", "/en/privacy/"]]) {
+    const {policy} = await view(t, async () => ({connected: false, signInAvailable: true}), lang);
+    assert.equal(policy.href, "https://homeassistjob.com" + path);
+  }
 });
 
 test("Google sign-in opens the browser without file selection and starts one mailbox check", async t => {
@@ -122,6 +130,25 @@ test("declining Google consent leaves sign-in available without syncing", async 
   assert.equal(ui.connect.disabled, false);
   assert.equal(ui.replies.hidden, true);
   assert.deepEqual(calls, ["gmail_state", "gmail_connect"]);
+});
+
+test("Gmail shows send access and allows an explicit return to read-only mode", async t => {
+  const connections = [];
+  let canSend = true;
+  const ui = await view(t, async (command, args) => {
+    if (command === "gmail_connect") {
+      connections.push(args);
+      canSend = args.send;
+    }
+    return {connected: true, canSend, signInAvailable: true, email: "demo@example.org"};
+  });
+  assert.equal(ui.setup.hidden, false);
+  assert.match(ui.setup.textContent, /sending applications/);
+  await ui.connect.onclick();
+  assert.equal(ui.readOnly.hidden, false);
+  await ui.readOnly.onclick();
+  assert.equal(ui.readOnly.hidden, true);
+  assert.deepEqual(connections, [{send: true}, {send: false}]);
 });
 
 test("a failed first mailbox check keeps the signed-in account and allows a retry", async t => {

@@ -1,8 +1,9 @@
+import {applicationStates, statusDropdown} from "./application-status.mjs";
 import {findTrackerRow, trackerRows, trackerHhTools, threadDetails} from "./tracker-hh.mjs";
 import {createPagination} from "./pagination.mjs";
 import {profileFields} from "./profile-fields.mjs";
 import {createSkillPicker} from "./skill-picker.mjs";
-import {setSelectOptions} from "./paged-select.mjs";
+import {dropdownOptions, setSelectOptions} from "./paged-select.mjs";
 import {text as translate} from "../i18n.mjs";
 
 const labels = {
@@ -12,16 +13,24 @@ const labels = {
     summary: "О профессиональном опыте", skills: "Навыки профиля", add: "Добавить",
     remove: "Убрать", save: "Сохранить", profileSaved: "Профиль сохранён",
     saveBeforeImport: "Сначала сохраните изменения профиля.",
-    applicationSaved: "Отклик сохранён", newApplication: "Добавить отклик", edit: "Изменить",
+    applicationSaved: "Отклик сохранён", newApplication: "Добавить отклик",
     cancel: "Отмена", vacancy: "Вакансия", status: "Статус", nextAction: "Следующее действие",
     empty: "Пока нет откликов", first: "Добавьте отклик и укажите, что нужно сделать дальше.",
     dueDate: "Срок следующего действия", overdue: "Просрочено", today: "Сегодня",
     upcoming: "Предстоит", closedApplications: "Закрытые отклики", agenda: "Задачи по откликам",
-    applicationDetails: "Детали отклика", editApplication: "Изменить отклик",
-    history: "История отклика", documents: "Документы", openInterview: "Собеседование", noHistory: "Изменений пока нет.",
+    applicationDetails: "Детали отклика", changeStatus: "Сменить статус",
+    historyFailed: "Отклик сохранён. Не удалось обновить историю.",
+    history: "История отклика", documents: "Документы", noHistory: "Изменений пока нет.",
     sentDocuments: "Отправленные документы",
-    markReply: "Отметить ответ работодателя",
-    replyReceived: "Есть ответ", undoReply: "Снять отметку об ответе", replyMarked: "Ответ работодателя отмечен",
+    reply: "Ответ работодателя",
+    stage: "Этап отбора", note: "Комментарий",
+    replyKinds: {
+      received: "Есть ответ", question: "Уточняющий вопрос", invitation: "Приглашение на собеседование",
+      assignment: "Тестовое задание", offer: "Оффер", rejection: "Отказ", other: "Другое",
+    },
+    stages: {screening: "Отбор резюме", hr: "HR-скрининг", technical: "Техническое интервью",
+      assignment: "Тестовое задание", final: "Финальное интервью"},
+    undoReply: "Снять отметку об ответе", removedReply: "Отметка об ответе снята",
     resume: "Резюме", letter: "Сопроводительное письмо", sent: "Отправлена версия",
     noDeadline: "Без срока", noAction: "Без следующего действия",
     noJobs: "Чтобы начать отслеживать отклики, добавьте вакансию в раздел «Вакансии».",
@@ -34,16 +43,24 @@ const labels = {
     summary: "Career summary", skills: "Profile skills", add: "Add",
     remove: "Remove", save: "Save", profileSaved: "Profile saved",
     saveBeforeImport: "Save your profile changes first.",
-    applicationSaved: "Application saved", newApplication: "Add application", edit: "Edit",
+    applicationSaved: "Application saved", newApplication: "Add application",
     cancel: "Cancel", vacancy: "Vacancy", status: "Status", nextAction: "Next action",
     empty: "No applications yet", first: "Add an application and record what you plan to do next.",
     dueDate: "Next action due", overdue: "Overdue", today: "Today",
     upcoming: "Upcoming", closedApplications: "Closed applications", agenda: "Application tasks",
-    applicationDetails: "Application details", editApplication: "Edit application",
-    history: "Application history", documents: "Documents", openInterview: "Interview", noHistory: "No changes recorded yet.",
+    applicationDetails: "Application details", changeStatus: "Change status",
+    historyFailed: "Application saved. Could not refresh history.",
+    history: "Application history", documents: "Documents", noHistory: "No changes recorded yet.",
     sentDocuments: "Sent documents",
-    markReply: "Record employer reply",
-    replyReceived: "Reply received", undoReply: "Remove reply mark", replyMarked: "Employer reply recorded",
+    reply: "Employer reply",
+    stage: "Hiring stage", note: "Comment",
+    replyKinds: {
+      received: "Reply received", question: "Follow-up question", invitation: "Interview invitation",
+      assignment: "Take-home assignment", offer: "Offer", rejection: "Rejection", other: "Other",
+    },
+    stages: {screening: "Résumé review", hr: "HR screening", technical: "Technical interview",
+      assignment: "Take-home assignment", final: "Final interview"},
+    undoReply: "Remove reply mark", removedReply: "Reply mark removed",
     resume: "Résumé", letter: "Cover letter", sent: "Sent version",
     noDeadline: "No due date", noAction: "No next action",
     noJobs: "Add a vacancy in Vacancies to start tracking your applications.",
@@ -51,7 +68,6 @@ const labels = {
     interview: "Interview", offer: "Offer", closed: "Closed",
   },
 };
-const states = ["planned", "applied", "interview", "offer", "closed"];
 
 function element(tag, text, className) {
   const el = document.createElement(tag);
@@ -123,7 +139,7 @@ async function showProfile(ctx, text) {
     input, addButton, chips, suggestions,
     createButton: action, onChange() {}, removeLabel: name => text.remove + " " + name,
   });
-  picker.reset(profile.skills, ctx.library.skills);
+  picker.reset(profile.skills, ctx.invoke);
   const draft = () => JSON.stringify([readFields(), picker.names, input.value]);
   let saved = draft();
   function canLeave() {
@@ -213,6 +229,25 @@ function agendaDate(date, status, now, formatters, text) {
   return time;
 }
 
+function replySummary(reply, text) {
+  if (reply.kind === "none") return text.removedReply;
+  const kind = text.replyKinds[reply.kind] ?? text.replyKinds.received;
+  const stage = text.stages[reply.stage];
+  return stage && stage !== kind ? `${kind} · ${stage}` : kind;
+}
+
+function taskFields(form, text, nextAction, dueDate) {
+  const next = field(form, text.nextAction, element("textarea"));
+  next.value = nextAction ?? "";
+  next.rows = 2;
+  const due = field(form, text.dueDate, element("input"));
+  due.type = "date";
+  due.min = "0001-01-01";
+  due.max = "9999-12-31";
+  due.value = dueDate ?? "";
+  return {next, due};
+}
+
 function historyList(entries, item, ctx, text) {
   const log = element("details", null, "application-history");
   log.append(element("summary", text.history));
@@ -233,8 +268,9 @@ function historyList(entries, item, ctx, text) {
         : element("span", label));
       list.append(entry);
     } else {
-      list.append(element("li", [when, text[event.status], event.nextAction || text.noAction,
-        event.dueDate ? text.dueDate + " " + event.dueDate : text.noDeadline].join(" · ")));
+      list.append(element("li", [when, text[event.status],
+        event.reply && replySummary(event.reply, text), event.reply?.note, event.nextAction || text.noAction,
+        event.dueDate ? text.dueDate + " " + event.dueDate : text.noDeadline].filter(Boolean).join(" · ")));
     }
   }
   log.append(list);
@@ -249,23 +285,23 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     if (ready) return refreshHh(state, error);
     pending = {state, error};
   });
-  const loadTasks = () => Promise.all([ctx.invoke("list_applications"), ctx.invoke("tracker_details")]);
+  const loadTasks = () => Promise.all([ctx.invoke("list_applications"), ctx.invoke("tracker_details"),
+    ctx.invoke("tracker_vacancies", {id: initialVacancyId ?? null})]);
   const [tasks, sentVersions, knownReplies, initialHh] = await Promise.all([
     loadTasks(), ctx.invoke("sent_versions"), ctx.loadReplies?.(),
     ctx.loadHhState?.().catch(error => { hhError = error; return null; }),
   ]);
   if (!ctx.isCurrent()) return;
-  const jobs = new Map(ctx.library.vacancies.map(job => [job.id, job]));
-  const replied = new Set((knownReplies ?? []).map(item => item.vacancyId));
-  const markingReplies = new Set();
+  let jobs;
+  const replies = new Map((knownReplies ?? []).map(item => [item.vacancyId, item]));
   const view = ctx.applicationView ?? {id: null};
   let hh = initialHh;
   let deadlines, history, available, records;
-  function merge([applications, details]) {
+  function merge([applications, details, choices]) {
     deadlines = new Map(details.deadlines.map(d => [d.vacancyId, d.dueDate]));
     history = applicationHistory(details.events, sentVersions);
-    const tracked = new Set(applications.map(item => item.vacancyId));
-    available = ctx.library.vacancies.filter(job => !tracked.has(job.id));
+    jobs = new Map(choices.items.map(job => [job.id, job]));
+    available = choices.available;
     records = trackerRows(applications, jobs, hh?.items ?? []);
   }
   let currentTasks = tasks;
@@ -295,8 +331,8 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
   agenda.append(list, inspector);
   const tools = trackerHhTools(ctx, refreshHh);
   tools.update(hh, hhError);
-  const addButton = action(text.newApplication, () => openForm(null, addButton), "primary");
-  addButton.hidden = !available.length;
+  const addButton = action(text.newApplication, () => openForm(addButton), "primary");
+  addButton.hidden = !available;
   tools.actions.append(addButton);
   ctx.toolbar.append(tools.actions);
   ctx.content.append(tools.status, tools.error, editor, agenda);
@@ -312,8 +348,8 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         if (request !== refreshId || !ctx.isCurrent() || !agenda.isConnected) return;
         hh = state;
         merge(latest);
-        addButton.hidden = !available.length;
-        renderSchedule(new Date(), true);
+        addButton.hidden = !available;
+        renderSchedule(new Date(), !taskEditor?.open);
       } catch (cause) {
         if (request !== refreshId || !ctx.isCurrent() || !agenda.isConnected) return;
         error = cause;
@@ -324,6 +360,10 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
   let lastDay;
   let inspectorDate;
   let inspectorHeading;
+  let statusMenu;
+  let taskEditor;
+  let historyPanel;
+  let saving = false;
   const rows = new Map();
   const formatOptions = {day: "numeric", month: "long", timeZone: "UTC"};
   const formatters = {
@@ -331,7 +371,27 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     full: new Intl.DateTimeFormat(ctx.lang, {...formatOptions, year: "numeric"}),
   };
 
-  function openForm(existing, trigger, fixedJob = existing && jobs.get(existing.vacancyId)) {
+  async function openForm(trigger, fixedJob) {
+    let choices;
+    if (fixedJob) {
+      const {id, title, company} = fixedJob;
+      choices = {entries: [[String(id), company ? title + " · " + company : title]]};
+    } else {
+      trigger.disabled = true;
+      try {
+        choices = await dropdownOptions(ctx.invoke, "vacancy", ctx.lang);
+        if (!ctx.isCurrent() || !editor.hidden) return;
+        if (!choices.entries.length) {
+          addButton.hidden = true;
+          return ctx.notice(text.noJobs);
+        }
+      } catch (error) {
+        if (ctx.isCurrent()) ctx.notice(String(error));
+        return;
+      } finally {
+        trigger.disabled = false;
+      }
+    }
     editor.replaceChildren();
     editor.hidden = false;
     agenda.hidden = true;
@@ -344,24 +404,15 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
       (trigger?.isConnected ? trigger : rows.get(view.id)?.selector ?? addButton)?.focus();
     }
     const form = element("form", null, "workspace-form");
-    editor.append(element("h2", existing ? text.editApplication : text.newApplication), form);
+    editor.append(element("h2", text.newApplication), form);
     const vacancy = field(form, text.vacancy, element("select"));
     vacancy.disabled = Boolean(fixedJob);
-    const choices = fixedJob ? [fixedJob] : available;
-    const vacancyField = setSelectOptions(vacancy,
-      choices.map(job => [String(job.id), job.company ? job.title + " · " + job.company : job.title]),
-      {lang: ctx.lang, value: String(choices[0].id), label: text.vacancy});
+    const vacancyField = setSelectOptions(vacancy, choices.entries,
+      {lang: ctx.lang, source: choices.source, value: choices.entries[0][0], label: text.vacancy});
     const status = field(form, text.status, element("select"));
-    for (const state of states) status.add(new Option(text[state], state));
-    status.value = existing?.status ?? "planned";
-    const next = field(form, text.nextAction, element("textarea"));
-    next.value = existing?.nextAction ?? "";
-    next.rows = 2;
-    const due = field(form, text.dueDate, element("input"));
-    due.type = "date";
-    due.min = "0001-01-01";
-    due.max = "9999-12-31";
-    due.value = deadlines.get(existing?.vacancyId) ?? "";
+    const statusField = setSelectOptions(status, applicationStates.map(state => [state, text[state]]),
+      {lang: ctx.lang, label: text.status, value: "planned"});
+    const {next, due} = taskFields(form, text);
     submitControls(form, text, async () => {
       const vacancyId = Number(vacancy.value);
       await ctx.invoke("save_tracked_application", {
@@ -374,10 +425,10 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
       ctx.notice(text.applicationSaved);
       await renderWorkspace("applications", {...ctx, applicationView: view, focusApplication: true});
     }, close);
-    (fixedJob ? status : vacancyField).focus();
+    (fixedJob ? statusField : vacancyField).focus();
   }
 
-  if (initialJob && !openExisting) openForm(null, addButton, initialJob);
+  if (initialJob && !openExisting) openForm(addButton, initialJob);
 
   function showThreads(item) {
     for (const entry of item.threads) inspector.append(threadDetails(ctx, hh, entry));
@@ -404,7 +455,55 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     };
   }
 
+  async function saveChange(item, {status, reply, nextAction = item.nextAction, dueDate = deadlines.get(item.vacancyId)}) {
+    if (saving) return;
+    saving = true;
+    agenda.inert = true;
+    tools.actions.inert = true;
+    agenda.setAttribute("aria-busy", "true");
+    const {vacancyId} = item;
+    try {
+      await ctx.invoke("save_tracked_application", {
+        item: {vacancyId, status, nextAction: nextAction ?? ""},
+        dueDate: dueDate || null,
+        ...(reply && {reply}),
+      });
+      ctx.onTrackerChange?.();
+      if (!ctx.isCurrent() || !agenda.isConnected) return;
+      // The write committed. A failed history read must not revert the next edit.
+      ++refreshId;
+      const saved = records.find(record => record.vacancyId === vacancyId);
+      saved.status = status;
+      saved.nextAction = (nextAction ?? "").trim();
+      if (dueDate) deadlines.set(vacancyId, dueDate);
+      else deadlines.delete(vacancyId);
+      if (reply?.kind === "none") replies.delete(vacancyId);
+      else if (reply) replies.set(vacancyId, reply);
+      let message = text.applicationSaved;
+      try {
+        const details = await ctx.invoke("tracker_details");
+        history = applicationHistory(details.events, sentVersions);
+      } catch {
+        message = text.historyFailed;
+      }
+      if (!ctx.isCurrent() || !agenda.isConnected) return;
+      const expanded = historyPanel.open;
+      renderSchedule(new Date(), true);
+      historyPanel.open = expanded;
+      ctx.notice?.(message);
+    } finally {
+      saving = false;
+      agenda.inert = false;
+      tools.actions.inert = false;
+      agenda.setAttribute("aria-busy", "false");
+      if (ctx.isCurrent() && agenda.isConnected) statusMenu?.trigger.focus({preventScroll: true});
+    }
+  }
+
   function renderInspector(item, now) {
+    statusMenu?.close();
+    statusMenu = taskEditor = historyPanel = null;
+    list.inert = addButton.disabled = false;
     const heading = element("div", null, "application-inspector-heading");
     const identity = element("div", null, "application-identity");
     const links = jobLinks(item);
@@ -425,7 +524,7 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
       const local = jobs.get(entry.vacancyId);
       if (local) {
         const actions = element("div", null, "actions");
-        const add = action(text.newApplication, () => openForm(null, add, local), "primary");
+        const add = action(text.newApplication, () => openForm(add, local), "primary");
         actions.append(add);
         inspector.append(actions);
       }
@@ -435,14 +534,61 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     heading.append(element("span", text[item.status], "application-status"));
 
     const facts = element("dl", null, "application-facts");
-    const next = element("div", null, "application-next-action");
-    next.append(element("dt", text.nextAction), element("dd", item.nextAction || text.noAction));
-    const deadline = element("div");
+    const reply = replies.get(item.vacancyId);
+    if (reply) {
+      const response = element("div", null, "application-response");
+      response.append(element("dt", text.reply), element("dd", replySummary(reply, text)));
+      if (reply.note) response.append(element("dd", reply.note, "application-reply-note"));
+      facts.append(response);
+    }
+    const task = element("div", null, "application-next-action");
+    const edit = element("details", null, "application-task");
+    taskEditor = edit;
+    const summary = element("summary", text.nextAction);
+    edit.append(summary);
+    const deadline = element("div", null, "application-deadline");
     inspectorDate = element("dd");
     deadline.append(element("dt", text.dueDate), inspectorDate);
-    facts.append(next, deadline);
+    const caption = element("dt");
+    caption.append(edit);
+    task.append(caption, element("dd", item.nextAction || text.noAction));
+    facts.append(task, deadline);
     const entries = history.get(item.vacancyId) ?? [];
     inspector.replaceChildren(heading, facts);
+    const errorBox = element("p", "", "workspace-error");
+    errorBox.setAttribute("role", "alert");
+    const menu = statusDropdown(text, item, reply, async change => {
+      errorBox.textContent = "";
+      try { await saveChange(item, change); }
+      catch (error) {
+        if (errorBox.isConnected) errorBox.textContent = String(error);
+        else if (ctx.isCurrent()) ctx.notice(String(error));
+      }
+    });
+    statusMenu = menu;
+    edit.ontoggle = () => {
+      if (!edit.isConnected) return;
+      list.inert = addButton.disabled = menu.trigger.disabled = edit.open;
+      if (!edit.open) {
+        edit.replaceChildren(summary);
+        return;
+      }
+      const form = element("form", null, "workspace-form");
+      const {next, due} = taskFields(form, text, item.nextAction, deadlines.get(item.vacancyId));
+      const note = reply && field(form, text.note, element("textarea"));
+      if (note) {
+        note.rows = 2;
+        note.maxLength = 2000;
+        note.value = reply.note ?? "";
+      }
+      submitControls(form, text, () => saveChange(item, {
+        status: item.status, nextAction: next.value, dueDate: due.value,
+        reply: note && note.value.trim() !== (reply.note ?? "")
+          ? {kind: reply.kind ?? "received", stage: reply.stage, note: note.value.trim()} : undefined,
+      }), () => { edit.open = false; summary.focus(); });
+      edit.append(form);
+      next.focus();
+    };
     if (ctx.openDocuments) {
       const recent = ["resume", "letter"].map(kind => entries.find(entry => entry.version?.kind === kind)?.version)
         .filter(Boolean);
@@ -456,45 +602,8 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         inspector.append(documents);
       }
     }
-    const actions = element("div", null, "actions");
-    const edit = action(text.edit, () => openForm(item, edit), "primary");
-    actions.append(edit);
-    if (ctx.setReply) {
-      const {vacancyId} = item;
-      const replyError = element("p", null, "workspace-error");
-      replyError.setAttribute("role", "alert");
-      const toggle = action(replied.has(vacancyId) ? text.undoReply : text.markReply, async () => {
-        if (markingReplies.has(vacancyId)) return;
-        const next = !replied.has(vacancyId);
-        markingReplies.add(vacancyId);
-        toggle.disabled = true;
-        replyError.textContent = "";
-        try {
-          await ctx.setReply(vacancyId, next);
-          if (next) replied.add(vacancyId);
-          else replied.delete(vacancyId);
-          const badge = rows.get(vacancyId)?.badge;
-          if (badge) badge.hidden = !next;
-          if (ctx.isCurrent() && next) ctx.notice(text.replyMarked);
-        } catch (error) {
-          if (ctx.isCurrent()) {
-            if (replyError.isConnected) replyError.textContent = String(error);
-            else ctx.notice(String(error));
-          }
-        } finally {
-          markingReplies.delete(vacancyId);
-          const active = inspector.querySelector("[data-reply-action]");
-          if (active?.dataset.replyAction === String(vacancyId)) {
-            active.disabled = false;
-            active.textContent = replied.has(vacancyId) ? text.undoReply : text.markReply;
-          }
-        }
-      });
-      toggle.dataset.replyAction = String(vacancyId);
-      toggle.disabled = markingReplies.has(vacancyId);
-      actions.append(toggle);
-      inspector.append(actions, replyError, historyList(entries, item, ctx, text));
-    } else inspector.append(actions, historyList(entries, item, ctx, text));
+    historyPanel = historyList(entries, item, ctx, text);
+    inspector.append(menu.element, errorBox, historyPanel);
     showThreads(item);
     updateInspectorDate(item, now);
   }
@@ -520,7 +629,7 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
     rows.clear();
     if (!records.length) {
       const empty = element("section", null, "empty");
-      empty.append(element("h2", text.empty), element("p", available.length ? text.first : text.noJobs));
+      empty.append(element("h2", text.empty), element("p", available ? text.first : text.noJobs));
       agenda.className = "";
       agenda.replaceChildren(empty);
       return;
@@ -548,7 +657,6 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         const job = item.job;
         const entry = element("li", null, "application-row");
         const summary = element("span", null, "application-choice-summary");
-        const interview = !item.external && ctx.openInterview;
         const select = () => {
           if (view.id !== item.key) {
             rows.get(view.id)?.selector.setAttribute("aria-pressed", "false");
@@ -558,31 +666,20 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
           }
           if (inspector.offsetLeft === list.offsetLeft) inspectorHeading.focus();
         };
-        const label = item.external ? "hh.ru · " + job.status : item.nextAction || text.noAction;
-        const choice = action(label, interview ? () => {
-          view.id = item.key;
-          ctx.openInterview(item.vacancyId);
-        } : select, "application-choice");
-        const name = [job.title, job.company].filter(Boolean).join(" · ");
-        const selector = interview ? action("…", select, "application-details") : choice;
+        const label = item.external ? "hh.ru · " + job.status : item.nextAction || text[item.status];
+        const selector = action(label, select, "application-choice");
         selector.setAttribute("aria-controls", inspector.id);
         selector.setAttribute("aria-pressed", String(item.key === view.id));
-        selector.setAttribute("aria-label", [text.applicationDetails, name].join(" · "));
-        if (interview) {
-          selector.title = text.applicationDetails;
-          choice.title = text.openInterview;
-          choice.setAttribute("aria-label", [text.openInterview, name, label].join(" · "));
-        }
+        selector.setAttribute("aria-label", [text.applicationDetails, job.title, job.company, label]
+          .filter(Boolean).join(" · "));
         const links = jobLinks(item);
         const identity = element("small");
         identity.append(links.title);
         if (links.company) identity.append(element("span", " · "), links.company);
-        summary.append(choice, identity);
-        let badge;
+        summary.append(selector, identity);
         if (!item.external) {
-          badge = element("small", text.replyReceived, "application-reply");
-          badge.hidden = !replied.has(item.vacancyId);
-          summary.append(badge);
+          const reply = replies.get(item.vacancyId);
+          if (reply) summary.append(element("small", replySummary(reply, text), "application-reply"));
           for (const thread of item.threads) {
             summary.append(element("small", "hh.ru · " + thread.status, "tracker-hh-label"));
           }
@@ -590,9 +687,8 @@ async function showApplications({initialVacancyId, initialHhThread, ...ctx}, tex
         entry.append(summary);
         const due = deadlines.get(item.vacancyId);
         if (due && item.status !== "closed") entry.append(agendaDate(due, item.status, now, formatters, text));
-        if (interview) entry.append(selector);
         choices.append(entry);
-        rows.set(item.key, {selector, badge, controls: [choice, links.title, links.company, selector].filter(Boolean)});
+        rows.set(item.key, {selector, controls: [selector, links.title, links.company].filter(Boolean)});
       }
       sections.push(section);
     }

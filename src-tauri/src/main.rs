@@ -3,6 +3,7 @@ mod ai;
 mod ai_preferences;
 mod apply_letter;
 mod apply_review;
+mod apply_target;
 mod backup_files;
 mod boards;
 mod browser_engine;
@@ -13,6 +14,7 @@ mod catalog_commands;
 mod catalog_identity;
 mod catalog_publish;
 mod catalog_v3;
+mod companies;
 mod cv_file;
 mod diagnostics;
 mod experience_chat;
@@ -31,6 +33,7 @@ mod linkedin_browser;
 mod linkedin_searches;
 mod onboarding;
 mod posting_page;
+mod recommendations;
 mod resume_options;
 mod resume_pdf;
 mod scheduled_sources;
@@ -43,14 +46,14 @@ mod telegram_apply;
 mod telegram_channels;
 mod telegram_sender;
 mod tray;
+mod unified_apply;
 mod updates;
 mod vacancy_chat;
-mod vacancy_inbox;
 mod vacancy_searches;
 
 use rusqlite::Connection;
 use std::sync::Mutex;
-use store::{Job, Library, Story};
+use store::{Job, Story, WindowLibrary, vacancy_cards::dropdown};
 use tauri::{Manager, State};
 
 type Db<'a> = State<'a, Mutex<Connection>>;
@@ -69,12 +72,52 @@ fn ai_token_usage(db: Db<'_>) -> Result<Vec<store::ai_usage::Day>, String> {
     with_db(db, |conn| store::ai_usage::week(conn))
 }
 #[tauri::command]
-fn library(db: Db<'_>) -> Result<Library, String> {
+fn library(db: Db<'_>) -> Result<WindowLibrary, String> {
     with_db(db, store::window_library)
 }
 #[tauri::command]
-fn vacancy_choices(db: Db<'_>) -> Result<Vec<Job>, String> {
-    with_db(db, |conn| store::vacancy_choices(conn))
+fn list_cases(db: Db<'_>) -> Result<Vec<Story>, String> {
+    with_db(db, store::list_cases)
+}
+#[tauri::command]
+fn profile_summary(db: Db<'_>) -> Result<store::workspace::ProfileSummary, String> {
+    with_db(db, |conn| store::workspace::profile_summary(conn))
+}
+#[tauri::command]
+async fn skill_options(
+    db: Db<'_>,
+    query: String,
+    before: Option<String>,
+    excluded: Vec<String>,
+    profile_only: bool,
+) -> Result<store::skills::Page, String> {
+    with_db(db, |conn| {
+        store::skills::options(conn, &query, before.as_deref(), &excluded, profile_only)
+    })
+}
+#[tauri::command]
+async fn dropdown_options(
+    db: Db<'_>,
+    kind: dropdown::Kind,
+    query: String,
+    before: Option<String>,
+    selected: Option<String>,
+    lang: String,
+) -> Result<dropdown::Page, String> {
+    with_db(db, |conn| {
+        dropdown::options(
+            conn,
+            kind,
+            &query,
+            before.as_deref(),
+            selected.as_deref(),
+            &lang,
+        )
+    })
+}
+#[tauri::command]
+fn tracker_vacancies(db: Db<'_>, id: Option<i64>) -> Result<dropdown::TrackerVacancies, String> {
+    with_db(db, |conn| dropdown::tracker_vacancies(conn, id))
 }
 #[tauri::command]
 fn vacancy_job(db: Db<'_>, id: i64) -> Result<Job, String> {
@@ -184,9 +227,10 @@ fn save_tracked_application(
     db: Db<'_>,
     item: store::workspace::Application,
     due_date: Option<String>,
+    reply: Option<store::application_replies::Details>,
 ) -> Result<(), String> {
     with_db(db, |conn| {
-        store::workspace::save_tracked_application(conn, item, due_date)
+        store::workspace::save_tracked_application(conn, item, due_date, reply)
     })
 }
 
@@ -275,6 +319,7 @@ fn main() {
         .manage(scheduled_sources::Runs::default())
         .manage(Mutex::new(site_alerts::Alerts::default()))
         .manage(external_apply::Runner::default())
+        .manage(unified_apply::Runner::default())
         .manage(telegram_apply::Runner::default())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
@@ -354,6 +399,7 @@ fn main() {
             experience_chat::experience_chat_list,
             experience_chat::experience_chat_get,
             experience_chat::experience_chat_resolve_saved_question,
+            experience_chat::experience_chat_options,
             experience_chat::experience_chat_matches,
             experience_chat::experience_chat_save,
             experience_chat::experience_chat_apply,
@@ -394,6 +440,8 @@ fn main() {
             vacancy_chat::chat_send,
             vacancy_chat::chat_clear,
             interview::interview_get,
+            interview::takes::interview_take_options,
+            interview::takes::interview_take_get,
             interview::takes::interview_take_save,
             interview::takes::interview_take_audio,
             interview::takes::interview_take_delete,
@@ -433,12 +481,20 @@ fn main() {
             interview::whisper::interview_whisper_save,
             interview::whisper::interview_whisper_choose,
             experience_gaps::experience_gaps_report,
-            vacancy_inbox::vacancy_inbox_favorite_ids,
+            experience_gaps::experience_gaps_evidence,
+            recommendations::recommendation_vacancies,
             boards::board_vacancies,
             posting_page::company_vacancy,
             headhunter::headhunter_vacancies,
             apply_review::apply_review_pending,
             apply_review::apply_review_edit,
+            unified_apply::unified_apply_state,
+            unified_apply::unified_apply_save,
+            unified_apply::unified_apply_pause,
+            unified_apply::unified_apply_tick,
+            unified_apply::unified_apply_decide,
+            unified_apply::unified_apply_open,
+            unified_apply::set_apply_dry_run,
             external_apply::external_apply_state,
             external_apply::external_apply_decide,
             external_apply::external_apply_save,
@@ -501,7 +557,12 @@ fn main() {
             updates::install_update,
             library,
             vacancy_cards,
-            vacancy_choices,
+            companies::companies_page,
+            dropdown_options,
+            skill_options,
+            list_cases,
+            profile_summary,
+            tracker_vacancies,
             vacancy_job,
             application_vacancies,
             vacancy_page,

@@ -243,6 +243,7 @@ fn edits_use_revision_and_leave_status_deadline_and_history_intact() {
             next_action: application.next_action.clone(),
         },
         Some("2030-01-01".into()),
+        None,
     )
     .unwrap();
     let tracker = serde_json::to_value(workspace::tracker_details(&conn).unwrap()).unwrap();
@@ -738,4 +739,77 @@ fn speech_delivery_is_scoped_to_the_recording_and_survives_failed_reanalysis() {
             .iter()
             .all(|row| serde_json::to_value(row).unwrap().get("delivery").is_none())
     );
+}
+
+#[test]
+fn answer_takes_page_the_full_branch_and_load_only_selected_details() {
+    let mut conn = store::open(Path::new(":memory:")).unwrap();
+    let (id, _, plan) = reviewed_question(&mut conn);
+    let other = vacancy(&mut conn);
+    let main = takes::save(&mut conn, id, &plan.revision, 0, &[], "Private", &[1; 46]).unwrap();
+    let branch = ["Почему?".to_owned(), "Какая БД?".to_owned()];
+    let sibling = ["Когда?".to_owned(), "Какая БД?".to_owned()];
+    for index in 1..=43 {
+        let path = if index == 2 { &sibling } else { &branch };
+        conn.execute(
+            "INSERT INTO interview_take(vacancy_id,question_index,path,transcript,wav)
+             VALUES (?1,0,?2,'Private',zeroblob(46))",
+            params![id, serde_json::to_string(path).unwrap()],
+        )
+        .unwrap();
+    }
+    assert_eq!(takes::counts(&conn, id, 2).unwrap(), [44, 0]);
+    assert_eq!(takes::counts(&conn, other, 2).unwrap(), [0, 0]);
+    assert_eq!(takes::get(&conn, id, main.recording_id).unwrap(), main);
+    assert!(takes::get(&conn, other, main.recording_id).is_err());
+    let page = |index, path: &[String], query: &str, before, selected| {
+        let page = takes::options(&conn, id, index, path, "ru", query, before, selected).unwrap();
+        let output = serde_json::to_value(page).unwrap();
+        assert!(!output.to_string().contains("Private"));
+        assert!(output["items"].as_array().unwrap().len() <= 20);
+        output
+    };
+    assert_eq!(page(1, &[], "", None, None)["items"], serde_json::json!([]));
+    let first = page(0, &[], "", None, None);
+    assert_eq!(first["selected"], main.recording_id);
+    assert_eq!(first["items"].as_array().unwrap().len(), 20);
+    assert_eq!(first["more"], true);
+    let collect = |path: &[String], query: &str, selected| {
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        let mut pinned = selected;
+        loop {
+            let next = page(0, path, query, cursor, pinned);
+            if cursor.is_none() {
+                pinned = next["selected"].as_i64();
+            }
+            for choice in next["items"].as_array().unwrap() {
+                assert!(seen.insert(choice["value"].as_str().unwrap().to_owned()));
+            }
+            cursor = next["before"].as_i64();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        seen
+    };
+    assert_eq!(collect(&[], "", None).len(), 44);
+    assert_eq!(collect(&branch, "", None).len(), 42);
+    assert_eq!(collect(&sibling, "", None).len(), 1);
+    assert_eq!(collect(&[], "кАКая   бд", None).len(), 43);
+    let number = page(0, &[], "УТОЧНЕНИЕ 22 ·", None, None);
+    let chosen = number["items"][0]["value"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(number["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page(0, &[], "", None, Some(chosen))["selected"], chosen);
+    assert_eq!(collect(&[], "", Some(chosen)).len(), 44);
+    takes::delete(&conn, id, chosen).unwrap();
+    assert_eq!(
+        page(0, &[], "", None, Some(chosen))["selected"],
+        main.recording_id
+    );
+    assert_eq!(takes::counts(&conn, id, 1).unwrap(), [43]);
 }

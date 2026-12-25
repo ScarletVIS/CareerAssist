@@ -1,6 +1,6 @@
 import {providerError, providerNames} from "./ai-draft.mjs";
 import {setSelectOptions, setSelectValue, setSelectDisabled, focusSelect} from "./paged-select.mjs";
-import {buildImportReview} from "./cv-import.mjs";
+import {buildChatReview} from "./cv-import.mjs";
 import {createChatModel} from "./chat-model.mjs";
 import {text as uiText} from "../i18n.mjs";
 
@@ -117,7 +117,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
 
   let id = null, revision, chat;
   let chats = [], listRequest = 0;
-  let switchToId, switchDraft, switchMode, proposal, reviewMatches, reviewEdited = false, pendingReply;
+  let switchToId, switchDraft, switchMode, proposal, reviewEdited = false, pendingReply;
   let operation = "", mayReload = false;
   function renderHistory() {
     const placeholder = chats.length ? tr("Выбрать чат", "Choose a chat") : tr("Сохранённых чатов пока нет", "No saved chats yet");
@@ -162,8 +162,9 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     form.hidden = reviewing || Boolean(chat?.saved);
     providerBar.hidden = form.hidden;
     controls.hidden = model.status.hidden = form.hidden;
-    modeSelect.value = mode;
-    modeSelect.disabled = includeProfile.disabled = busy;
+    setSelectValue(modeSelect, mode);
+    setSelectDisabled(modeSelect, busy);
+    includeProfile.disabled = busy;
     model.setBusy(busy);
     profileLabel.hidden = !general;
     emptyTitle.textContent = general ? tr("Чем помочь?", "How can I help?")
@@ -242,7 +243,6 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
 
   function clearReview() {
     proposal = undefined;
-    reviewMatches = undefined;
     reviewEdited = false;
     review.replaceChildren();
     review.hidden = true;
@@ -362,8 +362,10 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
     if (!chat?.draft || operation || chat.saved) return;
     if (!proposal) {
       await run("review", async () => {
-        reviewMatches = await invoke("experience_chat_matches", {id, revision});
-        proposal = buildImportReview(review, chat.draft, tr, sync, true, reviewMatches);
+        const scope = {id, revision};
+        const matches = await invoke("experience_chat_matches", scope);
+        proposal = await buildChatReview(review, chat.draft, tr, sync, matches, (kind, query, before) =>
+          invoke("experience_chat_options", {...scope, kind, query, before}));
         if (proposal.empty) review.append(node("p", tr(
           "Все предложенные записи уже есть в опыте. Вернитесь в чат и опишите, что вы сделали.",
           "All suggested records are already in your experience. Return to the chat and describe what you did.",
@@ -491,10 +493,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
       return;
     }
     const tab = recordTypes.find(key => selected[key].length);
-    const used = new Set([...selected.projects, ...selected.achievements, ...selected.cases]
-      .flatMap(item => [item.workplaceKey, item.projectKey]));
-    const {workplaces, projects, choices} = reviewMatches;
-    const matches = {workplaces, projects, choices:choices.filter(item => used.has(item.key))};
+    const matches = proposal.matches(selected);
     await run("save", async () => {
       const result = await invoke("experience_chat_apply", {id, revision, draft:selected, tab, matches});
       setChat(id, result.chat, result.revision);
@@ -506,7 +505,7 @@ export function createExperienceChat({invoke, getAiPreferences, afterSave, openE
 
   modeSelect.onchange = () => {
     const next = modeSelect.value;
-    modeSelect.value = mode;
+    setSelectValue(modeSelect, mode);
     if (operation || mode === next) return;
     if (!chat && !pendingReply) return openChat(null, input.value, next);
     return requestSwitch(null, "", next);

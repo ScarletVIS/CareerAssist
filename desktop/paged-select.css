@@ -10,6 +10,9 @@
   padding-inline-end: 1.8rem;
 }
 
+.paged-select > input:read-only { cursor: pointer; caret-color: transparent; }
+.paged-select > input:disabled { cursor: default; }
+.paged-select:has(> input[aria-expanded=true])::after { border-color: var(--accent); transform: translateY(.18rem) rotate(225deg); }
 .paged-select > input::placeholder { color: var(--ink); opacity: 1; }
 .paged-select::after {
   content: "";
@@ -37,6 +40,7 @@
   border: 1px solid var(--control-line);
   border-radius: var(--radius-control);
   box-shadow: 0 8px 24px var(--shadow);
+  scrollbar-color: var(--control-line) transparent;
   overflow-y: auto;
   overscroll-behavior: contain;
   overflow-anchor: none;
@@ -66,11 +70,22 @@
   font-size: .875rem;
   white-space: normal;
 }
-.experience-chat-header-actions .paged-select { width: clamp(15rem, 25vw, 20rem); }
 .list-pagination-control .paged-select { width: 6rem; }
 #suggestions, .workspace-suggestions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  row-gap: 0;
+  overflow-anchor: none;
   max-height: 6rem;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: .2rem;
+}
+
+#suggestions button, .workspace-suggestions button {
+  height: 32px;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }

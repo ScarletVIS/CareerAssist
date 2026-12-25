@@ -425,6 +425,7 @@ fn phase_two_backup_preserves_sent_text_deadline_history_and_fit() {
             next_action: "Meet team".into(),
         },
         Some("2020-02-29".into()),
+        None,
     )
     .unwrap();
     let version = documents::save(

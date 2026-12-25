@@ -514,6 +514,7 @@ fn manual_application_on_a_regional_hh_link_blocks_pending_dispatch() {
             next_action: String::new(),
         },
         None,
+        None,
     )
     .unwrap();
     assert!(workspace::tracker_blocks_source(&db, &work.hh_url).unwrap());

@@ -78,6 +78,16 @@ pub(crate) struct Snapshot {
     pub case_details: BTreeMap<i64, StoryDetails>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Section {
+    Cases,
+    Workplaces,
+    Projects,
+    Achievements,
+    Skills,
+}
+
 fn valid_month(value: &str) -> bool {
     value.is_empty()
         || (value.len() == 7
@@ -185,18 +195,50 @@ fn lookup(conn: &Connection, id: i64) -> Result<Option<(Kind, Option<i64>)>> {
 }
 
 pub(crate) fn snapshot(tx: &Transaction) -> Result<Snapshot> {
-    let mut stmt = tx.prepare(
+    section_snapshot(tx, None)
+}
+
+// A tab needs its own cards and just the parents it displays. Editors query
+// their paged choices separately. Backups always use the complete snapshot.
+pub(crate) fn section_snapshot(tx: &Transaction, section: Option<Section>) -> Result<Snapshot> {
+    let filter = match section {
+        None => "1",
+        Some(Section::Cases) => {
+            "id IN (SELECT workplace_id FROM story_detail
+                    UNION SELECT project_id FROM story_detail
+                    UNION SELECT p.workplace_id FROM story_detail d
+                          JOIN experience_entry p ON p.id=d.project_id)"
+        }
+        Some(Section::Workplaces) => "kind='workplace'",
+        Some(Section::Projects) => {
+            "kind='project' OR id IN (SELECT workplace_id FROM experience_entry WHERE kind='project')"
+        }
+        Some(Section::Achievements) => {
+            "kind='achievement' OR id IN (SELECT coalesce(project_id,workplace_id)
+                                           FROM experience_entry WHERE kind='achievement')"
+        }
+        Some(Section::Skills) => "id IN (SELECT entry_id FROM experience_skill)",
+    };
+    let mut stmt = tx.prepare(&format!(
         "SELECT id,kind,title,description,company,role,employment,work_format,start_month,end_month,ongoing,
-                team_size,workplace_id,project_id FROM experience_entry ORDER BY id",
-    )?;
+                team_size,workplace_id,project_id FROM experience_entry WHERE {filter} ORDER BY id"
+    ))?;
     let entries = stmt
         .query_map([], |row| {
             let id = row.get(0)?;
+            let kind = Kind::read(&row.get::<_, String>(1)?)?;
+            let full = match section {
+                None => true,
+                Some(Section::Workplaces) => kind == Kind::Workplace,
+                Some(Section::Projects) => kind == Kind::Project,
+                Some(Section::Achievements) => kind == Kind::Achievement,
+                Some(Section::Cases | Section::Skills) => false,
+            };
             Ok(Entry {
                 id: Some(id),
-                kind: Kind::read(&row.get::<_, String>(1)?)?,
+                kind,
                 title: row.get(2)?,
-                description: row.get(3)?,
+                description: if full { row.get(3)? } else { String::new() },
                 company: row.get(4)?,
                 role: row.get(5)?,
                 employment: row.get(6)?,
@@ -207,14 +249,42 @@ pub(crate) fn snapshot(tx: &Transaction) -> Result<Snapshot> {
                 team_size: row.get(11)?,
                 workplace_id: row.get(12)?,
                 project_id: row.get(13)?,
-                skills: Owner::Experience
-                    .skills(tx, id)?
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect(),
+                skills: if full || section == Some(Section::Skills) {
+                    Owner::Experience
+                        .skills(tx, id)?
+                        .into_iter()
+                        .map(|(_, name)| name)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut case_details = BTreeMap::new();
+    if section == Some(Section::Projects) {
+        let mut stmt = tx
+            .prepare("SELECT story_id,project_id FROM story_detail WHERE project_id IS NOT NULL")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            case_details.insert(
+                row.get(0)?,
+                StoryDetails {
+                    project_id: row.get(1)?,
+                    ..Default::default()
+                },
+            );
+        }
+    } else if section.is_none() || section == Some(Section::Cases) {
+        case_details = story_details(tx)?;
+    }
+    Ok(Snapshot {
+        entries,
+        case_details,
+    })
+}
+
+fn story_details(tx: &Transaction) -> Result<BTreeMap<i64, StoryDetails>> {
     let mut stmt = tx.prepare(
         "SELECT story_id,workplace_id,project_id,kind,importance,problem,mistake,lesson FROM story_detail ORDER BY story_id",
     )?;
@@ -234,10 +304,7 @@ pub(crate) fn snapshot(tx: &Transaction) -> Result<Snapshot> {
             case_details.insert(row.get(0)?, details);
         }
     }
-    Ok(Snapshot {
-        entries,
-        case_details,
-    })
+    Ok(case_details)
 }
 
 pub(super) fn write_entry(tx: &Transaction, entry: &Entry) -> Result<i64> {

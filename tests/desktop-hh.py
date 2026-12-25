@@ -5,7 +5,6 @@ On Linux use /usr/bin/python3 tests/desktop-hh.py --python /abs/venv/bin/python
 with the test dependencies of desktop-scale.py and Chromium for this Playwright.
 """
 import argparse
-import ctypes
 import importlib.util
 import json
 import os
@@ -288,20 +287,15 @@ def add_schedule(binary, root, db, mode, query):
         click("Подключения", Atspi.Role.PAGE_TAB)
         click("Настроить поиск")
         wait_for("Включить автопоиск", Atspi.Role.PUSH_BUTTON)
-        select = wait_for("Режим LinkedIn", Atspi.Role.COMBO_BOX, contains=True)
-        assert select.grab_focus()
-        x11, xtest = ctypes.CDLL("libX11.so.6"), ctypes.CDLL("libXtst.so.6")
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        display = ctypes.c_void_p(x11.XOpenDisplay(None))
-        assert display
-        try:
-            down = 0xFF54
-            for key in [down] * (1 if query else 2):
-                for pressed in (1, 0):
-                    xtest.XTestFakeKeyEvent(display, x11.XKeysymToKeycode(display, key), pressed, 0)
-        finally:
-            x11.XCloseDisplay(display)
-        wait_for("Поиск через аккаунт" if query else "Рекомендации LinkedIn", Atspi.Role.COMBO_BOX, contains=True)
+        select = wait_for("Режим LinkedIn", Atspi.Role.COMBO_BOX)
+        enter, down, end = chr(0xFF0D), chr(0xFF54), chr(0xFF57)
+        scale.type_number(select, enter + (down if query else end) + enter)
+        expected = "Поиск через аккаунт" if query else "Рекомендации LinkedIn"
+        deadline = monotonic() + 5
+        while Atspi.Text.get_text(select, 0, -1) != expected:
+            if monotonic() >= deadline:
+                raise AssertionError((expected, Atspi.Text.get_text(select, 0, -1)))
+            sleep(.03)
         if query:
             field = scale.find("Запрос или ссылка на поиск", field=True)
             scale.type_number(field, query)

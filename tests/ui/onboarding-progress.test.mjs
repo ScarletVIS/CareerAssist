@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createOnboardingProgress} from "../../desktop/components/onboarding-progress.mjs";
 
-const empty = {vacancies: [], cases: [], skills: []};
+const empty = {vacancies: [], caseCount: 0, skillCount: 0};
 const noWorkspace = async () => false;
 const unexpectedRead = () => assert.fail("Startup should use the saved guide status or the existing library");
 
@@ -20,7 +20,7 @@ test("первые шаги автоматически открываются т
 
 test("незавершённый сценарий возобновляется, а просмотр отчёта с кейсом сохраняет прогресс", async () => {
   const storage = memoryStorage();
-  const populated = {...empty, vacancies: [{id: 1, skills: ["SQL"]}], cases: [{id: 2}]};
+  const populated = {...empty, vacancies: [{id: 1, skills: ["SQL"]}], caseCount: 1};
   const firstRun = createOnboardingProgress(storage);
   firstRun.start();
   firstRun.viewReport(false);

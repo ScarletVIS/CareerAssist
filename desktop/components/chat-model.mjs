@@ -1,5 +1,6 @@
 import {configuredProviderOptions, providerError} from "./ai-draft.mjs";
 import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+import {showCodexModels} from "./codex-models.mjs";
 
 // Keep chat choices separate from the models used for background tasks.
 export function createChatModel(invoke, getPreferences, onChange) {
@@ -15,10 +16,10 @@ export function createChatModel(invoke, getPreferences, onChange) {
   const status = document.createElement("small");
   status.setAttribute("role", "status");
   status.className = "experience-chat-model-status";
-  let request = 0, provider, configured, override, loading = false, missingModel, warning;
+  let request = 0, provider, configured, override, loading = false, checkModel;
   select.onchange = input.oninput = () => {
     override = provider === "codex" ? select.value : input.value;
-    if (missingModel) status.textContent = override === missingModel ? warning : "";
+    checkModel?.();
     onChange();
   };
 
@@ -31,7 +32,7 @@ export function createChatModel(invoke, getPreferences, onChange) {
     configured = saved;
     const automatic = lang === "en" ? "Automatic" : "Автоматически";
     const label = lang === "en" ? "Chat model" : "Модель чата";
-    warning = lang === "en" ? "Model missing from the account’s list." : "Модели нет в списке аккаунта.";
+    const warning = lang === "en" ? "Model missing from the account’s list." : "Модели нет в списке аккаунта.";
     name.textContent = {codex:"Codex", claudeCode:"Claude Code", claude:"Claude API", ollama:"Ollama"}[provider];
     field.hidden = !provider;
     input.hidden = provider === "codex";
@@ -40,29 +41,30 @@ export function createChatModel(invoke, getPreferences, onChange) {
     input.setAttribute("aria-label", label);
     select.setAttribute("aria-label", label);
     status.textContent = "";
-    missingModel = "";
+    checkModel = undefined;
     loading = false;
     if (provider !== "codex") {
       input.value = override ?? saved;
       input.placeholder = provider === "claudeCode" ? automatic : lang === "en" ? "Model ID" : "ID модели";
       return;
     }
-    const render = models => {
-      const preferred = ["gpt-6.3-astra", "gpt-6.2-astra"].find(id => models.some(m => m.id === id));
+    const render = page => {
+      const preferred = ["gpt-6.3-astra", "gpt-6.2-astra"].find(id => page?.items.some(m => m.id === id));
       const value = override ?? (saved || preferred || "");
-      const choices = [["", automatic], ...models.map(m => [m.id, m.displayName || m.id])];
-      if (value && !models.some(m => m.id === value)) choices.push([value, value]);
-      setSelectOptions(select, choices, {value, lang, label});
+      checkModel = showCodexModels(select, invoke, page, {
+        lang, value, automatic, label,
+        onMissing(missing) {
+          if (current === request) status.textContent = missing ? warning : "";
+        },
+      });
     };
-    render([]);
+    render();
     loading = true;
     status.textContent = lang === "en" ? "Loading models…" : "Загружаем модели…";
     try {
-      const models = await invoke("ai_codex_models");
+      const models = await invoke("ai_codex_models", {before:null});
       if (current !== request) return;
       render(models);
-      missingModel = models.some(m => m.id === select.value) ? "" : select.value;
-      status.textContent = missingModel ? warning : "";
     } catch (cause) {
       if (current === request) status.textContent = providerError(cause, lang);
     } finally {

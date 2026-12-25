@@ -49,7 +49,7 @@
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: .25rem .45rem;
   align-items: center;
   width: 100%;
@@ -80,17 +80,7 @@
 /* Extend the primary button over the row, keeping other controls above it. */
 .application-choice::after { content: ""; position: absolute; inset: 0; z-index: 1; }
 .application-row .application-choice:enabled:active { filter: none; }
-.application-row :is(.application-link, .application-details) { position: relative; z-index: 2; }
-.application-row .application-details {
-  grid-column: 3;
-  min-width: 2rem;
-  min-height: 2rem;
-  padding: .2rem;
-  border-color: transparent;
-  background: transparent;
-  font-weight: 650;
-}
-.application-row .application-details:hover { background: var(--hover); border-color: var(--field-line); }
+.application-row .application-link { position: relative; z-index: 2; }
 .application-agenda .application-link:is(:hover, :focus-visible) {
   color: var(--accent);
   text-decoration: underline;
@@ -122,6 +112,7 @@
 
 .application-inspector {
   position: sticky;
+  overflow-wrap: anywhere;
   top: .8rem;
   display: grid;
   gap: .9rem;
@@ -172,18 +163,82 @@
 }
 
 @media (max-width: 520px) {
-  .application-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .application-row { grid-template-columns: minmax(0, 1fr); }
   .application-row .application-date { grid-column: 1; grid-row: 2; }
-  .application-row .application-details { grid-column: 2; grid-row: 1; }
 }
 
 @media (pointer: coarse) {
-  .application-row, .application-row .application-details { min-height: 2.75rem; }
-  .application-row .application-details { min-width: 2.75rem; }
+  .application-row { min-height: 2.75rem; }
 }
 
-.application-choice-summary .application-reply:not([hidden]) {
+.application-choice-summary .application-reply, .application-response dd:first-of-type {
   color: var(--accent);
   font-weight: 650;
 }
-.application-choice-summary .application-reply[hidden] { display: none; }
+.application-reply-note { white-space: pre-wrap; }
+
+.application-task summary { min-height: 1.5rem; font-weight: 500; }
+.application-next-action:has(.application-task[open]) > dd,
+.application-facts:has(.application-task[open]) .application-deadline,
+.application-inspector:has(.application-task[open]) .application-status-menu { display: none; }
+.application-task .workspace-form { margin-top: .5rem; gap: .65rem; color: var(--ink); }
+.application-task label { min-width: 0; }
+.application-task textarea { white-space: pre-wrap; }
+
+.application-status-menu { position: relative; }
+.application-status-menu > button {
+  display: inline-flex;
+  align-items: center;
+  gap: .7rem;
+}
+.application-status-menu > button::after {
+  content: "";
+  width: .4rem;
+  height: .4rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-.12rem) rotate(45deg);
+}
+.application-status-menu > button[aria-expanded=true]::after {
+  transform: translateY(.12rem) rotate(225deg);
+}
+.application-status-options {
+  position: absolute;
+  z-index: 4;
+  inset: calc(100% + .35rem) 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, .84fr) minmax(0, 1.16fr);
+  gap: .45rem;
+  padding: .55rem;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-card);
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.application-status-options[data-direction=up] { top: auto; bottom: calc(100% + .35rem); }
+.application-status-options [role=group] { display: grid; align-content: start; }
+.application-status-options [role=group]:last-child {
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: .45rem;
+  padding-top: .45rem;
+  border-top: 1px solid var(--line);
+}
+.application-status-options h3 {
+  grid-column: 1 / -1;
+  font-size: .78rem;
+  color: var(--sub);
+  margin: .15rem .45rem .3rem;
+}
+.application-status-options button {
+  min-height: 2rem;
+  padding: .3rem .45rem;
+  font-size: .85rem;
+  text-align: start;
+  background: transparent;
+  border-color: transparent;
+}
+.application-status-options button[aria-current] { color: var(--accent); background: var(--pale); }
+.application-status-options button:is(:hover, :focus-visible) { background: var(--hover); border-color: var(--field-line); }

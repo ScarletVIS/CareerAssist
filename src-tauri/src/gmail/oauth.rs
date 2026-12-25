@@ -10,7 +10,10 @@ use tokio::{
     time::timeout,
 };
 
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const SEND: &str = "https://www.googleapis.com/auth/gmail.send";
+pub(super) const SEND_PERMISSION: &str =
+    "Подключите Gmail и разрешите отправку писем. / Connect Gmail and allow sending mail.";
 const TOKEN: &str = "https://oauth2.googleapis.com/token";
 pub(super) const UNCONFIGURED: &str =
     "В этой сборке вход через Google не настроен. / Google sign-in is unavailable in this build.";
@@ -29,6 +32,28 @@ pub(super) struct Credentials {
 pub(super) struct Token {
     pub access_token: String,
     pub refresh_token: Option<String>,
+    scope: Option<String>,
+}
+
+impl Token {
+    pub(super) fn check_grants(&self, send: bool) -> Result<(), String> {
+        let scopes = self.scope.as_deref().unwrap_or_default();
+        if !scopes.split_ascii_whitespace().any(|scope| scope == READ) {
+            return Err(super::LOGIN.into());
+        }
+        if send && !scopes.split_ascii_whitespace().any(|scope| scope == SEND) {
+            return Err(SEND_PERMISSION.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_send_refresh(&self) -> Result<(), String> {
+        // Refresh responses may omit the scope when grants have not changed.
+        if self.scope.is_some() {
+            self.check_grants(true)?;
+        }
+        Ok(())
+    }
 }
 
 impl Credentials {
@@ -124,7 +149,7 @@ impl Credentials {
         fetch(client.post(TOKEN).form(&form)).await
     }
 
-    pub(super) async fn authorize(&self, client: &Client) -> Result<Token, String> {
+    pub(super) async fn authorize(&self, client: &Client, send: bool) -> Result<Token, String> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| AUTH)?;
         let redirect = format!("http://{}/", listener.local_addr().map_err(|_| AUTH)?);
         let verifier = random_value()?;
@@ -132,10 +157,15 @@ impl Credentials {
         let state = random_value()?;
         let mut url =
             Url::parse("https://accounts.google.com/o/oauth2/v2/auth").map_err(|_| AUTH)?;
+        let scope = if send {
+            format!("{READ} {SEND}")
+        } else {
+            READ.to_owned()
+        };
         url.query_pairs_mut().extend_pairs([
             ("client_id", self.client_id.as_str()),
             ("redirect_uri", &redirect),
-            ("scope", SCOPE),
+            ("scope", &scope),
             ("response_type", "code"),
             ("state", &state),
             ("code_challenge", &challenge),
@@ -188,6 +218,7 @@ impl Credentials {
 pub(super) fn client() -> Result<Client, String> {
     Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .https_only(true)
         .timeout(Duration::from_secs(15))
         .build()
@@ -197,6 +228,26 @@ pub(super) fn client() -> Result<Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_requires_explicit_grant_and_read_access() {
+        let mut token = Token {
+            access_token: "test".into(),
+            refresh_token: None,
+            scope: None,
+        };
+        assert!(token.check_grants(true).is_err());
+        assert!(token.check_send_refresh().is_ok());
+        token.scope = Some(READ.into());
+        assert!(token.check_grants(false).is_ok());
+        assert!(token.check_send_refresh().is_err());
+        token.scope = Some(format!("{READ} {SEND}.other"));
+        assert!(token.check_grants(true).is_err());
+        token.scope = Some(SEND.into());
+        assert!(token.check_grants(true).is_err());
+        token.scope = Some(format!("{SEND} {READ}"));
+        assert!(token.check_grants(true).is_ok());
+    }
 
     #[test]
     fn accepts_desktop_client_settings_only() {

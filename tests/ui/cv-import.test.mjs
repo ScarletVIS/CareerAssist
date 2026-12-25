@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {openCvImport} from "../../desktop/components/cv-import.mjs";
+import {createChatModel} from "../../desktop/components/chat-model.mjs";
 import {createExperienceChat} from "../../desktop/components/experience-ai.mjs";
 
 class Element {
@@ -72,6 +73,9 @@ function experienceScreen(t, respond, beforeChatSave, matched = {workplaces:{}, 
         if (command === "experience_chat_list") return list();
         if (command === "experience_chat_get") return stored.get(args.id);
         if (command === "experience_chat_matches") return matched;
+        if (command === "experience_chat_options") return matched.options?.(args) ?? {
+          items:matched.choices.filter(item => item.kind === args.kind), more:false, before:null,
+        };
         if (command === "experience_chat_resolve_saved_question") {
           const chat = resolveSavedQuestion?.(stored.get(args.id).chat);
           return chat ? {...persist(args.id, chat, args.revision), chat} : null;
@@ -350,6 +354,80 @@ const savedChoices = [
   {key:"saved:4", id:4, kind:"project", title:"Search", company:"", startMonth:"", workplaceId:2},
 ];
 
+function enablePagedElements(t) {
+  class PagedElement extends Element {
+    classList = {toggle() {}};
+    clientHeight = 240;
+    scrollHeight = 756;
+    scrollTop = 0;
+    getBoundingClientRect() { return {left:12, top:20, bottom:60, width:180}; }
+    before(node) { this.sibling = node; node.remove = () => { delete this.sibling; }; }
+    getAttribute(name) { return this.attributes[name]; }
+    removeAttribute(name) { delete this.attributes[name]; }
+    select() {}
+    dispatchEvent(event) { this["on" + event.type]?.(event); }
+  }
+  const prior = globalThis.window;
+  globalThis.window = {innerHeight:768, innerWidth:1024};
+  t.after(() => { globalThis.window = prior; });
+  document.createElement = tag => new PagedElement(tag);
+}
+
+test("chat links share their first pages, preserve draft results and remember only the chosen saved records", async t => {
+  const matches = {workplaces:{}, projects:{}, choices:[], options({kind, before, query}) {
+    if (query) return {items:[{...savedChoices[3], ownerKey:"saved:2", ownerLabel:"Lead · Lab", ownerCompany:"Lab"}],
+      before:null, more:false};
+    if (before) return {items:[savedChoices[0]], before:null, more:false};
+    const items = Array.from({length:20}, (_, index) => ({
+      kind, id:10 + index, key:"saved:" + (10 + index), title:"Other " + index,
+    }));
+    return {items, before:"29", more:true};
+  }};
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:2}
+    : {draft:{projects:[{key:"draft", title:"Search draft"}], cases:[{title:"Delivery"}]}, questions:[]}, undefined, matches);
+  view.edit("I delivered a project");
+  await view.submit();
+
+  enablePagedElements(t);
+  await view.find("Review draft").onclick();
+  const options = () => view.calls.filter(([name]) => name === "experience_chat_options").map(([, args]) => args);
+  assert.equal(options().length, 2);
+  const workplace = [...view.element.walk()].filter(node => node.textContent === "Workplace").at(-1).children[0];
+  const [employer, jobs] = workplace.sibling.children;
+  employer.onclick();
+  jobs.scrollTop = 600;
+  await jobs.onscroll();
+  assert.deepEqual(options().at(-1), {id:1, revision:1, kind:"workplace", query:"", before:"29"});
+  jobs.children[0].children.at(-1).onclick({preventDefault() {}});
+  assert.equal(workplace.value, "saved:1");
+
+  const project = view.find("Project").children[0];
+  const [search, projects] = project.sibling.children;
+  async function chooseProject() {
+    search.value = "search";
+    await search.oninput();
+    assert.deepEqual(options().at(-1), {id:1, revision:1, kind:"project", query:"search", before:null});
+    const rows = projects.children[0].children;
+    assert.deepEqual(rows.map(row => row.textContent), ["Search draft", "Search · Lab"]);
+    rows[1].onclick({preventDefault() {}});
+  }
+  await chooseProject();
+  assert.equal(workplace.disabled, true);
+  assert.equal(employer.value, "Lead · Lab");
+  assert.equal(workplace.value, "saved:2");
+  search.onclick();
+  projects.children[0].children[0].onclick({preventDefault() {}});
+  assert.equal(employer.value, "Engineer · Studio · 2022-01");
+  assert.equal(workplace.value, "saved:1");
+  await chooseProject();
+  await view.find("Save selected").onclick();
+  const [name, args] = view.calls.at(-1);
+  assert.equal(name, "experience_chat_apply");
+  assert.deepEqual(args.matches.choices, [savedChoices[3]]);
+  assert.equal(args.draft.cases[0].projectKey, "saved:4");
+  assert.equal(args.draft.cases[0].workplaceKey, undefined);
+});
+
 test("a case-only chat offers saved experience and saves just the chosen project after reopening", async t => {
   const matches = {workplaces:{}, projects:{}, choices:savedChoices};
   const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:1}
@@ -478,7 +556,11 @@ test("the chat shows only the new case and preselects its saved project and work
   view.edit("I automated deployments for the Search project at Studio.");
   await view.submit();
   await view.find("Review draft").onclick();
-  assert.deepEqual(view.calls.at(-1), ["experience_chat_matches", {id:1, revision:1}]);
+  assert.deepEqual(view.calls.slice(-3), [
+    ["experience_chat_matches", {id:1, revision:1}],
+    ["experience_chat_options", {id:1, revision:1, kind:"workplace", query:"", before:null}],
+    ["experience_chat_options", {id:1, revision:1, kind:"project", query:"", before:null}],
+  ]);
   assert.equal(view.find("Workplaces"), undefined);
   assert.equal(view.find("Projects"), undefined);
   assert.equal([...view.element.walk()].filter(node => node.tag === "article").length, 1);
@@ -749,12 +831,66 @@ test("reloading a changed chat keeps the unsent answer and uses the latest quest
     [{question:"What was the outcome?", answer:"It was twice as fast"}]);
 });
 
+test("the Codex picker loads the next page on demand and waits for the final page to report missing models", async t => {
+  const previous = globalThis.document;
+  globalThis.document = {};
+  t.after(() => { globalThis.document = previous; });
+  enablePagedElements(t);
+  const calls = [];
+  const prefs = {provider:"codex", models:{codex:"saved-model"}};
+  const model = createChatModel(async (command, {before}) => {
+    assert.equal(command, "ai_codex_models");
+    calls.push(before);
+    if (before === null) return {items:[{id:"first"}], before:"next"};
+    if (calls.length === 2) throw Error("temporary error");
+    return {items:[
+      {id:"first"}, {id:"saved-model", displayName:"Saved"}, {id:"other", displayName:"Other"},
+    ], before:null};
+  }, () => prefs, () => {});
+  await model.activate("en");
+  const select = model.field.children[1];
+  const [input, popup] = select.sibling.children;
+  const [list, more] = popup.children;
+  const event = {preventDefault() {}};
+  assert.equal(select.value, "saved-model");
+  assert.equal(model.status.textContent, "");
+  assert.equal(input.readOnly, true);
+  input.onclick();
+  assert.deepEqual(calls, [null]);
+  await more.onclick(event);
+  assert.match(more.textContent, /retry/);
+  assert.equal(model.status.textContent, "");
+  await more.onclick(event);
+  assert.deepEqual(calls, [null, "next", "next"]);
+  assert.deepEqual(list.children.map(row => row.textContent), ["Automatic", "Saved", "first", "Other"]);
+  assert.equal(model.status.textContent, "");
+  list.children.at(-1).onclick(event);
+  assert.deepEqual(model.options(), {provider:"codex", model:"other"});
+  assert.equal(input.value, "Other");
+  input.onclick();
+  await more.onclick(event);
+  assert.deepEqual(calls, [null, "next", "next"]);
+  assert.deepEqual(list.children.map(row => row.textContent), ["Automatic", "Other", "Saved", "first"]);
+  input.onblur();
+
+  prefs.models.codex = "retired";
+  await model.activate("en");
+  assert.equal(model.status.textContent, "");
+  const [second, menu] = select.sibling.children;
+  second.onclick();
+  await menu.children[1].onclick(event);
+  assert.match(model.status.textContent, /missing/);
+  menu.children[0].children[0].onclick(event);
+  assert.equal(model.status.textContent, "");
+  assert.deepEqual(model.options(), {provider:"codex"});
+});
+
 test("general chat prefers an available Astra, sends the chosen model and only attaches the profile on request", async t => {
   const prefs = {provider:"codex", models:{codex:""}, apiKey:"other-provider-key"};
   const view = experienceScreen(t, (command, args) => {
-    if (command === "ai_codex_models") return [
+    if (command === "ai_codex_models") return {items:[
       {id:"gpt-6.2-astra", displayName:"GPT-6.2 Astra"}, {id:"gpt-6.3-astra", displayName:"GPT-6.3 Astra"},
-    ];
+    ], before:null};
     assert.equal(command, "ai_chat_reply");
     return args.question.includeProfile ? "My LinkedIn post" : "Shorter post";
   }, undefined, undefined, undefined, prefs);
@@ -764,6 +900,7 @@ test("general chat prefers an available Astra, sends the chosen model and only a
   assert.equal(view.model.value, "gpt-6.3-astra");
   await view.submit();
   assert.deepEqual(view.calls.map(([command]) => command), ["ai_codex_models", "experience_chat_list"]);
+  assert.deepEqual(view.calls[0][1], {before:null});
   view.model.value = "gpt-6.2-astra";
   view.model.onchange();
   view.profile.checked = true;
@@ -852,7 +989,7 @@ test("general chat falls back to Astra 6.2, respects settings and lets a stale c
   const prefs = {provider:"codex", models:{codex:""}};
   let answers = 0;
   const view = experienceScreen(t, (command, {question} = {}) => {
-    if (command === "ai_codex_models") return [{id:"other"}, {id:"gpt-6.2-astra"}];
+    if (command === "ai_codex_models") return {items:[{id:"other"}, {id:"gpt-6.2-astra"}], before:null};
     if (++answers === 2) throw Error("Chat changed. Reopen the conversation.");
     return question.model;
   }, undefined, undefined, undefined, prefs);
@@ -872,4 +1009,73 @@ test("general chat falls back to Astra 6.2, respects settings and lets a stale c
   assert.equal(view.input.value, "In French");
   await view.submit();
   assert.equal(answers, 3);
+});
+
+test("matching all 20 workplaces on the second page leaves the third page reachable by scrolling", async t => {
+  const catalog = Array.from({length:60}, (_, i) => ({
+    ...savedChoices[0], id:i + 1, key:"saved:" + (i + 1), company:"Company " + (i + 1),
+  }));
+  const choices = catalog.slice(20, 40);
+  const workplaces = choices.map(({id, title, company}) => ({key:"draft:" + id, title, company}));
+  const draft = {workplaces, cases:[{title:"New case"}, {title:"Linked case", workplaceKey:"draft:31"}]};
+  const cursors = [];
+  const matches = {
+    workplaces:Object.fromEntries(choices.map(({id}) => ["draft:" + id, id])), projects:{}, choices,
+    options({kind, before}) {
+      if (kind !== "workplace") return {items:[], more:false, before:null};
+      cursors.push(before);
+      const start = Number(before);
+      const items = catalog.slice(start, start + 20);
+      const more = start + items.length < catalog.length;
+      return {items, more, before:more ? String(items.at(-1).id) : null};
+    },
+  };
+  const view = experienceScreen(t, command => command === "experience_chat_apply" ? {added:2}
+    : {draft, questions:[]}, undefined, matches);
+  view.edit("Two project examples");
+  await view.submit();
+
+  const previous = globalThis.window;
+  globalThis.window = {innerHeight:768, innerWidth:1024};
+  t.after(() => { globalThis.window = previous; });
+  document.createElement = tag => Object.assign(new Element(tag), {
+    classList:{toggle() {}}, clientHeight:252, scrollTop:0, offsetHeight:36,
+    getBoundingClientRect() { return {left:12, top:20, bottom:60, width:180}; },
+    before(node) { this.sibling = node; },
+    getAttribute(key) { return this.attributes[key]; },
+    removeAttribute(key) { delete this.attributes[key]; },
+    select() {},
+    dispatchEvent(event) { this["on" + event.type]?.(event); },
+  });
+  await view.find("Review draft").onclick();
+  const [blank, linked] = [...view.element.walk()].filter(node => node.textContent === "Workplace")
+    .map(label => label.children[0]);
+  assert.equal(linked.value, "saved:31");
+  const [input, popup] = blank.sibling.children;
+  const [list] = popup.children;
+  input.onclick();
+  function height() {
+    assert.ok(list.children.length <= 20);
+    return parseFloat(list.style.paddingTop) + list.children.length * 36 + parseFloat(list.style.paddingBottom);
+  }
+  async function scrollToBottom() {
+    popup.scrollHeight = height();
+    const bottom = popup.scrollHeight - popup.clientHeight;
+    assert.ok(bottom > popup.scrollTop, "the previous page must add scrollable options");
+    popup.scrollTop = bottom;
+    await popup.onscroll();
+  }
+  assert.deepEqual(cursors, [null]);
+  await scrollToBottom();
+  await scrollToBottom();
+  await scrollToBottom();
+  assert.deepEqual(cursors, [null, "20", "40"]);
+  const last = list.children.at(-1);
+  assert.match(last.textContent, /Company 60/);
+  last.onclick({preventDefault() {}});
+  await view.find("Save selected").onclick();
+  const [command, args] = view.calls.at(-1);
+  assert.equal(command, "experience_chat_apply");
+  assert.deepEqual(args.draft.cases.map(item => item.workplaceKey), ["saved:60", "saved:31"]);
+  assert.deepEqual(args.matches.choices.map(item => item.id).sort((a, b) => a - b), [31, 60]);
 });

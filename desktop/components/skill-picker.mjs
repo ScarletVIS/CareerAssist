@@ -1,3 +1,44 @@
+import {selectPageSize} from "./paged-select.mjs";
+
+// Keep the scroll range of the whole list, rendering at most one page.
+// The picker uses two columns of chips and the autocomplete uses one column.
+export function skillWindow(container, columns, rowHeight, create) {
+  let first = -1, length = -1;
+  const pageRows = selectPageSize / columns;
+  function draw(items) {
+    const rows = Math.ceil(items.length / columns);
+    const top = Math.floor(container.scrollTop / rowHeight);
+    const start = Math.max(0, Math.min(rows - pageRows, top - 2)) * columns;
+    if (first === start && items.length === length) return;
+    const focused = container.ownerDocument?.activeElement;
+    const offset = focused ? Array.from(container.children).indexOf(focused) : -1;
+    const focusIndex = first + offset;
+    first = start;
+    length = items.length;
+    const visible = items.slice(start, start + selectPageSize).map((name, i) => {
+      const node = create(name, start + i);
+      node.title = name;
+      if (start && i < columns) node.style.marginTop = start / columns * rowHeight + "px";
+      if (i >= selectPageSize - columns && rows > start / columns + pageRows) {
+        node.style.marginBottom = (rows - start / columns - pageRows) * rowHeight + "px";
+      }
+      return node;
+    });
+    container.replaceChildren(...visible);
+    if (offset >= 0) visible[focusIndex - first]?.focus({preventScroll: true});
+  }
+  function reveal(items, index) {
+    const top = Math.floor(index / columns) * rowHeight;
+    if (top < container.scrollTop) container.scrollTop = top;
+    else if (top + rowHeight > container.scrollTop + container.clientHeight) {
+      container.scrollTop = top + rowHeight - container.clientHeight;
+    }
+    draw(items);
+    return container.children[index - first];
+  }
+  return {draw, reveal, at: index => container.children[index - first]};
+}
+
 // Draft selection for one open editor. SQLite owns persistent skill identities.
 const normalize = value => value.trim().replace(/\s+/g, " ");
 
@@ -22,32 +63,35 @@ export class SkillSelection {
     this.#names = this.#names.filter(selected => selected !== name);
   }
 
-  *matching(catalog, query) {
-    const term = normalize(query).toLowerCase();
-    const excluded = new Set(this.#names.map(name => name.toLowerCase()));
-    for (const name of catalog) {
-      const key = name.toLowerCase();
-      if (key.includes(term) && !excluded.has(key)) yield name;
-    }
-  }
-
-  suggestions(catalog, query) {
-    const result = [];
-    for (const name of this.matching(catalog, query)) {
-      result.push(name);
-      if (result.length === 12) break;
-    }
-    return result;
-  }
-
   #includes(name) {
     return this.#names.some(selected => selected.toLowerCase() === name.toLowerCase());
   }
 }
 
+// One cursor belongs to one draft and one search. Concurrent scroll events
+// share the same request. A failed read leaves the cursor available for retry.
+export function skillPages(invoke, query, excluded, profileOnly = false) {
+  const items = [];
+  let before = null, more = true, pending;
+  return {
+    items,
+    get more() { return more; },
+    load() {
+      if (!more) return;
+      return pending ??= invoke("skill_options", {query, excluded, profileOnly, before})
+        .then(page => {
+          items.push(...page.items);
+          before = page.before;
+          more = before != null;
+        })
+        .finally(() => { pending = null; });
+    },
+  };
+}
+
 export function createSkillPicker({input, addButton, chips, suggestions, createButton, onChange, removeLabel}) {
   let draft = new SkillSelection();
-  let catalog = [];
+  let invoke, catalog;
 
   function render() {
     chips.replaceChildren();
@@ -59,34 +103,51 @@ export function createSkillPicker({input, addButton, chips, suggestions, createB
       chip.setAttribute("aria-label", removeLabel(name));
       chips.append(chip);
     }
-    renderSuggestions();
+    return renderSuggestions();
   }
 
   function renderSuggestions() {
-    const matches = draft.matching(catalog, input.value);
+    const page = catalog = skillPages(invoke, input.value, draft.names);
     suggestions.replaceChildren();
     suggestions.scrollTop = 0;
-    function more() {
-      for (let i = 0; i < 12; i++) {
-        const next = matches.next();
-        if (next.done) {
-          suggestions.onscroll = null;
-          return;
-        }
-        const choice = createButton(next.value, () => add(next.value));
-        choice.onfocus = () => { if (choice === suggestions.lastElementChild) more(); };
-        suggestions.append(choice);
+    const {items} = page;
+    const list = skillWindow(suggestions, 2, 32, (name, index) => {
+      const choice = createButton(name, () => add(name));
+      choice.onkeydown = async event => {
+        const step = {ArrowLeft: -1, ArrowRight: 1, ArrowUp: -2, ArrowDown: 2}[event.key];
+        if (!step) return;
+        event.preventDefault();
+        const next = index + step;
+        if (next >= items.length) await more();
+        if (catalog !== page) return;
+        if (items[next]) list.reveal(items, next).focus();
+      };
+      return choice;
+    });
+    let retry;
+    async function more() {
+      if (catalog !== page || !page.more || retry) return;
+      try {
+        await page.load();
+        if (catalog === page) list.draw(items);
+      } catch (error) {
+        if (catalog !== page || retry) return;
+        retry = createButton(input.lang === "en" || input.ownerDocument?.documentElement?.lang === "en"
+          ? "Retry suggestions" : "Загрузить подсказки ещё раз", () => {
+          retry.remove();
+          retry = null;
+          return more();
+        });
+        retry.title = String(error);
+        suggestions.append(retry);
       }
     }
-    const onScroll = () => {
-      if (suggestions.scrollTop + suggestions.clientHeight >= suggestions.scrollHeight - 20) more();
+    suggestions.onscroll = () => {
+      if (retry) return;
+      list.draw(items);
+      if (suggestions.scrollTop + suggestions.clientHeight >= suggestions.scrollHeight - 32) return more();
     };
-    suggestions.onscroll = onScroll;
-    more();
-    // Short chips on wide screens may not fill the scroll area on the first pass.
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
-      while (suggestions.onscroll === onScroll && suggestions.clientHeight && suggestions.clientHeight >= suggestions.scrollHeight) more();
-    });
+    return more();
   }
 
   function add(value) {
@@ -120,11 +181,11 @@ export function createSkillPicker({input, addButton, chips, suggestions, createB
 
   return {
     get names() { return draft.names; },
-    reset(names, available) {
+    reset(names, request) {
       draft = new SkillSelection(names);
-      catalog = available;
+      invoke = request;
       input.value = "";
-      render();
+      return render();
     },
     commit() {
       add(input.value);

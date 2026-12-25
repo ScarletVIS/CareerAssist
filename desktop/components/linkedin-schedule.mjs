@@ -1,3 +1,5 @@
+import {setSelectOptions, setSelectDisabled} from "./paged-select.mjs";
+
 const modes = {
   public: ["Публичный поиск", "Public search"],
   account: ["Поиск через аккаунт", "Search with account"],
@@ -19,7 +21,8 @@ export function linkedInScheduleLabel(source, lang) {
 export function appendLinkedInMode(form, lang) {
   const tr = (ru, en) => lang === "en" ? en : ru;
   const label = document.createElement("label");
-  label.textContent = tr("Режим LinkedIn", "LinkedIn mode");
+  const title = tr("Режим LinkedIn", "LinkedIn mode");
+  label.textContent = title;
   const select = document.createElement("select");
   const help = document.createElement("small");
   label.append(select);
@@ -28,14 +31,9 @@ export function appendLinkedInMode(form, lang) {
   function edit(source, query) {
     const recommendations = source?.linkedinMode === "recommendations";
     const choices = !source ? Object.keys(modes) : recommendations ? ["recommendations"] : ["public", "account"];
-    select.replaceChildren(...choices.map(mode => {
-      const option = document.createElement("option");
-      option.value = mode;
-      option.textContent = modeName(mode, lang);
-      return option;
-    }));
-    select.value = source?.linkedinMode ?? "public";
-    select.disabled = recommendations;
+    setSelectOptions(select, choices.map(mode => [mode, modeName(mode, lang)]),
+      {label: title, lang, value: source?.linkedinMode ?? "public"});
+    setSelectDisabled(select, recommendations);
     select.onchange = () => {
       const suggested = select.value === "recommendations";
       query.parentElement.hidden = query.disabled = suggested;

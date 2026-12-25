@@ -130,8 +130,8 @@ function renderOverview(context, {applications, schedules}, tr) {
   const totals = element("dl", null, "home-totals");
   for (const [label, count, target] of [
     [tr("Вакансии", "Vacancies"), library.vacancyCount, "vacancies"],
-    [tr("Кейсы", "Cases"), library.cases.length, "experience"],
-    [tr("Навыки в базе", "Skills in the library"), library.skills.length],
+    [tr("Кейсы", "Cases"), library.caseCount, "experience"],
+    [tr("Навыки в базе", "Skills in the library"), library.skillCount],
   ]) {
     const item = element("div");
     const term = element("dt");

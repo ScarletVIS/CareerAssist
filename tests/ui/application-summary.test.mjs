@@ -18,7 +18,7 @@ const events = [
   {vacancyId: 6, status: "applied", occurredAt: time(2)},
   {vacancyId: 8, status: "applied", occurredAt: time(3)},
 ];
-const library = {vacancies: [], cases: [], skills: []};
+const library = {vacancies: [], caseCount: 0, skillCount: 0};
 const fixture = {
   applications: [
     {vacancyId: 1, status: "interview", nextAction: "Confirm interviewer"},
@@ -154,7 +154,7 @@ test("Home compares current application statuses and links to collection and sou
     scheduled_sources: [{mode: "active", pending: 3}, {mode: "paused", pending: 2}, {mode: "stopped", pending: 0}],
   };
   await renderApplicationSummary({...ui, lang: "ru", isCurrent: () => true,
-    library: {vacancyCount: 50000, vacancies: [], cases: [{}, {}], skills: ["Rust", "SQL", "Go"]},
+    library: {vacancyCount: 50000, vacancies: [], caseCount: 2, skillCount: 3},
     openSection: target => opened.push(target), invoke: async command => data[command],
   });
   assert.equal(ui.toolbar.children[0].textContent, "Главная");

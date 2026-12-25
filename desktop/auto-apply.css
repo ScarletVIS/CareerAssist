@@ -110,3 +110,22 @@
 .apply-message-editor textarea { display: block; padding: .65rem .8rem; font-size: 1rem; min-height: 6rem; }
 .apply-message-editor textarea[aria-invalid=true] { border-color: var(--error); }
 .apply-message-editor .workspace-error:not(:empty) { display: block; margin-top: .35rem; }
+
+.apply-mail-logo { background: var(--active); color: var(--accent); }
+.apply-test-mode {
+  display: flex;
+  align-items: center;
+  gap: .65rem 1.25rem;
+  flex-wrap: wrap;
+  padding: 1rem 1.25rem;
+}
+.apply-test-mode > div { flex: 1 1 24rem; min-width: 0; }
+.apply-test-mode p { margin: .3rem 0 0; }
+.apply-test-mode.is-active { border-color: var(--accent); background: var(--active); }
+.apply-test-mode.is-active strong { color: var(--accent); }
+.apply-source-options { display: flex; flex-wrap: wrap; gap: .75rem 1rem; }
+.apply-methods, .apply-method-details { display: grid; gap: .6rem; }
+.apply-method-details { margin-inline-start: 1.6rem; }
+.apply-method-details button { justify-self: start; font-size: .88rem; }
+.apply-method-details p, .apply-methods > p { margin: 0; }
+.auto-apply .application-summary-list li, .apply-review-dialog dd { overflow-wrap: anywhere; }

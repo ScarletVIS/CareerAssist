@@ -1,6 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {collectSkills, experiencePeriod, renderExperience} from "../../desktop/components/experience.mjs";
+import {editCaseDetails, loadExperienceParents} from "../../desktop/components/case-details.mjs";
 
 test("период включает первый и последний календарные месяцы", () => {
   const now = new Date(2026, 11, 1);
@@ -29,6 +30,8 @@ class Element {
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   add(option) { this.append(option); }
+  getAttribute(name) { return this.attributes[name]; }
+  removeAttribute(name) { delete this.attributes[name]; }
   setAttribute(name, value) { this.attributes[name] = value; }
   focus() { document.activeElement = this; }
   descendants() { return this.children.flatMap(child => [child, ...child.descendants()]); }
@@ -64,7 +67,12 @@ test("кейсы открываются первыми и показывают �
   const render = async () => {
     const content = new Element("div");
     await renderExperience({content, toolbar: new Element("div"), lang: "ru", caseView: state, library: {cases},
-      invoke: async command => { sent.push(command); return snapshot; }, isCurrent: () => true,
+      invoke: async (command, args) => {
+        sent.push([command, args]);
+        if (command === "list_experience") return snapshot;
+        assert.equal(command, "dropdown_options");
+        return {items: [{value: "rust", label: "Rust"}, {value: "sql", label: "SQL"}], more: false};
+      }, isCurrent: () => true,
       showError: assert.fail, openTab: tab => opened.push(tab), editCase: (...args) => edited.push(args)});
     return content;
   };
@@ -72,7 +80,10 @@ test("кейсы открываются первыми и показывают �
   const byClass = cls => content.descendants().find(node => node.className?.split(" ").includes(cls));
   const byText = (tag, value) => content.descendants().find(node => node.tag === tag && node.textContent === value);
   const choices = () => content.descendants().filter(node => node.className === "experience-case-choice");
-  assert.equal(sent[0], "list_experience");
+  assert.deepEqual(sent, [
+    ["list_experience", {kind: "cases"}],
+    ["dropdown_options", {kind: "caseskill", lang: "ru", query: "", before: null, selected: null}],
+  ]);
   assert.deepEqual(byClass("experience-tabs").children.map(node => [node.textContent, node.attributes["aria-current"]]),
     [["Кейсы", "page"], ["Места работы", undefined], ["Проекты", undefined], ["Достижения", undefined], ["Навыки", undefined]]);
   assert.equal(byClass("experience-case-outcome").children[1].textContent, "28 минут");
@@ -109,6 +120,7 @@ test("кейсы открываются первыми и показывают �
   filter.value = "rust";
   filter.onchange();
   content = await render();
+  assert.equal(sent.at(-1)[1].selected, "rust");
   assert.equal(choices().length, 1);
   assert.ok(byText("h3", "Выпустить портал"));
   byText("button", "Добавить кейс").onclick();
@@ -125,6 +137,70 @@ test("кейсы открываются первыми и показывают �
   byClass("experience-case-inspector").offsetTop = 200;
   choices()[1].onclick();
   assert.equal(document.activeElement, byText("h3", "Выпустить портал"));
+});
+
+test("case links use the pinned project and its workplace across catalog pages", async t => {
+  experienceDom(t);
+  const saved = {projectId: 42, importance: 4};
+  const snapshot = {caseDetails: {7: saved}};
+  const calls = [];
+  const invoke = async (command, args) => {
+    assert.equal(command, "dropdown_options");
+    calls.push(args);
+    if (args.kind === "workplace") return {items: [{value: "1", label: "Designer"}], more: true, before: "1"};
+    assert.equal(args.kind, "project");
+    if (args.before) return {items: [{value: "30", label: "Reports", workplaceId: 99, workplaceLabel: "Lead"}], more: false};
+    return {items: [{value: "2", label: "Search"}], more: true, before: "2",
+      selected: {value: "42", label: "Portal", workplaceId: 86, workplaceLabel: "Engineer"}};
+  };
+  const parents = await loadExperienceParents(invoke, "en", saved);
+  assert.deepEqual(calls.map(({kind, selected}) => [kind, selected]), [["workplace", null], ["project", "42"]]);
+  // Expose the actual combobox input to verify a linked workplace outside the first page.
+  document.createElement = tag => {
+    const node = new Element(tag);
+    if (tag === "select") node.before = root => { node.picker = root.children[0]; };
+    return node;
+  };
+  const context = new Element("div");
+  const read = editCaseDetails(context, new Element("div"), snapshot, 7, "en", parents);
+  const [workplace, project] = context.descendants().filter(node => node.tag === "select");
+  assert.equal(project.picker.value, "Portal");
+  assert.equal(workplace.picker.disabled, true);
+  assert.equal(workplace.picker.value, "Engineer");
+  assert.equal(read().projectId, 42);
+  assert.equal(read().workplaceId, null);
+  await parents.project.source.load("", parents.project.source.before);
+  assert.equal(calls.at(-1).before, "2");
+  project.value = "30";
+  project.onchange();
+  assert.equal(workplace.picker.value, "Lead");
+  assert.equal(read().projectId, 30);
+  project.value = "";
+  project.onchange();
+  assert.equal(workplace.picker.disabled, false);
+  assert.equal(read().workplaceId, 99);
+  assert.equal(read().projectId, null);
+  assert.equal(read().importance, 4);
+});
+
+test("project editing loads only workplaces on demand and allows retry when the catalog is unavailable", async t => {
+  experienceDom(t);
+  const content = new Element("div");
+  const calls = [];
+  await renderExperience({content, toolbar: new Element("div"), lang: "en", tab: "projects",
+    library: {}, isCurrent: () => true, invoke: async (command, args) => {
+      calls.push([command, args.kind, args.selected]);
+      if (command === "list_experience") return {entries: [
+        {kind: "project", id: 4, title: "Platform", workplaceId: 90, skills: [], startMonth: ""},
+      ], caseDetails: {}};
+      throw Error("Unavailable");
+    }});
+  assert.deepEqual(calls, [["list_experience", "projects", undefined]]);
+  const edit = content.descendants().find(node => node.textContent === "Edit");
+  await edit.onclick();
+  assert.ok(content.descendants().some(node => node.textContent === "Error: Unavailable"));
+  await edit.onclick();
+  assert.deepEqual(calls.slice(1), [["dropdown_options", "workplace", "90"], ["dropdown_options", "workplace", "90"]]);
 });
 
 test("пустая коллекция показывает, зачем добавить кейс, и сохраняет действия", async t => {

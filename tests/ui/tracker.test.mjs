@@ -48,6 +48,9 @@ function trackerDom(t) {
     attributes = {};
     dataset = {};
     offsetLeft = 0;
+    style = {};
+    contains(child) { return child === this || this.children.some(item => item.contains(child)); }
+    getBoundingClientRect() { return {top: 410, bottom: 450}; }
     constructor(tagName) { this.tagName = tagName; }
     append(...children) {
       for (const child of children) child.parentElement = this;
@@ -66,6 +69,7 @@ function trackerDom(t) {
     }
     focus() { document.activeElement = this; }
   }
+  globalThis.window = {innerHeight: 780};
   globalThis.document = {createElement: tag => new Element(tag)};
   globalThis.Option = class Option extends Element {
     constructor(label, value) {
@@ -77,6 +81,7 @@ function trackerDom(t) {
   t.mock.method(globalThis, "setTimeout", () => 0);
   t.after(() => {
     stopApplicationAgenda();
+    delete globalThis.window;
     delete globalThis.document;
     delete globalThis.Option;
   });
@@ -94,15 +99,21 @@ test("first application hides the empty state, keeps a failed draft and opens th
   let applications = [];
   let deadlines = [];
   let failSave = true;
+  let vacancyRequests = 0;
   const calls = [];
   const view = {id: null};
   const expected = new Date();
   const dueDate = [expected.getFullYear(), expected.getMonth() + 1, expected.getDate()]
     .map(n => String(n).padStart(2, "0")).join("-");
   await renderWorkspace("applications", {...ui, lang: "en", isCurrent: () => true, notice() {}, applicationView: view,
-    library: {vacancies: [{id: 1, title: "Platform engineer", company: "Example"}]},
     invoke: async (command, args) => {
       if (command === "list_applications") return applications;
+      if (command === "tracker_vacancies") return {items: applications.length ? [{id:1, title:"Platform engineer", company:"Example"}] : [], available:!applications.length};
+      if (command === "dropdown_options") {
+        vacancyRequests++;
+        assert.deepEqual(args, {kind:"vacancy", lang:"en", query:"", before:null, selected:null});
+        return {items:[{value:"1", label:"Platform engineer · Example"}], more:false};
+      }
       if (command === "tracker_details") return {deadlines, events: []};
       if (command === "sent_versions") return [];
       assert.equal(command, "save_tracked_application");
@@ -112,7 +123,9 @@ test("first application hides the empty state, keeps a failed draft and opens th
       deadlines = [{vacancyId: args.item.vacancyId, dueDate: args.dueDate}];
     }});
   const empty = ui.find(node => node.className === "empty");
-  ui.button("Add application", ui.toolbar).onclick();
+  assert.equal(vacancyRequests, 0);
+  await ui.button("Add application", ui.toolbar).onclick();
+  assert.equal(vacancyRequests, 1);
   assert.equal(empty.parentElement.hidden, true);
   const form = ui.find(node => node.tagName === "form");
   const next = ui.find(node => node.tagName === "textarea", form);
@@ -140,6 +153,7 @@ test("opening the tracker from a vacancy targets only that job, including the fi
     library: {vacancies: [{id: 9, title: "Engineer"}, {id: 7, title: "Engineer", company: "Example"}]},
     invoke: async (command, args) => {
       if (command === "list_applications") return applications;
+      if (command === "tracker_vacancies") return {items:ctx.library.vacancies, available:true};
       if (command === "tracker_details") return {deadlines: [], events: []};
       if (command === "sent_versions") return [];
       assert.equal(command, "save_tracked_application");
@@ -186,9 +200,9 @@ test("agenda keeps its selected inspector, open history and keyboard focus after
   const opened = [];
   const view = {id: 2};
   await renderWorkspace("applications", {...ui, lang: "en", isCurrent: () => true, applicationView: view,
-    library: {vacancies: [{id: 1, title: "Data engineer"}, {id: 2, title: "Support engineer"}]},
     openDocuments: (...ids) => opened.push(ids), openVacancy: id => opened.push(id),
     invoke: async command => {
+      if (command === "tracker_vacancies") return {items:[{id:1,title:"Data engineer"},{id:2,title:"Support engineer"}], available:false};
       if (command === "list_applications") return [{vacancyId: 1, status: "planned"},
         {vacancyId: 2, status: "interview", nextAction: "Confirm time"}];
       if (command === "tracker_details") return {deadlines: [{vacancyId: 2, dueDate: "2026-12-11"}], events: []};
@@ -201,7 +215,7 @@ test("agenda keeps its selected inspector, open history and keyboard focus after
   ui.button("Support engineer", inspector).onclick();
   assert.deepEqual(opened, [[2, 31], 2]);
 
-  const history = ui.find(node => node.tagName === "details", inspector);
+  const history = ui.find(node => node.className === "application-history", inspector);
   history.open = true;
   const current = () => ui.find(node => node.attributes["aria-pressed"] === "true");
   current().focus();
@@ -210,7 +224,7 @@ test("agenda keeps its selected inspector, open history and keyboard focus after
   assert.equal(view.id, 2);
   assert.ok(ui.find(node => node.dataset.bucket === "overdue"));
   assert.ok(!ui.find(node => node.dataset.bucket === "today"));
-  assert.equal(ui.find(node => node.tagName === "details", inspector), history);
+  assert.equal(ui.find(node => node.className === "application-history", inspector), history);
   assert.equal(history.open, true);
   assert.equal(document.activeElement, current());
 });
@@ -235,6 +249,7 @@ function setupTracker(t, items, options = {}) {
     registerHhRefresh: listener => { refresh = listener; },
     invoke: async (command, args) => {
       if (command === "list_applications") return tasks;
+      if (command === "tracker_vacancies") return {items:ctx.library.vacancies, available:true};
       if (command === "tracker_details") return {deadlines: [], events: []};
       if (command === "sent_versions") return [];
       calls.push([command, args]);
@@ -245,7 +260,7 @@ function setupTracker(t, items, options = {}) {
     contentWith: text => ui.find(node => node.textContent === text)};
 }
 
-test("local rows open interviews, with independent job, company and detail controls", async t => {
+test("rows select details, with independent job and company links and one status menu", async t => {
   const opened = [];
   const ui = setupTracker(t, [observation(8)], {
     library: {vacancies: [{id: 1, title: "Engineer"}, {id: 2, title: "Designer", company: "Example"}]},
@@ -253,41 +268,40 @@ test("local rows open interviews, with independent job, company and detail contr
     openCompany: name => opened.push(["company", name]),
     openInterview: id => opened.push(["interview", id]),
     openDocuments: id => opened.push(["documents", id]),
-    setReply() {},
   });
   ui.tasks.push({vacancyId: 1, status: "applied"}, {vacancyId: 2, status: "applied", nextAction: "Confirm time"});
   await ui.show();
   const second = ui.choices()[1];
   assert.equal(second.tagName, "button");
-  assert.match(second.attributes["aria-label"], /Interview.*Designer.*Confirm time/);
+  assert.match(second.attributes["aria-label"], /Application details.*Designer.*Confirm time/);
+  assert.equal(ui.button("…"), undefined);
   second.onclick();
-  assert.deepEqual(opened, [["interview", 2]]);
-  await ui.show();
+  assert.deepEqual(opened, []);
   const inspector = ui.find(node => node.id === "application-inspector");
   assert.equal(ui.view.id, 2);
   const row = ui.choices()[1].parentElement.parentElement;
-  const details = entry => ui.find(node => node.className === "application-details", entry);
-  assert.equal(details(row).attributes["aria-pressed"], "true");
+  assert.equal(second.attributes["aria-pressed"], "true");
   for (const area of [row, inspector]) {
     ui.button("Designer", area).onclick();
     ui.button("Example", area).onclick();
-    assert.deepEqual(opened.splice(1), [["job", 2], ["company", "Example"]]);
+    assert.deepEqual(opened.splice(0), [["job", 2], ["company", "Example"]]);
   }
   for (const button of ui.tree(ui.content).filter(node => node.tagName === "button")) {
     assert.ok(!ui.tree(button).slice(1).some(node => node.tagName === "button"));
   }
-  assert.ok(!ui.button("Interview", inspector));
-  assert.ok(ui.button("Edit", inspector));
-  assert.ok(ui.button("Record employer reply", inspector));
-  ui.button("Documents", ui.find(node => node.tagName === "details", inspector)).onclick();
-  details(ui.content).onclick();
+  for (const label of ["Interview", "Edit application", "Edit reply", "Record employer reply"]) {
+    assert.equal(ui.button(label, inspector), undefined);
+  }
+  assert.ok(ui.button("Change status", inspector));
+  ui.button("Documents", ui.find(node => node.className === "application-history", inspector)).onclick();
+  ui.choices()[0].onclick();
   assert.equal(ui.view.id, 1);
-  assert.equal(details(row).attributes["aria-pressed"], "false");
+  assert.equal(second.attributes["aria-pressed"], "false");
   assert.ok(ui.button("Engineer", inspector));
   ui.choices()[2].onclick();
   assert.equal(ui.view.id, "topic:8");
   assert.ok(ui.contentWith("Hi 8"));
-  assert.deepEqual(opened, [["interview", 2], ["documents", 2]]);
+  assert.deepEqual(opened, [["documents", 2]]);
 });
 
 test("tracker attaches each matching conversation to one local task and preserves its manual status", async t => {
@@ -306,7 +320,7 @@ test("tracker attaches each matching conversation to one local task and preserve
   assert.equal(ui.view.id, "topic:6");
   assert.ok(ui.contentWith("Hi 6"));
   assert.ok(!ui.contentWith("Hi 4"));
-  assert.ok(!ui.button("Edit"));
+  assert.ok(!ui.button("Change status"));
   assert.equal(ui.button("Manage hh.ru", ui.toolbar), undefined);
   assert.ok(!ui.button("Refresh hh.ru", ui.toolbar).hidden);
 });
@@ -343,10 +357,10 @@ test("sync updates an existing tracker in place without losing a draft or duplic
   ui.button("Cancel").onclick();
   assert.equal(ui.view.id, 1);
   assert.equal(ui.choices().length, 2);
-  assert.ok(ui.button("Edit"));
+  assert.ok(ui.button("Change status"));
   assert.ok(ui.contentWith("hh.ru · Interview"));
   assert.ok(ui.contentWith("Hi 1"));
-  ui.button("Edit").onclick();
+  openTask(ui);
   const edit = ui.find(node => node.tagName === "textarea");
   edit.value = "Call tomorrow";
   await ui.refresh({...ui.state, items: [invite]});
@@ -388,7 +402,7 @@ test("local tasks stay usable when hh.ru cannot load or has been disconnected", 
   ui.tasks.push({vacancyId: 1, status: "interview"});
   await ui.show();
   assert.ok(ui.contentWith("Unavailable"));
-  assert.ok(ui.button("Edit"));
+  assert.ok(ui.button("Change status"));
   await ui.refresh({connected: false, items: []});
   assert.equal(ui.button("Connect hh.ru", ui.toolbar), undefined);
   assert.ok(ui.button("Refresh hh.ru", ui.toolbar).hidden);
@@ -417,7 +431,7 @@ test("a connection completed during tracker loading wins over the older state an
   assert.equal(reads, 2);
   assert.equal(ui.choices().length, 1);
   assert.equal(ui.view.id, 1);
-  assert.ok(ui.button("Edit"));
+  assert.ok(ui.button("Change status"));
   assert.ok(ui.contentWith("Hi 2"));
   assert.ok(!ui.button("Refresh hh.ru", ui.toolbar).hidden);
 });
@@ -445,4 +459,139 @@ test("selection follows a unique vacancy fallback promoted to a topic on sync an
   await ui.show();
   assert.equal(ui.view.id, 1);
   assert.ok(ui.contentWith("Hi 2"));
+});
+
+function openTask(ui) {
+  const details = ui.find(node => node.className === "application-task");
+  details.open = true;
+  details.ontoggle();
+}
+
+test("a status change preserves the task, deadline and note, updates the list and shows errors in place", async t => {
+  const events = [];
+  let replies = [{vacancyId: 1, receivedAt: 42, kind: "received", note: "Позвонить"}];
+  const ui = setupTracker(t, [], {lang: "ru", loadReplies: async () => replies});
+  ui.tasks.push({vacancyId: 1, status: "planned", nextAction: "Написать HR"});
+  const invoke = ui.ctx.invoke;
+  let fail = true;
+  ui.ctx.invoke = async (command, args) => {
+    if (command === "tracker_details") return {events, deadlines: [{vacancyId: 1, dueDate: "2030-01-03"}]};
+    if (command !== "save_tracked_application") return invoke(command, args);
+    if (fail) throw new Error("Busy");
+    const {item, dueDate, reply} = args;
+    events.push({...item, dueDate, reply, occurredAt: 50});
+    if (reply) replies = reply.kind === "none" ? [] : [{vacancyId: 1, receivedAt: 42, ...reply}];
+    ui.tasks[0] = item;
+  };
+  await ui.show();
+  const inspector = ui.find(node => node.id === "application-inspector");
+  const choose = async label => {
+    ui.button("Сменить статус").onclick();
+    assert.equal(ui.button("Сменить статус").attributes["aria-expanded"], "true");
+    await ui.button(label).onclick();
+    assert.equal(ui.button("Сменить статус").attributes["aria-expanded"], "false");
+    assert.equal(ui.find(node => node.id === "application-inspector"), inspector);
+    assert.equal(ui.find(node => node.tagName === "form"), undefined);
+    assert.equal(ui.view.id, 1);
+  };
+  ui.find(node => node.className === "application-history").open = true;
+  await choose("Техническое интервью");
+  assert.ok(ui.contentWith("Error: Busy"));
+  assert.ok(ui.contentWith("Запланирован"));
+  assert.equal(events.length, 0);
+  fail = false;
+  await choose("Техническое интервью");
+  assert.deepEqual(events, [{vacancyId: 1, status: "interview", nextAction: "Написать HR",
+    dueDate: "2030-01-03", occurredAt: 50,
+    reply: {kind: "invitation", stage: "technical", note: "Позвонить"}}]);
+  assert.ok(ui.find(node => node.className === "application-history").open);
+  const summary = "Приглашение на собеседование · Техническое интервью";
+  assert.equal(ui.tree(ui.content).filter(node => node.textContent === summary).length, 2);
+  assert.ok(ui.find(node => node.tagName === "li" && node.textContent?.includes(summary + " · Позвонить")));
+  await choose("Уточняющий вопрос");
+  assert.deepEqual(events.at(-1).reply, {kind: "question", stage: "technical", note: "Позвонить"});
+  await choose("HR-скрининг");
+  assert.deepEqual(events.at(-1).reply, {kind: "question", stage: "hr", note: "Позвонить"});
+  await choose("Техническое интервью");
+  await choose("Отказ");
+  assert.deepEqual(events.at(-1).reply, {kind: "rejection", stage: "technical", note: "Позвонить"});
+  assert.equal(events.at(-1).status, "closed");
+  assert.ok(ui.find(node => node.dataset.bucket === "closedApplications"));
+  ui.button("Сменить статус").onclick();
+  assert.equal(ui.button("Отказ").attributes["aria-current"], "true");
+  assert.equal(ui.button("Техническое интервью").attributes["aria-current"], undefined);
+  ui.button("Сменить статус").onclick();
+  await choose("Отправлен");
+  assert.equal(events.at(-1).reply, undefined);
+  assert.equal(events.at(-1).status, "applied");
+  assert.ok(ui.contentWith("Отказ · Техническое интервью"));
+  await choose("Снять отметку об ответе");
+  assert.deepEqual(events.at(-1).reply, {kind: "none"});
+  assert.ok(!ui.contentWith("Отказ · Техническое интервью"));
+  assert.ok(ui.find(node => node.tagName === "li" && node.textContent?.includes("Отметка об ответе снята")));
+});
+
+test("the status dropdown closes on Escape or focus loss and ignores repeated clicks while saving", async t => {
+  const ui = setupTracker(t, []);
+  ui.tasks.push({vacancyId: 1, status: "planned"});
+  await ui.show();
+  const trigger = ui.button("Change status");
+  const menu = trigger.parentElement;
+  const press = key => menu.onkeydown({key, preventDefault() {}});
+  press("ArrowDown");
+  assert.equal(document.activeElement, ui.button("Planned", menu));
+  press("ArrowDown");
+  assert.equal(document.activeElement, ui.button("Applied"));
+  press("Escape");
+  assert.equal(document.activeElement, trigger);
+  assert.equal(trigger.attributes["aria-expanded"], "false");
+  trigger.onclick();
+  menu.onfocusout({relatedTarget: ui.choices()[0]});
+  assert.equal(trigger.attributes["aria-expanded"], "false");
+  assert.deepEqual(ui.calls, []);
+  trigger.onclick();
+  const close = ui.button("Closed");
+  await Promise.all([close.onclick(), close.onclick()]);
+  assert.deepEqual(ui.calls, [["save_tracked_application", {
+    item: {vacancyId: 1, status: "closed", nextAction: ""}, dueDate: null,
+  }]]);
+});
+
+test("inline changes to task, deadline and comment preserve status and reply classification", async t => {
+  const ui = setupTracker(t, [], {loadReplies: async () => [{vacancyId: 1, receivedAt: 42, kind: "question"}]});
+  ui.tasks.push({vacancyId: 1, status: "planned"});
+  await ui.show();
+  openTask(ui);
+  const field = label => ui.find(node => node.attributes["aria-label"] === label);
+  field("Comment").value = "Await confirmation";
+  field("Next action").value = "Check email";
+  field("Next action due").value = "2030-05-04";
+  await ui.find(node => node.tagName === "form").onsubmit({preventDefault() {}});
+  assert.deepEqual(ui.calls, [["save_tracked_application", {
+    item: {vacancyId: 1, status: "planned", nextAction: "Check email"}, dueDate: "2030-05-04",
+    reply: {kind: "question", stage: undefined, note: "Await confirmation"},
+  }]]);
+});
+
+test("a failed history refresh keeps the committed status for the next edit", async t => {
+  const notices = [];
+  const ui = setupTracker(t, [], {notice: message => notices.push(message)});
+  ui.tasks.push({vacancyId: 1, status: "planned"});
+  const invoke = ui.ctx.invoke;
+  let reads = 0;
+  ui.ctx.invoke = async (command, args) => {
+    if (command === "tracker_details" && ++reads === 2) throw new Error("Busy");
+    return invoke(command, args);
+  };
+  await ui.show();
+  ui.button("Change status").onclick();
+  await ui.button("Applied").onclick();
+  assert.match(notices[0], /saved.*history/i);
+  assert.ok(ui.contentWith("Applied"));
+  openTask(ui);
+  assert.equal(ui.find(node => node.className === "card application-schedule").inert, true);
+  ui.find(node => node.attributes["aria-label"] === "Next action").value = "Write";
+  await ui.find(node => node.tagName === "form").onsubmit({preventDefault() {}});
+  assert.equal(ui.calls.at(-1)[1].item.status, "applied");
+  assert.equal(ui.find(node => node.className === "card application-schedule").inert, false);
 });

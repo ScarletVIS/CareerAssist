@@ -342,8 +342,25 @@ dialog footer { margin-block-start: 1.25rem; }
 dialog::backdrop{background:var(--backdrop)}
 dialog label{display:block;font-weight:580;margin-top:1rem}
 label{font-size:.9rem}
+input,textarea,select { accent-color: var(--accent); caret-color: var(--accent); }
+input::selection, textarea::selection { color: var(--ink); background: color-mix(in srgb, var(--accent) 32%, var(--field)); }
+:is(input,textarea):disabled:not([type=checkbox]) { color: var(--sub); cursor: default; opacity: .8; }
+input::file-selector-button {
+  font: inherit;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-control);
+  padding: .3rem .6rem;
+  margin-inline-end: .6rem;
+  cursor: pointer;
+}
+input::file-selector-button:hover { background: var(--hover); }
 input,textarea,select{color:var(--ink);background:var(--field);border:1px solid var(--control-line);border-radius:var(--radius-control);width:100%;padding:.34rem .57rem;font-weight:400}
 input:not([type=checkbox]):not([type=radio]):not([type=file]), select { min-height: var(--control-height); min-width: 0; }
+input[type=date] { -webkit-text-fill-color: var(--ink); font-variant-numeric: tabular-nums; }
+input[type=date]::-webkit-date-and-time-value { color: var(--ink); opacity: 1; text-align: start; }
+input[type=date]::-webkit-datetime-edit { color: var(--ink); opacity: 1; }
 textarea { line-height: 1.5; }
 input:hover,textarea:hover,select:hover{border-color:var(--field-line)}
 input::placeholder,textarea::placeholder{color:var(--sub);opacity:1}

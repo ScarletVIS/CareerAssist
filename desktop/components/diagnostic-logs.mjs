@@ -1,7 +1,7 @@
 import {providerError} from "./ai-draft.mjs";
 import {button, element, field} from "./application-fields.mjs";
 import {browserConfirmation} from "./browser-settings.mjs";
-import {setSelectOptions} from "./paged-select.mjs";
+import {setSelectDisabled, setSelectOptions} from "./paged-select.mjs";
 import {localizeError, text} from "../i18n.mjs";
 
 export function diagnosticLogsCard({lang, invoke, isCurrent}) {
@@ -112,7 +112,8 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
     if (clearing || !isCurrent()) return;
     const current = ++request;
     clearing = remove;
-    reload.disabled = clear.disabled = section.disabled = search.disabled = true;
+    reload.disabled = clear.disabled = search.disabled = true;
+    setSelectDisabled(section, true);
     status.className = "";
     status.textContent = remove ? tr("Удаляем записи…", "Deleting entries…") : tr("Загружаем логи…", "Loading logs…");
     try {
@@ -123,7 +124,7 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
       const groups = [...new Set(rows.map(item => item.group))]
         .map(id => [id, sections[id]]).sort((a, b) => a[1].localeCompare(b[1], lang));
       if (errorMessage != null || !rows.length) section.value = search.value = "";
-      setSelectOptions(section, [["", tr("Все разделы", "All sections")], ...groups], {lang});
+      setSelectOptions(section, [["", tr("Все разделы", "All sections")], ...groups], {lang, label:tr("Раздел", "Section")});
       filters.hidden = !rows.length;
       filter();
       if (errorMessage != null) {
@@ -145,7 +146,8 @@ export function diagnosticLogsCard({lang, invoke, isCurrent}) {
     } finally {
       if (isCurrent() && current === request) {
         clearing = false;
-        reload.disabled = section.disabled = search.disabled = false;
+        reload.disabled = search.disabled = false;
+        setSelectDisabled(section, false);
       }
     }
   }

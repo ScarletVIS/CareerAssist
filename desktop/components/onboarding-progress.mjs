@@ -17,9 +17,9 @@ export function createOnboardingProgress(storage) {
     async shouldOpen(library, hasSavedWorkspace) {
       if (status === "dismissed") return false;
       if (status === "active") {
-        return !(reportViewed && library.cases.length && library.vacancies.some(vacancy => vacancy.skills.length));
+        return !(reportViewed && library.caseCount && library.vacancies.some(vacancy => vacancy.skills.length));
       }
-      if (library.vacancies.length || library.cases.length || library.skills.length) return false;
+      if (library.vacancies.length || library.caseCount || library.skillCount) return false;
       return !await hasSavedWorkspace();
     },
     start() {

@@ -61,6 +61,17 @@ test("a new rule displays the latest résumé, and missing documents block enabl
   assert.ok(telegram.button("Enable automatic submissions").disabled);
 });
 
+test("a missing saved résumé reveals the required control inside delivery settings", async t => {
+  const {open} = await setupAutoApply(t, {resumeId: 99});
+  const flow = open("external");
+  const advanced = flow.find(item => item.className === "auto-apply-advanced");
+  const field = advanced.find(item => item.attributes.role === "combobox");
+  assert.equal(advanced.open, false);
+  assert.equal(field.reportValidity(), false);
+  field.oninvalid();
+  assert.equal(advanced.open, true);
+});
+
 test("failed website writes retain text and leave disabled rules off", async t => {
   const {open} = await setupAutoApply(t, {handle() { throw Error("Неверный сайт / Invalid site"); }});
   const flow = open("external");
@@ -82,7 +93,7 @@ test("hundreds of searches need no picker and a distant saved résumé stays sel
     },
   });
   const flow = open("external");
-  assert.equal([...content.walk()].filter(n => n.className === "directory-row").length, 2);
+  assert.equal([...content.walk()].filter(n => n.className === "directory-row").length, 3);
   assert.equal(content.find(n => n.textContent?.startsWith("Search ")), undefined);
   const select = [...flow.walk()].find(item => item.tag === "select" && item.value === "3");
   assert.equal(select.hidden, true);
@@ -122,11 +133,11 @@ test("filters and provider save without sending a prompt or copying credentials 
   flow.find(item => item.max === "100").value = "70";
   const skills = flow.find(item => item.attributes.role === "combobox");
   skills.value = "ru";
-  skills.oninput();
+  await skills.oninput();
   flow.find(item => item.attributes.role === "option" && item.textContent === "Rust").onclick();
   assert.equal(skills.value, "");
   skills.value = "SQL, rust";
-  skills.oninput();
+  await skills.oninput();
   flow.find(item => item.placeholder === "Internship, on-site").value = "Internship, junior";
   assert.equal(flow.button("Generate with AI"), undefined);
   assert.ok(flow.find(item => item.textContent?.includes("Requests run locally")));

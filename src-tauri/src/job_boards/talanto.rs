@@ -1,5 +1,5 @@
 use super::*;
-use crate::{boards::plain, store::intake::Metadata};
+use crate::store::intake::Metadata;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -213,7 +213,7 @@ pub(super) fn read_card(url: &Url, bytes: &[u8]) -> Result<Listing, FetchError> 
         return Err(invalid_format());
     }
     let title = page.text(&job["title"])?.trim();
-    let description = plain(page.text(&job["description"])?);
+    let (description, application_url) = board_description(page.text(&job["description"])?);
     if title.is_empty() || description.is_empty() {
         return Err(FetchError::Missing);
     }
@@ -231,7 +231,7 @@ pub(super) fn read_card(url: &Url, bytes: &[u8]) -> Result<Listing, FetchError> 
             .collect(),
         description,
         url: url.as_str().into(),
-        application_url: None,
+        application_url,
         published_at: job["published_at"]
             .as_str()
             .and_then(crate::store::publications::date),
@@ -442,6 +442,14 @@ mod tests {
         assert!(read(&job, "").is_err());
         job["description"] = json!(description);
         assert_eq!(read(&job, "").ok().unwrap(), row);
+        job["url"] = json!("https://telegram.me/example_jobs/42");
+        job["description"] = json!("<p>Apply: https://company.example/jobs/7</p>");
+        let direct = read(&job, "").ok().unwrap();
+        assert_eq!(
+            direct.application_url.as_deref(),
+            Some("https://company.example/jobs/7")
+        );
+        assert_eq!(direct.url, url.as_str());
         for (key, value) in [
             ("is_active", json!(false)),
             ("is_locked", json!(true)),

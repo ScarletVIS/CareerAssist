@@ -9,7 +9,7 @@ const NO_RESUME: &str =
 
 // Require a direct invitation. References to an author, news channel or an
 // address for unrelated questions cannot by themselves select a recipient.
-fn invitation(label: &str) -> bool {
+pub(crate) fn invitation(label: &str) -> bool {
     let normalized = label
         .trim_matches(|c: char| !c.is_alphanumeric())
         .split_whitespace()
@@ -164,16 +164,21 @@ fn declines_resume(lower: &str) -> bool {
     .any(|phrase| text.contains(phrase))
 }
 
-pub(super) fn extract(description: &str, source: &str) -> Result<String, &'static str> {
+pub(crate) fn accepts_resume(description: &str) -> Result<(), &'static str> {
     let lower = description.to_lowercase();
     if [
         "вакансия закрыта",
+        "вакансия уже закрыта",
         "вакансия в архиве",
+        "отклики закрыты",
         "отклики не принима",
         "резюме не принима",
         "приём откликов закрыт",
         "прием откликов закрыт",
         "applications closed",
+        "position is closed",
+        "position has been filled",
+        "job is closed",
         "applications are closed",
         "no longer accepting applications",
     ]
@@ -185,6 +190,11 @@ pub(super) fn extract(description: &str, source: &str) -> Result<String, &'stati
     if declines_resume(&lower) {
         return Err(NO_RESUME);
     }
+    Ok(())
+}
+
+pub(super) fn extract(description: &str, source: &str) -> Result<String, &'static str> {
+    accepts_resume(description)?;
     let channel = source
         .strip_prefix("https://t.me/")
         .and_then(|s| s.split_once('/'))

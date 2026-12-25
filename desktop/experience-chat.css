@@ -52,12 +52,7 @@ body:has(.experience-chat-page) {
   min-width: 0;
 }
 
-.experience-chat-header-actions select {
-  width: clamp(15rem, 25vw, 20rem);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
+.experience-chat-header-actions .paged-select { width: clamp(15rem, 25vw, 20rem); }
 
 .experience-chat-reset {
   padding: .65rem var(--chat-padding);
@@ -277,7 +272,7 @@ body:has(.experience-chat-page) {
   color: var(--sub);
 }
 
-.experience-chat-controls > select {
+.experience-chat-controls > .paged-select {
   width: auto;
   max-width: 100%;
 }

@@ -4,7 +4,7 @@ pub(crate) mod network;
 
 pub(crate) use crate::store::intake::Draft as Listing;
 use crate::store::vacancy_searches::{Claim, Provider as SearchProvider};
-pub(crate) use feed::{job_listing, job_postings, visit_job_postings};
+pub(crate) use feed::{job_listing, visit_job_postings};
 pub(crate) use network::{get, response_bytes};
 use reqwest::Url;
 use serde::Deserialize;
